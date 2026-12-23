@@ -151,7 +151,7 @@ To verify real-world cloud accuracy, speed, and token usage end-to-end (zero moc
 | **`qwen:deepseek-v4.1-flash-1214`** *(Bailian Token Plan)* | `DASHSCOPE_API_KEY` (`sk-sp-`) | **✅ 100%** *(3/3 1st try)* | `5.0 px` | **`13.09 s`** (`4.36 s`/case) | **4,514** (9 turns) | `1,400 ms` |
 | **`qwen:qwen3.8-flash`** *(Bailian Token Plan)* | `DASHSCOPE_API_KEY` (`sk-sp-`) | **✅ 100%** *(3/3 1st try)* | `1.4 px` | **`13.90 s`** (`4.63 s`/case) | **4,481** (9 turns) | `600 ms` |
 | **`gemini:gemini-2.5-flash`** | `GEMINI_API_KEY` | **✅ 100%** *(3/3 1st try)* | **`0.2 px`** | **`22.26 s`** (`7.42 s`/case) | **4,437** (9 turns) | `500 ms` |
-| **`doubao:doubao-seed-2-2-turbo-261215`** | `ARK_API_KEY` | **✅ 100%** *(all game states verified)* | **`0.2 px`** | `~25–28 s` | `~4,960` (9–10 turns) | `800 ms` |
+| **`doubao:doubao-seed-2-2-turbo-261215`** | `ARK_API_KEY` | **✅ 100%** *(3/3 1st try)* | **`0.2 px`** | `38.31 s` (`12.77 s`/case) | **4,455** (9 turns) | `1,000 ms` |
 | **`qwen:qwen4-max`** *(Bailian Token Plan)* | `DASHSCOPE_API_KEY` (`sk-sp-`) | **✅ 100%** *(3/3 1st try)* | **`0.2 px`** | `33.69 s` (`11.23 s`/case) | 5,116 (10 turns) | `500 ms` |
 | **`gemini:gemini-3.5-flash`** | `GEMINI_API_KEY` | **✅ 100%** *(Case 3 retried 1×)* | `1.4 px` | `40.45 s` (`13.48 s`/case) | 4,483 (9 turns) | `0 ms` |
 | **`gemini:gemini-3.5-flash-lite`** | `GEMINI_API_KEY` | ⚠️ **Partial** *(missed Case 3 ESC close)* | `2.0 px` | `22.01 s` (`7.34 s`/case) | **3,954** (8 turns) | `0 ms` |
@@ -161,6 +161,26 @@ Key takeaways from real cloud runs:
 - **Fastest overall**: **`qwen3.6-flash`** (`11.58 s` total for all 3 cases including 1.5 s real sprint + loading animation!) and **`qwen3.8-flash`** (`13.90 s`, `1.4 px` accuracy) via Bailian Token Plan (`sk-sp-` auto-routed by ZeroFrame).
 - **Highest coordinate precision**: **`qwen4-max`**, **`gemini-2.5-flash`**, and **`doubao-seed-2-2-turbo-261215`** all tied at **`0.2 px`** from exact button center on a pure 0-AX canvas.
 - **Zero-API-key subscription viability**: **`codex-cli:default`** achieved **100% first-try pass rate (`0.4 px` error)** using only a ChatGPT subscription with `$0` API spend.
+
+### 4.5 Controlled 4×2 Matrix: Same Providers on ZeroFrame vs `cua-driver 0.73.7` Tool-Calling Harness
+
+To isolate engine & protocol impact from model quality, we ran the **exact same 4 real cloud models** (with identical thinking-disabled flags) on the **exact same 3-case pure-Canvas game suite (`examples/game-qa-cases.md`, `1000×600`, 0 AX buttons)** through **ZeroFrame** vs a persistent-session **`cua-driver 0.73.7` tool-calling agent harness** (even giving CUA a compact 7-tool schema instead of its full 70 KB 25-tool schema, with zero driver errors):
+
+| Provider / Model | Harness | Cases Passed & Ground Truth | PLAY Err | 3-Case Wall Time | Turns | Total Tokens *(CUA = server billing)* | Image Upload |
+|---|---|---|---:|---:|---:|---:|---:|
+| **`qwen3.6-flash`** *(Bailian)* | **ZeroFrame** | **✅ 3/3 (100% GT)** | **`2.0 px`** | **`11.58 s`** | **9** | **`13,429`** | **`469 KB`** |
+| **`qwen3.6-flash`** *(Bailian)* | CUA (`cua-driver`) | ❌ 2/3 *(Case 2 fail: `sprint=22ms`, `yaw=0°`)* | `20.0 px` | `53.45 s` *(4.6× slower)* | 18 | `64,081` *(**4.8× more**)* | `5.77 MB` *(12.3×)* |
+| **`qwen3.8-flash`** *(Bailian)* | **ZeroFrame** | **✅ 3/3 (100% GT)** | **`1.4 px`** | **`13.90 s`** | **9** | **`13,443`** | **`472 KB`** |
+| **`qwen3.8-flash`** *(Bailian)* | CUA (`cua-driver`) | ❌ 1/3 *(Case 2 fail: `sprint=59ms`, `yaw=0°`; Case 3 timeout)* | `2.0 px` | `49.63 s` *(3.6× slower)* | 20 | `76,008` *(**5.7× more**)* | `6.88 MB` *(14.6×)* |
+| **`gemini-2.5-flash`** *(Google)* | **ZeroFrame** | **✅ 3/3 (100% GT)** | **`0.2 px`** | **`22.26 s`** | **9** | **`13,312`** | **`471 KB`** |
+| **`gemini-2.5-flash`** *(Google)* | CUA (`cua-driver`) | ❌ 0/3 *(`play_clicks=0`: model outputs `0..1000` norm coords into `600px` pixel space)* | miss | `77.24 s` *(3.5× slower)* | 24 | `82,950` *(**6.2× more**)* | `4.83 MB` *(10.3×)* |
+| **`doubao-seed-2-2-turbo-261215`** *(Ark)* | **ZeroFrame** | **✅ 3/3 (100% GT)** | **`0.2 px`** | **`38.31 s`** | **9** | **`13,366`** | **`481 KB`** |
+| **`doubao-seed-2-2-turbo-261215`** *(Ark)* | CUA (`cua-driver`) | ❌ 2/3 *(Case 2 fail: `sprint=45ms`, `yaw=0°`, `jump=0`)* | `4.0 px` | `64.57 s` *(1.7× slower)* | 18 | `82,322` *(**6.2× more**)* | `5.77 MB` *(12.0×)* |
+
+Key scientific findings from the 4×2 controlled matrix:
+1. **100% vs 0% full-suite game completion**: All 4 providers passed **3/3 cases (100% ground truth)** on ZeroFrame, whereas **0/4 providers** could complete Case 2 on `cua-driver` (`sprint_ms = 0–59 ms` vs 1,500 ms target; `yaw_deg = 0°` on all 4 models due to missing timed `hold` and 3D relative `aim` primitives).
+2. **Coordinate-space mismatch exposed live**: `gemini-2.5-flash` achieved **`0.2 px`** accuracy on ZeroFrame (`NORM1000`) yet **0/3** on `cua-driver`'s raw `1000×600` pixel coordinates because Gemini natively grounds in `0..1000` space.
+3. **4.8×–6.2× fewer tokens & 10×–15× less image traffic** (even before adding a host agent's full 70 KB 25-tool CUA MCP schema, which pushes real session token consumption to **8×–13×** higher than ZeroFrame).
 
 ---
 
