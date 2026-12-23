@@ -27,6 +27,8 @@
 2. **自然语言黑盒测试用例直接跑（`zeroframe suite`）**：用普通中文/英文 `.md` / `.txt` 写测试步骤（[examples/game-qa-cases.md](examples/game-qa-cases.md)），无需手写坐标，AI 自动驱动窗口并输出 **HTML 关键帧时间线**、**Token 报表** 与 **JUnit XML**。
 3. **0-Token 确定性回归脚本（`zeroframe exec` / YAML）**：用极简 DSL（支持 `hold w+shift 1500`、`aim` 3D 转视角、`wait_change` / `wait_stable` 判稳）跑高频 CI 冒烟，自动监测**进程崩溃**与**画面冻帧**。
 
+**默认后台运行，不打扰你干活**：点击、按键、输入只发给绑定的那一个游戏窗口——你的鼠标不会被拖走、键盘焦点和当前窗口不变；游戏窗口被挡住或最小化也照样能测；同名窗口不会串（详见 [5.2](#52-后台运行不抢焦点与重名窗口)）。
+
 ---
 
 ## 2. 相比直接用 Computer Use 有什么优势？
@@ -42,7 +44,7 @@
 | **3 条用例总耗时 & Token** | **`11.58 s` / `13.4k tokens`**（`qwen3.6-flash`）；DSL 回放 **`0 token`** | `49.6–77.2 s` / `64k–83k tokens`（含完整会话 Schema 达 **8×–13×**） | **快 1.7×–4.6× · 省 4.8×–13×** |
 | **游戏专项输入与 QA 能力** | `hold w+shift 1500`、`aim` 3D 相对视角、Win 硬件 `ScanCode`、macOS 零 250ms 静默期、`wait_change`/`wait_stable`、崩溃/冻帧监测、HTML/JUnit 报表 | 仅通用点按/热键；无持续组合键、无 3D 相对视角、无 ScanCode、无视觉判稳与 QA 报表 | **游戏黑盒原生支持** |
 
-> **怎么选**：测游戏 / GPU 画布 / 跑 `.md` 或 CI 回归 / 追求极速和低 Token → **用 ZeroFrame**；日常办公软件或浏览器 DOM 后台填表（要求不移动用户鼠标）→ **用 AX/CDP 类 Computer Use 或浏览器自动化**。
+> **怎么选**：测游戏 / GPU 画布 / 跑 `.md` 或 CI 回归 / 追求极速和低 Token → **用 ZeroFrame**（默认后台运行，不占用你的鼠标键盘）；需要读取网页 DOM 或办公软件控件树做表单自动化 → **用浏览器自动化或 AX/CDP 类 Computer Use**。
 
 ---
 
@@ -68,7 +70,7 @@ cargo build --release -p zeroframe-cli
 
 ```bash
 zeroframe doctor    # 检查屏幕录制/辅助功能权限、显示器与已就绪模型
-zeroframe windows   # 列出当前所有可绑定的窗口（含 window_id / pid / title）
+zeroframe windows   # 列出可绑定的窗口（window_id / pid / 程序名 / 标题，含已最小化的窗口）
 zeroframe bench     # 实测本机抓屏与脏区比对耗时
 ```
 
@@ -125,6 +127,7 @@ zeroframe mcp --http 127.0.0.1:8766
 
 - **探索试玩**：「用 zeroframe 查一下窗口列表，绑定 `MyGame`，点开始游戏进大厅，按住 W+Shift 跑 1.5 秒并右转视角，截图确认画面正常」
 - **多开精确绑定**：「先用 `desktop_windows` 看所有同名游戏窗口，用 `window_id` 绑定第 2 个窗口后截一帧」
+- **边干活边测**：「在后台跑 `examples/game-qa-cases.md`，别动我的鼠标，跑完告诉我结果」（默认就是后台模式，无需额外设置）
 - **一键跑黑盒测试集**：「调用 `desktop_suite` 对 `MyGame` 运行 `examples/game-qa-cases.md`，告诉我哪些用例失败和 HTML 报告路径」
 
 #### 给 Agent：标准 4 步 MCP 调用流程（最小 Token 闭环）
@@ -132,11 +135,12 @@ zeroframe mcp --http 127.0.0.1:8766
 Agent 接入 ZeroFrame 后，按以下 4 步即可零失误驱动任何游戏或桌面窗口：
 
 ```jsonc
-// 1. 查窗口，优先拿唯一 window_id（避免多开窗口重名撞车）
+// 1. 查窗口，拿唯一的 window_id（标题可能重名，window_id 不会）
 desktop_windows({})
 
-// 2. 持久绑定目标窗口（后续所有调用自动锁定该窗口的 0..1000 归一化坐标系）
-desktop_set_mode({ "window_id": 15349, "mode": "foreground" })
+// 2. 绑定目标窗口：整个会话锁定这一个窗口，后续坐标都是它的 0..1000 归一化坐标
+//    默认后台模式：不移动用户鼠标、不抢焦点、不切换前台窗口
+desktop_set_mode({ "window_id": 15349 })
 
 // 3. 看一帧（< 5 ms 热流取帧，返回 JPEG + 脏区 + 坐标映射）
 desktop_observe({})
@@ -161,10 +165,10 @@ desktop_suite({
 
 | 工具名 | 常用参数 | 作用 |
 |---|---|---|
-| `desktop_windows` | `{}` | 列出所有可见窗口的 `window_id`、`pid`、`app_name`、`title`、`bounds` |
-| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | 持久绑定窗口、设置追踪目录或切换模式（`foreground` / `dry_run` / `guide`） |
+| `desktop_windows` | `{}` | 列出窗口的 `window_id`、`pid`、`app_name`、`title`、`bounds`、`is_minimized` |
+| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | 锁定窗口、设置追踪目录或切换模式（`background` 默认 / `foreground` / `dry_run` / `guide`） |
 | `desktop_observe` | `window_id` / `window_title` / `inspect_ui` | 毫秒级抓一帧 JPEG（游戏默认 `inspect_ui: false` 保持 0 AX 开销） |
-| `desktop_act` | `actions` / `coord_space` / `observe_after` | **核心工具**：单次批量执行多行 DSL，支持 `observe_after: true` 自动判稳返图 |
+| `desktop_act` | `actions` / `coord_space` / `observe_after` | **核心工具**：单次批量执行多行 DSL，支持 `observe_after: true` 自动判稳返图；后台模式下返回 `screen_changed` |
 | `desktop_wait_change` | `mode` (`change` \| `stable`), `timeout_ms` | 用 256×160 亮度网格等加载结束或动画稳定，返回最新画面 |
 | `desktop_checkpoint` | `label` | 保存带标签的 QA 关键帧截图到 `trace_dir` |
 | `desktop_inspect` | `x`, `y`（可选） | 按需查询 macOS AX / Windows UIA 控件树（仅测普通桌面 App 时使用） |
@@ -177,7 +181,7 @@ desktop_suite({
 #### 推荐：直接粘进 `CLAUDE.md` / `AGENTS.md` / Cursor Rules 的 Agent 提示片段
 
 <details>
-<summary>点击展开：复制 8 行规则，让你的 Agent 第一次调用就走最优路径</summary>
+<summary>点击展开：复制 6 条规则，让你的 Agent 第一次调用就走最优路径</summary>
 
 ```markdown
 ## 使用 ZeroFrame MCP 操控桌面 / 游戏窗口规则
@@ -186,6 +190,7 @@ desktop_suite({
 3. 游戏或纯画布窗口不要开 `inspect_ui`，直接用 `desktop_observe` 看图。
 4. 尽量把连续动作合并在一次 `desktop_act` 的 `actions` 里（换行分隔），加 `wait_change` / `wait_stable` 替代写死等待，并传 `"observe_after": true` 省掉额外的抓屏轮次。
 5. 游戏疾跑/蓄力用 `hold w+shift 1500`，3D 镜头转动用 `aim <dx> <dy> <steps>`，不要用 `drag` 模拟 FPS 视角。
+6. 保持默认后台模式（不打扰用户）。只有 `desktop_act` 返回 `screen_changed: false` 且带 `hint` 时，才先征得用户同意再切 `desktop_set_mode({ "mode": "foreground" })`。
 ```
 
 </details>
@@ -244,6 +249,8 @@ zeroframe exec examples/game-smoke-test.dsl --window "MyGame" --trace-dir runs/s
 zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/ci --junit runs/junit.xml
 ```
 
+> **选窗口**：`--window "MyGame"` 按标题/程序名匹配，重名时会报错并列出候选；多开时用 `zeroframe windows` 查到 `window_id` 后改用 `--window-id 15349`（或 `--pid`）。
+
 #### C. 单句自主试玩 / Realtime 实时多模态通道
 
 ```bash
@@ -268,7 +275,7 @@ zeroframe realtime "完成新手战斗并返回主界面" --provider qwen-realti
 | `aim` / `move_rel` | `aim 180 -20 10` | **3D 相对视角位移**（dx, dy, 分步数），不按左键 |
 | `scroll` | `scroll down at 500 500` | 滚轮滚动（`up`/`down` 或整数格数） |
 | `type` | `type "测试角色_01"` | 极速 Unicode / 中文输入 |
-| `press` | `press esc`、`press ctrl+shift+r` | 单键或组合快捷键（Windows 走硬件 ScanCode） |
+| `press` | `press esc`、`press ctrl+shift+r` | 单键或组合快捷键（前台模式下 Windows 走硬件 ScanCode） |
 | `hold` | `hold w+shift 1500` | **持续按住单键或组合键 N 毫秒**（跑动/疾跑/蓄力） |
 | `key_down` / `key_up` | `key_down w` / `key_up w` | 显式按下 / 抬起 |
 | `wait` | `wait 500` / `wait 0.5s` | 等待（AI 闭环内自动扣除本轮模型 RTT） |
@@ -294,22 +301,24 @@ zeroframe realtime "完成新手战斗并返回主界面" --provider qwen-realti
 | **本地 Ollama** | 启动 Ollama 并拉取视觉模型 | `ollama:qwen3-vl:8b` | 完全离线、数据不出内网 |
 | **任意 OpenAI 兼容网关** | `ZEROFRAME_CUSTOM_BASE_URL` + `ZEROFRAME_CUSTOM_API_KEY` | `custom:你的模型名` | 接 vLLM / 企业网关 / 自建代理 |
 
-### 5.2 焦点、后台窗口与重名窗口边界（实战必读）
+### 5.2 后台运行、不抢焦点与重名窗口
 
-- **会抢本机鼠标键盘焦点吗？**
-  - **纯看屏/判稳（`observe` / `wait_change` / `wait_stable` / `dry_run`）**：**不抢焦点，不移动鼠标**。
-  - **执行点击/按键/输入（`act` / `exec` / `run` / `suite`）**：**会抢焦点**。ZeroFrame 会把目标游戏窗口置顶，并通过系统硬件级 HID（Windows `SendInput` + ScanCode / macOS `CGEventPost`）注入输入——绝大多数 GPU 游戏引擎在失焦时本身就会暂停或丢弃后台消息。如需边工作边跑回归，请在独立测试机、Windows 虚拟机或远程会话中运行。
-- **目标窗口在后台能测吗？**
-  - **被其他窗口遮挡（未最小化）**：**可以**。抓屏可穿透遮挡，执行输入前会自动将该窗口置顶。
-  - **已最小化或在另一个虚拟桌面**：**不能**。OS 会停止渲染最小化窗口帧且窗口枚举会过滤它，测试前请保持目标窗口处于非最小化状态。
-- **多开窗口重名怎么办？**
-  - CLI 的 `--window "<关键词>"` 为大小写不敏感子串匹配，命中多个窗口时会取列表中第一个。
-  - 多开客户端或标题撞车时，请通过 MCP 先调 `desktop_windows` 查看精确 `window_id`（Windows `HWND` / macOS `CGWindowID`），再用 `desktop_set_mode({ "window_id": 12345 })` 精确锁定。
+- **会抢我的鼠标键盘吗？** 默认不会。ZeroFrame 默认是**后台模式**：点击、按键、输入直接发给绑定的那一个窗口，鼠标光标不动、键盘焦点和当前窗口不变，你可以一边工作一边跑测试。
+- **游戏窗口在后台能测吗？**
+  - **被其他窗口挡住**：能，照常截图和操作。
+  - **已最小化**：能。绑定时会在后台把它恢复出来，并放在你正在用的窗口后面，不会盖住你。
+  - **在另一个桌面 / Space、或另一个空间里全屏**：系统不会渲染它，请先切回当前桌面。
+- **窗口重名会串吗？** 不会。
+  - 按标题绑定时：完全同名优先于部分匹配（不会误选标题里提到游戏名的浏览器页面）；仍有多个窗口命中时**直接报错并列出全部候选的 `window_id`**，绝不瞎猜。
+  - 绑定后整个会话**锁定这一个窗口**（窗口 ID + 进程）：之后再开同名窗口不受影响；游戏自己重建窗口时只会跟随同一个进程；游戏退出则报「找不到窗口」，不会转去操作别的同名窗口。
+  - 多开时用 `zeroframe windows` / `desktop_windows` 查 `window_id`，再用 `--window-id <id>` 或 `desktop_set_mode({ "window_id": <id> })` 绑定。
+- **什么时候需要前台模式？** 少数游戏只读硬件级输入（如 Windows Raw Input / DirectInput、部分反作弊），后台发送的输入它看不到。这时 `desktop_act` 会返回 `screen_changed: false` 和提示，改用 `--foreground` 或 `desktop_set_mode({ "mode": "foreground" })`：它会接管真实鼠标键盘并把游戏切到前台，运行期间请不要动鼠标。
 
 ### 5.3 高频排查
 
 - **macOS 抓屏报权限拒绝或点击没反应**：在「系统设置 → 隐私与安全性」里给终端（或宿主 Agent 应用）同时授予**屏幕录制**和**辅助功能**权限，然后重启应用。
-- **Windows 游戏收不到按键或点击**：若游戏以管理员权限启动（受 UIPI 保护），请用**「以管理员身份运行」**打开 PowerShell 或宿主 Agent 再运行 `zeroframe.exe`。
+- **Windows 游戏收不到按键或点击**：若游戏以管理员权限启动（受 UIPI 保护），请用**「以管理员身份运行」**打开 PowerShell 或宿主 Agent 再运行 `zeroframe.exe`。若游戏不是管理员启动、画面却始终没反应（`screen_changed: false`），说明它只读硬件输入，改用前台模式（见 5.2）。
+- **提示「N windows match」**：有多个窗口同名，按提示里的 `window_id` 改用 `--window-id` 绑定。
 - **想先无侵入预演流程**：CLI 加 `--dry-run`（仅规划不发真实键鼠）或 `--mock`（全内存模拟）；MCP 调 `desktop_set_mode({ "mode": "dry_run" })`。
 
 ---

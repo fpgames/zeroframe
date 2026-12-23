@@ -27,6 +27,8 @@ Three core workflows out of the box:
 2. **Natural-Language Black-Box QA Suites (`zeroframe suite`)**: Write test cases in plain Markdown / text ([examples/game-qa-cases.md](examples/game-qa-cases.md)) with zero coordinates. ZeroFrame drives the game window and generates a standalone **HTML visual timeline**, **TokenUsage breakdown**, and **JUnit XML**.
 3. **Zero-Token Deterministic CI Regression (`zeroframe exec` / YAML)**: Run repeatable plain-text DSL scripts (`hold w+shift 1500`, 3D relative `aim`, adaptive `wait_change` / `wait_stable`) with built-in **process crash** and **frame freeze** detection.
 
+**Runs in the background by default**: clicks, keys and text go only to the one bound game window — your cursor stays put, and keyboard focus and the active app don't change. Covered or minimized game windows still work, and windows that share a title never get mixed up (see [5.2](#52-background-operation-focus--duplicate-window-names)).
+
 ---
 
 ## 2. Why ZeroFrame Over Computer Use?
@@ -42,7 +44,7 @@ Measured live on the **same Apple Silicon machine**, **same pure-Canvas 0-AX gam
 | **3-Case Wall Time & Tokens** | **`11.58 s` / `13.4k tokens`** (`qwen3.6-flash`); DSL replay **`0 tokens`** | `49.6–77.2 s` / `64k–83k tokens` (**8×–13×** with full session schema) | **1.7×–4.6× faster · 4.8×–13× cheaper** |
 | **Game-Native Primitives & QA** | `hold w+shift 1500`, 3D relative `aim`, Windows `KEYEVENTF_SCANCODE`, macOS 0 ms warp suppression, `wait_change`/`wait_stable`, crash/freeze detection, HTML/JUnit reports | Generic click/tap/hotkey only; no timed chords, 3D aiming, ScanCodes, visual settling, or QA reports | **Purpose-built for games** |
 
-> **When to pick which**: Black-box game QA, GPU canvases, `.md`/CI regression, or speed/token-sensitive visual control → **ZeroFrame**. Background office/browser DOM form-filling without moving the user's cursor → **AX/CDP Computer Use or Playwright**.
+> **When to pick which**: Black-box game QA, GPU canvases, `.md`/CI regression, or speed/token-sensitive visual control → **ZeroFrame** (runs in the background by default, without taking your mouse or keyboard). Form automation that needs the web DOM or an office app's control tree → **Playwright or AX/CDP Computer Use**.
 
 ---
 
@@ -68,7 +70,7 @@ cargo build --release -p zeroframe-cli
 
 ```bash
 zeroframe doctor    # Check OS permissions, displays, and detected models/CLIs
-zeroframe windows   # List visible windows (window_id, pid, app_name, title, bounds)
+zeroframe windows   # List bindable windows (window_id, pid, app name, title), minimized ones included
 zeroframe bench     # Measure live local warm capture & luma diff latency
 ```
 
@@ -125,16 +127,18 @@ Once connected, prompt Claude Code / Codex / Cursor directly:
 
 - **Interactive QA**: *"Use zeroframe to bind `MyGame`, click PLAY into the lobby, hold W+Shift for 1.5s, pan the 3D camera right, jump, and verify nothing broke."*
 - **Disambiguate duplicate windows**: *"Call `desktop_windows`, bind the second game client by its exact `window_id`, and grab a frame."*
+- **Test while you work**: *"Run `examples/game-qa-cases.md` in the background, don't touch my mouse, and tell me the results."* (Background mode is the default; nothing to configure.)
 - **Batch black-box suite**: *"Run `desktop_suite` with `examples/game-qa-cases.md` against `MyGame`, then report any failures and the HTML report path."*
 
 #### For AI Agents: 4-Step Minimal MCP Loop
 
 ```jsonc
-// 1. Discover windows & pick exact window_id (avoids duplicate-title collisions)
+// 1. Discover windows and take the unique window_id (titles can repeat, window_id cannot)
 desktop_windows({})
 
-// 2. Bind target persistently (all future actions map to its 0..1000 window space)
-desktop_set_mode({ "window_id": 15349, "mode": "foreground" })
+// 2. Bind it: the whole session is locked to this window and its 0..1000 coordinate space.
+//    Background mode by default: the user's cursor, focus and active app are left alone.
+desktop_set_mode({ "window_id": 15349 })
 
 // 3. Grab a warm JPEG frame (< 5 ms)
 desktop_observe({})
@@ -159,10 +163,10 @@ desktop_suite({
 
 | Tool | Key Arguments | Purpose |
 |---|---|---|
-| `desktop_windows` | `{}` | List visible windows (`window_id`, `pid`, `app_name`, `title`, `bounds`) |
-| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | Bind target window persistently, set trace folder, or switch mode (`foreground` / `dry_run` / `guide`) |
+| `desktop_windows` | `{}` | List windows (`window_id`, `pid`, `app_name`, `title`, `bounds`, `is_minimized`) |
+| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | Lock onto a window, set trace folder, or switch mode (`background` default / `foreground` / `dry_run` / `guide`) |
 | `desktop_observe` | `window_id` / `window_title` / `inspect_ui` | Grab warm JPEG frame + dirty rect (keep `inspect_ui: false` for GPU games) |
-| `desktop_act` | `actions`, `coord_space`, `observe_after` | **Core tool**: run batched DSL lines with optional `observe_after: true` settled frame |
+| `desktop_act` | `actions`, `coord_space`, `observe_after` | **Core tool**: run batched DSL lines with optional `observe_after: true` settled frame; reports `screen_changed` in background mode |
 | `desktop_wait_change` | `mode` (`change` \| `stable`), `timeout_ms` | Block on 256×160 luma diff until loading finishes or animations settle, returning the fresh frame |
 | `desktop_checkpoint` | `label` | Save a labeled QA screenshot into `trace_dir` |
 | `desktop_inspect` | `x`, `y` (optional) | On-demand macOS AX / Windows UIA tree query (for standard desktop apps only) |
@@ -175,7 +179,7 @@ desktop_suite({
 #### Copy-Paste Agent Rules Snippet (`CLAUDE.md` / `AGENTS.md` / Cursor Rules)
 
 <details>
-<summary>Expand: paste these 5 lines so your agent uses ZeroFrame optimally on the first try</summary>
+<summary>Expand: paste these 6 rules so your agent uses ZeroFrame optimally on the first try</summary>
 
 ```markdown
 ## ZeroFrame MCP Usage Rules
@@ -184,6 +188,7 @@ desktop_suite({
 3. For GPU games / canvases, keep `inspect_ui: false` and rely on `desktop_observe`.
 4. Batch consecutive actions in a single `desktop_act` (`\n`-separated), use `wait_change` / `wait_stable` instead of fixed sleeps, and pass `"observe_after": true` to save round-trips.
 5. Use `hold w+shift 1500` for movement/sprinting and `aim <dx> <dy> <steps>` for 3D camera rotation (never `drag` for FPS look).
+6. Stay in the default background mode so the user is not disturbed. Only if `desktop_act` returns `screen_changed: false` with a `hint`, ask the user before switching with `desktop_set_mode({ "mode": "foreground" })`.
 ```
 
 </details>
@@ -222,6 +227,8 @@ zeroframe exec examples/game-smoke-test.dsl --window "MyGame" --trace-dir runs/s
 zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/ci --junit runs/junit.xml
 ```
 
+> **Choosing the window**: `--window "MyGame"` matches title or app name and stops with a candidate list if several windows match. With multiple clients open, look up the `window_id` with `zeroframe windows` and pass `--window-id 15349` (or `--pid`).
+
 #### C. Single-Goal Autonomous Run & Realtime Channels
 
 ```bash
@@ -246,7 +253,7 @@ All absolute coordinates default to **`0..1000` window-normalized** space (indep
 | `aim` / `move_rel` | `aim 180 -20 10` | **Relative 3D mouse delta** (`dx dy steps`, no left-button hold) |
 | `scroll` | `scroll down at 500 500` | Scroll wheel (`up`/`down` or integer delta) |
 | `type` | `type "Hero_01"` | High-speed Unicode / CJK text input |
-| `press` | `press esc`, `press ctrl+shift+r` | Key tap or chord (hardware ScanCode on Windows) |
+| `press` | `press esc`, `press ctrl+shift+r` | Key tap or chord (hardware ScanCode on Windows in foreground mode) |
 | `hold` | `hold w+shift 1500` | **Hold key/chord for `ms`** (sprint / movement / charge) |
 | `key_down` / `key_up` | `key_down w` / `key_up w` | Explicit press / release |
 | `wait` | `wait 500` / `wait 0.5s` | Sleep (automatically deducts model RTT via `WaitBudget`) |
@@ -272,22 +279,24 @@ Run `zeroframe providers` to inspect all 21+ providers, or `zeroframe init` to s
 | **Local Ollama** | Running local Ollama with VLM | `ollama:qwen3-vl:8b` | 100% offline / private |
 | **Any OpenAI-Compatible Endpoint** | `ZEROFRAME_CUSTOM_BASE_URL` + `ZEROFRAME_CUSTOM_API_KEY` | `custom:my-vlm` | vLLM, LM Studio, or corporate proxy |
 
-### 5.2 Focus, Background Windows & Duplicate Window Names
+### 5.2 Background Operation, Focus & Duplicate Window Names
 
-- **Does ZeroFrame take over the mouse/keyboard focus?**
-  - **Capture / settling (`observe`, `wait_change`, `wait_stable`, `dry_run`)**: **No** — zero focus theft, cursor never moves.
-  - **Input actions (`act`, `exec`, `run`, `suite`)**: **Yes**. ZeroFrame brings the target window to the foreground and injects hardware-level HID events (Windows ScanCode `SendInput` / macOS `CGEventPost`), because GPU game engines typically pause or ignore unfocused/background messages. Run automated suites on a dedicated QA machine, VM, or remote desktop session if you don't want local cursor contention.
-- **Can a background target window still be tested?**
-  - **Occluded behind other windows (not minimized)**: **Yes** — ScreenCaptureKit / WGC captures through occlusion, and ZeroFrame raises the window automatically before sending input.
-  - **Minimized or on another virtual desktop/Space**: **No** — the OS halts frame rendering and hides it from window enumeration; restore the window first.
-- **What if multiple windows share the same name?**
-  - CLI `--window "<query>"` performs a case-insensitive substring match and picks the first match in window order.
-  - When running multiple game instances or overlapping window titles, use MCP `desktop_windows` to inspect exact `window_id`s (Windows `HWND` / macOS `CGWindowID`) and bind with `desktop_set_mode({ "window_id": 12345 })`.
+- **Does ZeroFrame take over my mouse and keyboard?** Not by default. In **background mode** (the default) clicks, keys and text are delivered straight to the bound window: the cursor does not move, and keyboard focus and the active app stay yours, so you can keep working while tests run.
+- **Can a window in the background be tested?**
+  - **Covered by other windows**: yes, capture and input work as usual.
+  - **Minimized**: yes. Binding restores it in the background and places it behind the window you are using.
+  - **On another virtual desktop / Space, or full screen in another Space**: the OS stops drawing it; switch it back to the current desktop first.
+- **What if several windows share a name?** They never get mixed up.
+  - Binding by title prefers an exact title over a partial match (so a browser tab that mentions the game is not picked). If several windows still match, ZeroFrame **stops and lists every candidate's `window_id`** instead of guessing.
+  - Once bound, the session is **locked to that one window** (window id + process). Same-named windows opened later are ignored; if the game recreates its window, only the same process is followed; if the game exits you get "target not found", never a different same-named window.
+  - With several clients open, find the `window_id` with `zeroframe windows` / `desktop_windows` and bind with `--window-id <id>` or `desktop_set_mode({ "window_id": <id> })`.
+- **When is foreground mode needed?** A few games only read hardware-level input (e.g. Windows Raw Input / DirectInput, some anti-cheat) and cannot see background input. `desktop_act` then returns `screen_changed: false` with a hint. Switch with `--foreground` or `desktop_set_mode({ "mode": "foreground" })`: it takes over the real mouse and keyboard and brings the game to the front, so leave the mouse alone while it runs.
 
 ### 5.3 Common Troubleshooting
 
 - **macOS capture denied or clicks ignored**: Grant both **Screen Recording** and **Accessibility** to your terminal (or host Agent app) under *System Settings → Privacy & Security*, then restart the app.
-- **Windows game ignores keys/clicks**: If the game runs elevated (Administrator), launch PowerShell or your host Agent **As Administrator** so Windows UIPI allows `SendInput`.
+- **Windows game ignores keys/clicks**: If the game runs elevated (Administrator), launch PowerShell or your host Agent **As Administrator** so Windows (UIPI) lets input through. If the game is not elevated but never reacts (`screen_changed: false`), it only reads hardware input; use foreground mode (see 5.2).
+- **"N windows match"**: several windows share the name; bind with `--window-id` using an id from the message.
 - **Safe dry-run without touching input**: Pass `--dry-run` or `--mock` on the CLI, or call `desktop_set_mode({ "mode": "dry_run" })` via MCP.
 
 ---
