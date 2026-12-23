@@ -29,6 +29,19 @@ pub enum ProviderError {
 }
 
 pub type Result<T> = std::result::Result<T, ProviderError>;
+
+impl ProviderError {
+    /// A failure that may pass if the same request is sent again: the connection dropped or the
+    /// service was briefly overloaded or unavailable. Not a refused key or a bad request.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Stream(_) => true,
+            Self::Http { status, .. } => matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529),
+            _ => false,
+        }
+    }
+}
+
 pub type TextStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
 
 #[derive(Debug, Clone)]
@@ -59,5 +72,82 @@ pub fn build_provider(resolved: ResolvedProvider) -> Result<Arc<dyn VisionProvid
         WireKind::ClaudeCli => Ok(Arc::new(cli_bridge::ClaudeCliProvider::new(resolved)?)),
         WireKind::CodexCli => Ok(Arc::new(cli_bridge::CodexCliProvider::new(resolved)?)),
         WireKind::GeminiCli => Ok(Arc::new(cli_bridge::GeminiCliProvider::new(resolved)?)),
+    }
+}
+
+/// How long to wait before each new attempt after a transient failure.
+pub const RETRY_DELAYS_MS: [u64; 2] = [1000, 3000];
+
+/// Start `req` on `provider`, sending it again after a transient failure
+/// ([`ProviderError::is_transient`]) up to `RETRY_DELAYS_MS.len()` times.
+pub async fn stream_with_retry(provider: &dyn VisionProvider, req: VisionRequest) -> Result<TextStream> {
+    let mut delays = RETRY_DELAYS_MS.iter();
+    loop {
+        match provider.stream(req.clone()).await {
+            Err(e) if e.is_transient() => match delays.next() {
+                Some(&ms) => {
+                    eprintln!("[ZeroFrame] {} request failed ({e}); sending it again in {ms} ms", provider.id());
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                None => return Err(e),
+            },
+            other => return other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Flaky {
+        calls: AtomicUsize,
+        failures: usize,
+        error: fn() -> ProviderError,
+    }
+
+    #[async_trait]
+    impl VisionProvider for Flaky {
+        fn id(&self) -> &str {
+            "flaky"
+        }
+        fn model(&self) -> &str {
+            "m"
+        }
+        fn coord_space(&self) -> CoordSpace {
+            CoordSpace::Norm1000
+        }
+        fn auth_mode(&self) -> AuthMode {
+            AuthMode::ApiKey
+        }
+        async fn stream(&self, _req: VisionRequest) -> Result<TextStream> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.failures {
+                return Err((self.error)());
+            }
+            Ok(Box::pin(futures_util::stream::iter(vec![Ok("ok".to_string())])))
+        }
+    }
+
+    fn req() -> VisionRequest {
+        VisionRequest { system: String::new(), user: String::new(), jpeg: None, max_tokens: 1, temperature: 0.0 }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_is_tried_again_but_a_refused_key_is_not() {
+        let flaky = Flaky { calls: AtomicUsize::new(0), failures: 1, error: || ProviderError::Stream("connection reset".into()) };
+        assert!(stream_with_retry(&flaky, req()).await.is_ok());
+        assert_eq!(flaky.calls.load(Ordering::SeqCst), 2);
+
+        let refused = Flaky {
+            calls: AtomicUsize::new(0),
+            failures: 5,
+            error: || ProviderError::Http { status: 401, body: "bad key".into() },
+        };
+        assert!(stream_with_retry(&refused, req()).await.is_err());
+        assert_eq!(refused.calls.load(Ordering::SeqCst), 1);
+
+        assert!(ProviderError::Http { status: 503, body: String::new() }.is_transient());
+        assert!(!ProviderError::Http { status: 400, body: String::new() }.is_transient());
     }
 }

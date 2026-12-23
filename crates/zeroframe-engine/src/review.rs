@@ -336,9 +336,10 @@ impl KeyframeLog {
 
     /// Of the first `end` screens, back in time order: the first screen; one of every distinct
     /// screen of the run (a page left and returned to is one screen), those on show longest first,
-    /// then the latest; the first state of a screen that changed state notably while on show; how
-    /// any other stage ended or began when that differs notably from all of those and from `now`
-    /// (the same page with other content, as on a revisit); then how each stage ended and began,
+    /// then the latest; latest first, the first state of a screen that changed state notably while
+    /// on show and how any other stage ended or began when that differs notably from all of those
+    /// and from `now` (the same page with other content, as on a revisit); then how each stage
+    /// ended and began,
     /// checkpoints and other screens spread over the run. `MAX_REVIEW_FRAMES - 1` of them, or up to
     /// `MAX_REVIEW_FRAMES_WIDE - 1` when the distinct screens and states need it.
     fn pick(&self, end: usize, now: (&LumaGrid, Option<&MotionMask>)) -> Vec<usize> {
@@ -392,6 +393,7 @@ impl KeyframeLog {
                 needed.push(i);
             }
         }
+        let one_per_screen = 1 + one_each.len();
         // Content none of those show: a stage's end or start unlike every screenshot kept so far.
         let unlike_now = |i: usize| {
             let f = &self.frames[i];
@@ -410,13 +412,18 @@ impl KeyframeLog {
         if end <= room {
             return (0..end).collect();
         }
+        // Beyond one per screen, other states and contents of a screen, latest first: the run's
+        // early screens (login, start, lobby) already have theirs, and what the case is about
+        // tends to come later.
+        let mut extras: Vec<usize> = needed.iter().skip(one_per_screen).copied().chain(unseen).collect();
+        extras.sort_unstable_by(|a, b| b.cmp(a));
+        extras.dedup();
         let checkpoints: Vec<usize> = (0..end).filter(|&i| !self.frames[i].checkpoints.is_empty()).collect();
         let all: Vec<usize> = (0..end).collect();
         let mut keep: Vec<usize> = Vec::with_capacity(room);
         for i in std::iter::once(0)
             .chain(one_each)
-            .chain(states)
-            .chain(unseen)
+            .chain(extras)
             .chain(spread(&lasts, room - 1))
             .chain(firsts)
             .chain(spread(&checkpoints, room))
@@ -913,6 +920,33 @@ mod tests {
             assert!(img.labels.iter().any(|l| l == step), "{step} missing: {:?}", img.labels);
         }
         assert!(img.same_screen(4, 6), "{:?}", img.labels);
+    }
+
+    #[test]
+    fn when_too_much_is_new_the_latest_new_content_is_kept_first() {
+        // Six early screens, each revisited with other content (15%); then a hero page, a menu,
+        // the hero page with another hero, a last page. More than 12 screenshots would be needed.
+        let mut log = KeyframeLog::default();
+        let mut step = 0u32;
+        let mut show = |log: &mut KeyframeLog, f: CapturedFrame| {
+            step += 1;
+            log.observed(step, &f, None);
+        };
+        for shade in [20u8, 40, 60, 80, 100, 120] {
+            show(&mut log, frame(shade));
+        }
+        for shade in [20u8, 40, 60, 80] {
+            show(&mut log, frame_with_band(shade, 0.15));
+        }
+        show(&mut log, frame(160)); // step 11: the hero page
+        show(&mut log, frame(200)); // step 12: the menu
+        show(&mut log, frame_with_band(160, 0.15)); // step 13: the other hero
+        show(&mut log, frame(230)); // step 14
+        let img = log.review_image(&frame(250), None);
+        assert_eq!(img.labels.len(), MAX_REVIEW_FRAMES_WIDE, "{:?}", img.labels);
+        for step in ["step 1", "step 11", "step 13", "step 14"] {
+            assert!(img.labels.iter().any(|l| l == step), "{step} missing: {:?}", img.labels);
+        }
     }
 
     #[test]

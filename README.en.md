@@ -242,6 +242,8 @@ In YAML use `preconditions:` and `check_steps: true` (suite-wide or per case). T
 
 Each review's full prompts and replies are saved next to the trace as `stepNNN_verify.txt`.
 
+A model request that fails for a passing reason (dropped connection, rate limit, 5xx) is sent again after 1 s and after 3 s, so one dropped connection no longer ends a case; a refused key or a bad request is not retried.
+
 **Review a saved run again, offline**: `zeroframe review <run-dir> --model gemini:gemini-2.5-flash --review close_look [--suite FILE --case NAME] [--repeat 3] [--out DIR]` rebuilds the review from `trace.jsonl` and the saved screenshots (screens, steps, inputs sent), so a run can be judged again with another model or mode without the game; `--prompt-only` prints what was rebuilt without calling a model.
 
 Outputs in `runs/qa/suite-*/`: **`suite-report.html`** (single-file keyframe timeline + Token KPIs), **`suite-report.json`**, and **`junit.xml`**.
@@ -287,7 +289,7 @@ All absolute coordinates default to **`0..1000` window-normalized** space (indep
 | `wait_stable` | `wait_stable 3000` | Block until transitions finish; endlessly looping background animation counts as settled |
 | `checkpoint` | `checkpoint "boss_room"` | Capture labeled QA screenshot into trace; if the screenshot cannot be taken or saved, the checkpoint fails and does not count as reached |
 | `assert` | `assert "Inventory is open"` | Recorded as the model's own claim, not verified; listed separately in reports and JUnit and **never counted as a pass** |
-| `fail` / `done` | `done "Smoke test passed"` | Finish the case. In AI runs `done` is refused when the same reply sends input; otherwise the run's key screenshots (at least one of every distinct screen, both states of a screen that changed notably while on show, and a page revisited with other content; up to 9 screenshots, or 12 when the run went through more screens; repeated screens merged, numbered in time order) plus the current screen go to a review that must name, for every precondition, checked step and expectation, the screenshots and evidence that prove it. Only then does the run pass; a pass without evidence, without a cited screenshot, with contradicting verdicts, citing screenshots that are the same picture, or with steps shown out of order (a screen the run returns to counts as any of its visits) does not count. Missing items go back into the history and the run continues (fails after 3 rejected `done`s) |
+| `fail` / `done` | `done "Smoke test passed"` | Finish the case. In AI runs `done` is refused when the same reply sends input; otherwise the run's key screenshots (at least one of every distinct screen, both states of a screen that changed notably while on show, and a page revisited with other content, the latest first when they do not all fit; up to 9 screenshots, or 12 when the run went through more screens; repeated screens merged, numbered in time order) plus the current screen go to a review that must name, for every precondition, checked step and expectation, the screenshots and evidence that prove it. Only then does the run pass; a pass without evidence, without a cited screenshot, with contradicting verdicts, citing screenshots that are the same picture, or with steps shown out of order (a screen the run returns to counts as any of its visits) does not count. Missing items go back into the history and the run continues (fails after 3 rejected `done`s) |
 
 ---
 

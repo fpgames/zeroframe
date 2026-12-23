@@ -9,7 +9,7 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_platform::DesktopPlatform;
-use zeroframe_providers::{VisionProvider, VisionRequest};
+use zeroframe_providers::{VisionProvider, VisionRequest, stream_with_retry};
 use futures_util::StreamExt;
 use uuid::Uuid;
 
@@ -288,7 +288,7 @@ impl AgentRunner {
             };
 
             let req_started = Instant::now();
-            let mut stream = match self.provider.stream(req).await {
+            let mut stream = match stream_with_retry(self.provider.as_ref(), req).await {
                 Ok(s) => s,
                 Err(e) => {
                     let msg = format!("Provider error: {e}");

@@ -3,7 +3,7 @@
 
 use futures_util::StreamExt;
 use zeroframe_core::{ExpectationCheck, TokenUsage};
-use zeroframe_providers::{VisionProvider, VisionRequest};
+use zeroframe_providers::{VisionProvider, VisionRequest, stream_with_retry};
 
 use crate::prompt::{
     build_close_look_system_prompt, build_close_look_user_prompt, build_verify_system_prompt_for,
@@ -165,7 +165,7 @@ async fn ask(
         temperature: 0.0,
     };
     let mut reply = String::new();
-    let error = match provider.stream(req).await {
+    let error = match stream_with_retry(provider, req).await {
         Ok(mut stream) => {
             let mut err = None;
             while let Some(chunk) = stream.next().await {
