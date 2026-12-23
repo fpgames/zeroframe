@@ -16,7 +16,7 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_engine::prompt::{build_verify_system_prompt, build_verify_user_prompt, parse_verdicts};
-use zeroframe_engine::review::{REVIEW_LOG_LINES, ReviewMode, checklist, input_log_line};
+use zeroframe_engine::review::{ReviewMode, checklist, input_log_line, review_log};
 use zeroframe_engine::{
     ExecutionContext, KeyframeLog, ScreenWatch, bind_target, build_system_prompt, build_user_prompt,
     ensure_target_focused, execute_action, executor::wait_for_screen_stable,
@@ -520,7 +520,7 @@ impl RealtimeAgentRunner {
                         if r { "yes" } else { "no" }
                     ));
                 }
-                let inputs = &input_log[input_log.len().saturating_sub(REVIEW_LOG_LINES)..];
+                let inputs = &review_log(&input_log);
                 // The session's instructions are the agent's; this turn carries the reviewer's own.
                 let prompt = format!(
                     "{}\n\n{}",

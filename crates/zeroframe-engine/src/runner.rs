@@ -18,7 +18,7 @@ use crate::executor::{
     execute_action, wait_for_screen_stable,
 };
 use crate::prompt::{build_system_prompt, build_user_prompt};
-use crate::review::{CheckItem, KeyframeLog, REVIEW_LOG_LINES, ReviewMode, checklist, input_log_line};
+use crate::review::{CheckItem, KeyframeLog, ReviewMode, checklist, input_log_line, review_log};
 use crate::reviewer::{ReviewInput, review};
 use crate::screen::ScreenWatch;
 
@@ -625,7 +625,7 @@ impl AgentRunner {
         for a in anomalies.iter().rev().take(3) {
             measured.push(format!("Anomaly: {a}"));
         }
-        let inputs = &input_log[input_log.len().saturating_sub(REVIEW_LOG_LINES)..];
+        let inputs = &review_log(input_log);
 
         let task = opts.review_task.as_deref().unwrap_or(&opts.task);
         let outcome = review(

@@ -23,8 +23,23 @@ pub const MAX_REVIEW_FRAMES: usize = 9;
 pub const SAME_PICTURE_CELLS: usize = 16;
 /// A change over this share of the picture starts a new stage of the run (another page or screen).
 const NEW_STAGE_SHARE: f32 = 0.2;
-/// Input log lines the reviewer sees, most recent last.
+/// Input log lines the reviewer sees, in time order.
 pub const REVIEW_LOG_LINES: usize = 40;
+/// Of those, the first lines of the run (how it began, e.g. the login), kept however long it gets.
+const REVIEW_LOG_HEAD: usize = 12;
+
+/// The input log lines the reviewer sees: all of them, or for a long run its first
+/// `REVIEW_LOG_HEAD` lines and the latest, with how many were left out between.
+pub fn review_log(lines: &[String]) -> Vec<String> {
+    if lines.len() <= REVIEW_LOG_LINES {
+        return lines.to_vec();
+    }
+    let tail = REVIEW_LOG_LINES - REVIEW_LOG_HEAD;
+    let mut out = lines[..REVIEW_LOG_HEAD].to_vec();
+    out.push(format!("... ({} more inputs) ...", lines.len() - REVIEW_LOG_LINES));
+    out.extend_from_slice(&lines[lines.len() - tail..]);
+    out
+}
 
 /// How the reviewer looks at a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -131,6 +146,9 @@ pub struct ReviewImage {
     pub changed: Vec<Option<f32>>,
     /// `same[a * n + b]`: screenshots `#a+1` and `#b+1` are the same picture.
     same: Vec<bool>,
+    /// `similar[a * n + b]`: screenshots `#a+1` and `#b+1` show the same screen (the same page,
+    /// perhaps with small changes), so the reviewer cannot tell them apart by what screen it is.
+    similar: Vec<bool>,
     /// Each screenshot on its own, for a closer look.
     tiles: Vec<Vec<u8>>,
     tile_aspect: f64,
@@ -148,6 +166,7 @@ impl ReviewImage {
             details: labels.clone(),
             changed: (0..n).map(|i| (i > 0).then_some(1.0)).collect(),
             same: (0..n * n).map(|k| k / n == k % n).collect(),
+            similar: (0..n * n).map(|k| k / n == k % n).collect(),
             tiles: Vec::new(),
             tile_aspect: 9.0 / 16.0,
             tile_width: 1280,
@@ -174,8 +193,23 @@ impl ReviewImage {
         let n = img.len();
         for &(a, b) in pairs {
             if a >= 1 && b >= 1 && a <= n && b <= n {
-                img.same[(a - 1) * n + (b - 1)] = true;
-                img.same[(b - 1) * n + (a - 1)] = true;
+                for k in [(a - 1) * n + (b - 1), (b - 1) * n + (a - 1)] {
+                    img.same[k] = true;
+                    img.similar[k] = true;
+                }
+            }
+        }
+        img
+    }
+
+    #[doc(hidden)]
+    pub fn described_with_same_screen(labels: Vec<String>, pairs: &[(usize, usize)]) -> Self {
+        let mut img = Self::described(labels);
+        let n = img.len();
+        for &(a, b) in pairs {
+            if a >= 1 && b >= 1 && a <= n && b <= n {
+                img.similar[(a - 1) * n + (b - 1)] = true;
+                img.similar[(b - 1) * n + (a - 1)] = true;
             }
         }
         img
@@ -193,6 +227,13 @@ impl ReviewImage {
     pub fn same_picture(&self, a: usize, b: usize) -> bool {
         let n = self.len();
         a >= 1 && b >= 1 && a <= n && b <= n && self.same.get((a - 1) * n + (b - 1)).copied().unwrap_or(false)
+    }
+
+    /// Whether screenshots `#a` and `#b` (numbered from 1) show the same screen, as when a page is
+    /// left and returned to.
+    pub fn same_screen(&self, a: usize, b: usize) -> bool {
+        let n = self.len();
+        a >= 1 && b >= 1 && a <= n && b <= n && self.similar.get((a - 1) * n + (b - 1)).copied().unwrap_or(false)
     }
 
     /// One line per screenshot for the reviewer: its step and how much it differs from the one
@@ -219,11 +260,15 @@ impl ReviewImage {
         let n = shots.len();
         let cells = |a: usize, b: usize| changed_cells(shots[a].0, shots[a].1, shots[b].0, shots[b].1);
         self.changed = (0..n).map(|i| (i > 0).then(|| share(cells(i - 1, i), shots[i].0))).collect();
-        self.same = (0..n * n)
+        let pairs: Vec<Option<usize>> = (0..n * n)
             .map(|k| {
                 let (a, b) = (k / n, k % n);
-                a == b || cells(a.min(b), a.max(b)) < SAME_PICTURE_CELLS
+                (a != b).then(|| cells(a.min(b), a.max(b)))
             })
+            .collect();
+        self.same = pairs.iter().map(|c| c.is_none_or(|c| c < SAME_PICTURE_CELLS)).collect();
+        self.similar = (0..n * n)
+            .map(|k| pairs[k].is_none_or(|c| share(c, shots[k % n].0) < NEW_STAGE_SHARE))
             .collect();
     }
 }
@@ -284,18 +329,22 @@ impl KeyframeLog {
     }
 
     /// At most `MAX_REVIEW_FRAMES - 1` of the first `end` screens, back in time order: the first
-    /// screen, how each stage of the run (a page or screen) ended and began, then checkpoints and
-    /// other screens spread over the run.
+    /// screen; one of every distinct screen of the run (a page left and returned to is one screen),
+    /// those on show longest first; how each stage of the run ended and began; then checkpoints
+    /// and other screens spread over the run.
     fn pick(&self, end: usize) -> Vec<usize> {
         let room = MAX_REVIEW_FRAMES - 1;
         if end <= room {
             return (0..end).collect();
         }
+        let other_screen = |a: usize, b: usize| {
+            let (a, b) = (&self.frames[a], &self.frames[b]);
+            share(changed_cells(&a.luma, a.mask.as_ref(), &b.luma, b.mask.as_ref()), &b.luma) >= NEW_STAGE_SHARE
+        };
         let mut stages: Vec<(usize, usize)> = Vec::new();
         let mut start = 0;
         for i in 1..end {
-            let (a, b) = (&self.frames[start], &self.frames[i]);
-            if share(changed_cells(&a.luma, a.mask.as_ref(), &b.luma, b.mask.as_ref()), &b.luma) >= NEW_STAGE_SHARE {
+            if other_screen(start, i) {
                 stages.push((start, i - 1));
                 start = i;
             }
@@ -303,10 +352,32 @@ impl KeyframeLog {
         stages.push((start, end - 1));
         let lasts: Vec<usize> = stages.iter().map(|s| s.1).collect();
         let firsts: Vec<usize> = stages.iter().map(|s| s.0).collect();
+        // Stages showing the same screen again, grouped; each screen shown by how its first visit
+        // ended.
+        let mut screens: Vec<Vec<usize>> = Vec::new();
+        for (si, &(_, last)) in stages.iter().enumerate() {
+            match screens.iter_mut().find(|g| !other_screen(stages[g[0]].1, last)) {
+                Some(g) => g.push(si),
+                None => screens.push(vec![si]),
+            }
+        }
+        let on_show = |g: &[usize]| -> u32 {
+            g.iter()
+                .map(|&si| {
+                    let (a, b) = stages[si];
+                    self.frames[b].last_step.saturating_sub(self.frames[a].first_step) + 1
+                })
+                .sum()
+        };
+        let rank = spread_rank(screens.len());
+        let mut order: Vec<usize> = (0..screens.len()).collect();
+        order.sort_by_key(|&g| (std::cmp::Reverse(on_show(&screens[g])), rank[g]));
+        let one_each: Vec<usize> = order.into_iter().map(|g| stages[screens[g][0]].1).collect();
         let checkpoints: Vec<usize> = (0..end).filter(|&i| !self.frames[i].checkpoints.is_empty()).collect();
         let all: Vec<usize> = (0..end).collect();
         let mut keep: Vec<usize> = Vec::with_capacity(room);
         for i in std::iter::once(0)
+            .chain(one_each)
             .chain(spread(&lasts, room - 1))
             .chain(firsts)
             .chain(spread(&checkpoints, room))
@@ -375,6 +446,7 @@ impl KeyframeLog {
                     details,
                     changed: Vec::new(),
                     same: Vec::new(),
+                    similar: Vec::new(),
                     tiles: tiles.iter().map(|t| t.to_vec()).collect(),
                     tile_aspect: aspect,
                     tile_width: now.width,
@@ -385,6 +457,34 @@ impl KeyframeLog {
             None => alone(now_label, now_detail),
         }
     }
+}
+
+/// For each of `n` items in time order, its place in an order whose every beginning is spread over
+/// the whole: last, first, middle, then the middles of the halves, and so on.
+fn spread_rank(n: usize) -> Vec<usize> {
+    let mut rank = vec![usize::MAX; n];
+    let mut next = 0;
+    let mut place = |i: usize, rank: &mut Vec<usize>| {
+        if rank[i] == usize::MAX {
+            rank[i] = next;
+            next += 1;
+        }
+    };
+    if n == 0 {
+        return rank;
+    }
+    place(n - 1, &mut rank);
+    place(0, &mut rank);
+    let mut spans = std::collections::VecDeque::from([(0, n - 1)]);
+    while let Some((a, b)) = spans.pop_front() {
+        if b > a + 1 {
+            let m = (a + b) / 2;
+            place(m, &mut rank);
+            spans.push_back((a, m));
+            spans.push_back((m, b));
+        }
+    }
+    rank
 }
 
 /// `k` of `items` spread evenly, the last always included (and the first when `k > 1`).
@@ -716,6 +816,50 @@ mod tests {
             .map(|l| l.trim_start_matches("step ").parse().unwrap())
             .collect();
         assert!(steps.windows(2).all(|w| w[0] < w[1]), "{steps:?}");
+    }
+
+    #[test]
+    fn every_distinct_screen_is_kept_however_many_stages_the_run_has() {
+        // Twelve single-step screens; the room (200) is visited at steps 7 and 11. Spread evenly
+        // over the stages alone, both visits would be left out.
+        let shades = [10u8, 25, 40, 55, 70, 85, 200, 100, 115, 130, 200, 145];
+        let mut log = KeyframeLog::default();
+        for (i, &shade) in shades.iter().enumerate() {
+            log.observed(i as u32 + 1, &frame(shade), None);
+        }
+        let img = log.review_image(&frame(240), None);
+        assert_eq!(img.labels.len(), MAX_REVIEW_FRAMES);
+        assert!(img.labels.iter().any(|l| l == "step 7" || l == "step 11"), "{:?}", img.labels);
+        assert_eq!(img.labels[0], "step 1");
+        assert!(img.labels.iter().any(|l| l == "step 12"), "{:?}", img.labels);
+        let steps: Vec<u32> = img.labels[..8].iter().map(|l| l.trim_start_matches("step ").parse().unwrap()).collect();
+        assert!(steps.windows(2).all(|w| w[0] < w[1]), "{steps:?}");
+        // Revisits are known as the same screen.
+        let room: Vec<usize> = (0..8).filter(|&i| img.labels[i] == "step 7" || img.labels[i] == "step 11").collect();
+        if let [a, b] = room[..] {
+            assert!(img.same_screen(a + 1, b + 1));
+        }
+    }
+
+    #[test]
+    fn long_input_logs_keep_how_the_run_began() {
+        let lines: Vec<String> = (1..=100).map(|i| format!("step {i}: click 1 1 -> ok")).collect();
+        let kept = review_log(&lines);
+        assert_eq!(kept.len(), REVIEW_LOG_LINES + 1);
+        assert_eq!(kept[0], "step 1: click 1 1 -> ok");
+        assert_eq!(kept[REVIEW_LOG_HEAD], "... (60 more inputs) ...");
+        assert_eq!(kept.last().unwrap(), "step 100: click 1 1 -> ok");
+        assert_eq!(review_log(&lines[..40]), lines[..40].to_vec());
+    }
+
+    #[test]
+    fn spread_ranks_put_both_ends_and_the_middle_first() {
+        let rank = spread_rank(5);
+        let mut order: Vec<usize> = (0..5).collect();
+        order.sort_by_key(|&i| rank[i]);
+        assert_eq!(order, vec![4, 0, 2, 1, 3]);
+        assert!(spread_rank(0).is_empty());
+        assert_eq!(spread_rank(1), vec![0]);
     }
 
     #[test]

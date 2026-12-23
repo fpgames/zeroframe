@@ -184,19 +184,19 @@ pub fn parse_descriptions(reply: &str) -> Vec<(usize, String)> {
 
 pub fn build_close_look_system_prompt() -> String {
     format!(
-        r#"You are a strict QA reviewer taking a closer look at the evidence for one check. The image shows only the screenshots cited for it, larger, each with its number in the run in its top-left corner.
+        r#"You are a strict QA reviewer taking a closer look at the first review of one check. The image shows only the screenshots it cited, larger, each with its number in the run in its top-left corner.
 First write one line per screenshot, before judging:
 {DESCRIBE_LINE}
 Then one last line, either
 confirm
-if these screenshots really show what the check needs, or
+if these screenshots really show what the first review said, or
 reject "<what they show instead>"
-Reject when you cannot read what is needed. Nobody's description of the run is evidence."#
+If the first review passed the check, reject when they do not show everything the check needs or you cannot read it. If it failed the check, reject when what it named is not on them. Nobody's description of the run is evidence."#
     )
 }
 
-/// The closer look at one check that passed: the check, the first review's evidence and the
-/// cited screenshots as measured by the engine.
+/// The closer look at one check the first review passed or failed: the check, what the first
+/// review said and the cited screenshots as measured by the engine.
 pub fn build_close_look_user_prompt(
     check: &CheckItem,
     first: &ExpectationCheck,
@@ -205,7 +205,12 @@ pub fn build_close_look_user_prompt(
     inputs: &[String],
 ) -> String {
     let lines = shots.shot_lines();
-    let mut out = format!("Check: [{}] {}\nEvidence named in the first review: \"{}\"\n\nScreenshots, as measured by the test engine:\n", check.kind.name(), check.text, first.evidence);
+    let said = if first.passed() {
+        format!("The first review passed it. Evidence named: \"{}\"", first.evidence)
+    } else {
+        format!("The first review failed it. What contradicts it, as named: \"{}\"", first.evidence)
+    };
+    let mut out = format!("Check: [{}] {}\n{said}\n\nScreenshots, as measured by the test engine:\n", check.kind.name(), check.text);
     for &k in cites {
         if let Some(line) = lines.get(k.wrapping_sub(1)) {
             out.push_str(line);
@@ -366,6 +371,17 @@ pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) ->
         }
     }
     let shot_count = shots.len().max(1);
+    // Screenshots of one screen (a page left and returned to) may stand for each other: which
+    // visit the reviewer meant cannot be told. The earliest each citation can be, in order, or
+    // `None` when no order of the visits fits.
+    let earliest_in_order = |cites: &[usize]| -> Option<usize> {
+        let mut at = 1;
+        for &c in cites {
+            at = (at..=shot_count).find(|&e| e == c || shots.same_screen(c, e))?;
+        }
+        Some(at)
+    };
+    let latest_visit = |c: usize| (c..=shot_count).rev().find(|&e| e == c || shots.same_screen(c, e)).unwrap_or(c);
     let list = |cites: &[usize]| cites.iter().map(|c| format!("#{c}")).collect::<Vec<_>>().join(", ");
     let mut cited: Vec<Vec<usize>> = Vec::with_capacity(checks.len());
     let mut out: Vec<ExpectationCheck> = checks
@@ -394,7 +410,7 @@ pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) ->
                     if seen.cites.is_empty() {
                         return (unsure("pass without citing a screenshot".into()), Vec::new());
                     }
-                    if seen.cites.windows(2).any(|w| w[1] < w[0]) {
+                    if earliest_in_order(&seen.cites).is_none() {
                         return (unsure("screenshots cited out of time order".into()), Vec::new());
                     }
                     // Neighbouring screenshots of one picture: nothing visibly happened between
@@ -429,20 +445,21 @@ pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) ->
             check.0
         })
         .collect();
-    // Steps must be shown done in their order.
-    let mut latest: Option<(usize, usize)> = None;
+    // Steps must be shown done in their order (counting a revisited screen as any of its visits).
+    let mut latest: Option<(usize, usize, usize)> = None;
     for ((item, check), cites) in checks.iter().zip(out.iter_mut()).zip(&cited) {
         let CheckKind::Step { n, .. } = item.kind else { continue };
         let Some(&done_at) = cites.iter().max().filter(|_| check.passed()) else { continue };
+        let latest_possible = cites.iter().map(|&c| latest_visit(c)).max().unwrap_or(done_at);
         match latest {
-            Some((prev, prev_at)) if done_at < prev_at => {
+            Some((prev, prev_at, prev_earliest)) if latest_possible < prev_earliest => {
                 *check = ExpectationCheck::unsure(
                     &item.text,
                     format!("shown done (#{done_at}) before step {prev} (#{prev_at}), which comes first"),
                 )
                 .with_kind(item.kind.name());
             }
-            _ => latest = Some((n, done_at)),
+            _ => latest = Some((n, done_at, earliest_in_order(cites).unwrap_or(done_at))),
         }
     }
     out
@@ -598,6 +615,25 @@ mod tests {
         let img = first_and_last_identical();
         let v = parse_verdicts("pass 1 #1,#3 \"the lobby before and after\"", &checks[3..], &img);
         assert!(v[0].passed(), "{v:#?}");
+
+        // A screen the run returns to may stand for any of its visits: a step shown on the lobby
+        // the run ends on (#4, the same screen as #1) is not out of order.
+        let labels: Vec<String> = ["a", "b", "c", "now"].iter().map(|s| s.to_string()).collect();
+        let img = ReviewImage::described_with_same_screen(labels.clone(), &[(1, 4)]);
+        let v = parse_verdicts(
+            "pass 1 #1 \"test02 typed\"\npass 2 #4 \"lobby with test02\"\npass 3 #3 \"training\"\npass 4 #3,#4 \"moved left\"",
+            &checks,
+            &img,
+        );
+        assert!(v.iter().all(ExpectationCheck::passed), "{v:#?}");
+        let v = parse_verdicts("pass 1 #4,#2 \"lobby, then the shop\"", &checks[3..], &img);
+        assert!(v[0].passed(), "{v:#?}");
+        // Without a revisit the order still counts.
+        let img = ReviewImage::described(labels);
+        let v = parse_verdicts("pass 1 #3,#2 \"lobby, then the shop\"", &checks[3..], &img);
+        assert!(!v[0].passed() && v[0].evidence.contains("out of time order"), "{v:#?}");
+        let v = parse_verdicts("pass 1 #1 \"test02 typed\"\npass 2 #4 \"lobby\"\npass 3 #3 \"training\"", &checks[..3], &img);
+        assert!(!v[2].passed() && v[2].evidence.contains("before step 1"), "{v:#?}");
     }
 
     /// step 1, step 2, now - where `now` repeats step 1.

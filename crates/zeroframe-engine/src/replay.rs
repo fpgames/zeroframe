@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use zeroframe_core::{CaptureMapping, CapturedFrame, LumaGrid, Rect, TraceEvent, load_trace_events};
 
-use crate::review::{CheckItem, CheckKind, KeyframeLog, REVIEW_LOG_LINES, ReviewImage, checklist, input_log_text};
+use crate::review::{CheckItem, CheckKind, KeyframeLog, ReviewImage, checklist, input_log_text, review_log};
 use crate::suite::SuiteCaseSpec;
 
 /// Everything a rebuilt review shows the reviewer.
@@ -126,7 +126,7 @@ pub fn rebuild_review(run_dir: &Path, at_step: Option<u32>, case: Option<ReplayC
     for a in anomalies.iter().rev().take(3) {
         facts.push(format!("Anomaly: {a}"));
     }
-    let inputs = inputs[inputs.len().saturating_sub(REVIEW_LOG_LINES)..].to_vec();
+    let inputs = review_log(&inputs);
     Ok(ReplayedReview { step, task, checks, shots, inputs, facts })
 }
 

@@ -584,7 +584,7 @@ async fn a_closer_look_must_confirm_every_pass() {
     let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
     assert!(reviews[0].system.contains("First, before judging anything, write one line per screenshot"));
     assert!(reviews[1].system.contains("closer look"));
-    assert!(reviews[1].user.contains("Evidence named in the first review: \"shop dialog\""), "{}", reviews[1].user);
+    assert!(reviews[1].user.contains("The first review passed it. Evidence named: \"shop dialog\""), "{}", reviews[1].user);
     assert!(reviews[1].user.contains("#2 now"), "{}", reviews[1].user);
     // The rejected closer look sent the tester back to work with the reason.
     let retry = provider.agent_prompts().last().cloned().unwrap();
@@ -600,6 +600,38 @@ async fn a_closer_look_must_confirm_every_pass() {
     assert_eq!(transcripts.len(), 2);
     assert!(transcripts.iter().any(|t| t.contains("== closer look: The shop is open (#2) ==") && t.contains("reject")));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_closer_look_turns_a_misread_failure_into_unsure() {
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "done \"room open\"\n", "done \"room open\"\n"],
+        vec![
+            "#1: lobby\n#2: room\nfail 1 #2 \"a login button on the 2P seat\"\n",
+            "#2: room, 1P seated, a yellow play-with-bot button on the 2P seat\nreject \"it is the play-with-bot button, there is no login button\"\n",
+            "#1: lobby\n#2: room\npass 1 #2 \"room with 1P seated\"\n",
+            "#2: room, 1P seated\nconfirm\n",
+        ],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The room is open with 1P seated".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                ..opts("open a room")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    assert_eq!(provider.reviews(), 4);
+    let requests = provider.requests.lock().unwrap().clone();
+    let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
+    assert!(reviews[1].user.contains("The first review failed it."), "{}", reviews[1].user);
+    // The tester is told the failure was not confirmed, not that the run failed.
+    let retry = provider.agent_prompts().last().cloned().unwrap();
+    assert!(retry.contains("did not confirm the failure: it is the play-with-bot button"), "{retry}");
 }
 
 #[tokio::test]

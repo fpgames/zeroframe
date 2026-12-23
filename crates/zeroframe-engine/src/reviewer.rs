@@ -52,34 +52,70 @@ pub async fn review(provider: &dyn VisionProvider, input: &ReviewInput<'_>, usag
             .collect(),
     };
 
-    // A closer look only matters when the run would otherwise pass.
-    if input.mode == ReviewMode::CloseLook && !checks.is_empty() && checks.iter().all(ExpectationCheck::passed) {
-        let system = build_close_look_system_prompt();
+    if input.mode == ReviewMode::CloseLook && !checks.is_empty() {
+        // A failure may be a misreading: one the closer look does not confirm is only unsure.
         for (item, check) in input.checks.iter().zip(checks.iter_mut()) {
-            let cites = spread_cites(&cited_shots(check), CLOSE_LOOK_SHOTS);
-            let Some((jpeg, w, h)) = shots.close_sheet(&cites) else {
-                *check = ExpectationCheck::unsure(&item.text, "the cited screenshots could not be shown for a closer look")
-                    .with_kind(item.kind.name());
+            if check.verdict != "fail" {
                 continue;
-            };
-            let user = build_close_look_user_prompt(item, check, &cites, shots, input.inputs);
-            let max_tokens = 80 + 60 * cites.len() as u32;
-            let answer = ask(provider, &system, &user, &jpeg, w, h, max_tokens, usage).await;
-            let list = cites.iter().map(|c| format!("#{c}")).collect::<Vec<_>>().join(", ");
-            transcript.push_str(&transcript_entry(&format!("closer look: {} ({list})", item.text), &system, &user, &answer));
-            let why = match answer {
-                Ok(reply) => match parse_close_look(&reply) {
-                    Some(Ok(())) => continue,
-                    Some(Err(why)) => format!("a closer look at {list} did not confirm it: {why}"),
-                    None => format!("the closer look at {list} gave no answer"),
-                },
-                Err(e) => format!("the closer look request failed: {e}"),
-            };
-            *check = ExpectationCheck::unsure(&item.text, format!("{why} (first review said: {})", check.evidence))
+            }
+            let cites = spread_cites(&cited_shots(check), CLOSE_LOOK_SHOTS);
+            if cites.is_empty() {
+                continue;
+            }
+            let (list, answer) = closer_look(provider, input, item, check, &cites, &mut transcript, usage).await;
+            if let Some(Ok(reply)) = &answer
+                && let Some(Err(why)) = parse_close_look(reply)
+            {
+                *check = ExpectationCheck::unsure(
+                    &item.text,
+                    format!("a closer look at {list} did not confirm the failure: {why} (first review said: {})", check.evidence),
+                )
                 .with_kind(item.kind.name());
+            }
+        }
+        // A closer look at the passes only matters when the run would otherwise pass.
+        if checks.iter().all(ExpectationCheck::passed) {
+            for (item, check) in input.checks.iter().zip(checks.iter_mut()) {
+                let cites = spread_cites(&cited_shots(check), CLOSE_LOOK_SHOTS);
+                let (list, answer) = closer_look(provider, input, item, check, &cites, &mut transcript, usage).await;
+                let why = match answer {
+                    None => "the cited screenshots could not be shown for a closer look".to_string(),
+                    Some(Ok(reply)) => match parse_close_look(&reply) {
+                        Some(Ok(())) => continue,
+                        Some(Err(why)) => format!("a closer look at {list} did not confirm it: {why}"),
+                        None => format!("the closer look at {list} gave no answer"),
+                    },
+                    Some(Err(e)) => format!("the closer look request failed: {e}"),
+                };
+                *check = ExpectationCheck::unsure(&item.text, format!("{why} (first review said: {})", check.evidence))
+                    .with_kind(item.kind.name());
+            }
         }
     }
     ReviewOutput { checks, transcript }
+}
+
+/// Ask for a closer look at `check` on the screenshots `cites` alone: their list (`#2, #5`) and
+/// the answer, `None` when the screenshots cannot be shown.
+async fn closer_look(
+    provider: &dyn VisionProvider,
+    input: &ReviewInput<'_>,
+    item: &CheckItem,
+    check: &ExpectationCheck,
+    cites: &[usize],
+    transcript: &mut String,
+    usage: &mut TokenUsage,
+) -> (String, Option<Result<String, String>>) {
+    let list = cites.iter().map(|c| format!("#{c}")).collect::<Vec<_>>().join(", ");
+    let Some((jpeg, w, h)) = input.shots.close_sheet(cites) else {
+        return (list, None);
+    };
+    let system = build_close_look_system_prompt();
+    let user = build_close_look_user_prompt(item, check, cites, input.shots, input.inputs);
+    let max_tokens = 80 + 60 * cites.len() as u32;
+    let answer = ask(provider, &system, &user, &jpeg, w, h, max_tokens, usage).await;
+    transcript.push_str(&transcript_entry(&format!("closer look: {} ({list})", item.text), &system, &user, &answer));
+    (list, Some(answer))
 }
 
 fn mode_name(mode: ReviewMode) -> &'static str {
