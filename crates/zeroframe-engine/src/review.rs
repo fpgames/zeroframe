@@ -336,11 +336,12 @@ impl KeyframeLog {
 
     /// Of the first `end` screens, back in time order: the first screen; one of every distinct
     /// screen of the run (a page left and returned to is one screen), those on show longest first,
-    /// then the latest; the first state of a screen that changed state notably while on show; then
-    /// how each stage of the run ended and began, checkpoints and other screens spread over the
-    /// run. `MAX_REVIEW_FRAMES - 1` of them, or up to `MAX_REVIEW_FRAMES_WIDE - 1` when the
-    /// distinct screens and states need it.
-    fn pick(&self, end: usize) -> Vec<usize> {
+    /// then the latest; the first state of a screen that changed state notably while on show; how
+    /// any other stage ended or began when that differs notably from all of those and from `now`
+    /// (the same page with other content, as on a revisit); then how each stage ended and began,
+    /// checkpoints and other screens spread over the run. `MAX_REVIEW_FRAMES - 1` of them, or up to
+    /// `MAX_REVIEW_FRAMES_WIDE - 1` when the distinct screens and states need it.
+    fn pick(&self, end: usize, now: (&LumaGrid, Option<&MotionMask>)) -> Vec<usize> {
         if end < MAX_REVIEW_FRAMES {
             return (0..end).collect();
         }
@@ -385,9 +386,26 @@ impl KeyframeLog {
             .filter(|&&(a, b)| a != b && differs(a, b) >= NEW_STATE_SHARE)
             .map(|s| s.0)
             .collect();
-        let mut needed: Vec<usize> = std::iter::once(0).chain(one_each.iter().copied()).chain(states.iter().copied()).collect();
-        needed.sort_unstable();
-        needed.dedup();
+        let mut needed: Vec<usize> = Vec::new();
+        for i in std::iter::once(0).chain(one_each.iter().copied()).chain(states.iter().copied()) {
+            if !needed.contains(&i) {
+                needed.push(i);
+            }
+        }
+        // Content none of those show: a stage's end or start unlike every screenshot kept so far.
+        let unlike_now = |i: usize| {
+            let f = &self.frames[i];
+            share(changed_cells(now.0, now.1, &f.luma, f.mask.as_ref()), &f.luma) >= NEW_STATE_SHARE
+        };
+        let mut unseen: Vec<usize> = Vec::new();
+        for &(a, b) in &stages {
+            for i in [b, a] {
+                if !needed.contains(&i) && unlike_now(i) && needed.iter().all(|&k| differs(k, i) >= NEW_STATE_SHARE) {
+                    needed.push(i);
+                    unseen.push(i);
+                }
+            }
+        }
         let room = needed.len().clamp(MAX_REVIEW_FRAMES - 1, MAX_REVIEW_FRAMES_WIDE - 1);
         if end <= room {
             return (0..end).collect();
@@ -398,6 +416,7 @@ impl KeyframeLog {
         for i in std::iter::once(0)
             .chain(one_each)
             .chain(states)
+            .chain(unseen)
             .chain(spread(&lasts, room - 1))
             .chain(firsts)
             .chain(spread(&checkpoints, room))
@@ -429,7 +448,8 @@ impl KeyframeLog {
             now_label = format!("now (same picture since step {})", last.first_step);
             now_detail = with_checkpoints(now_label.clone(), &last.checkpoints);
         }
-        let earlier: Vec<&Keyframe> = self.pick(end).into_iter().map(|i| &self.frames[i]).collect();
+        let earlier: Vec<&Keyframe> =
+            self.pick(end, (&now.luma, now_mask.as_ref())).into_iter().map(|i| &self.frames[i]).collect();
         let mut labels: Vec<String> = earlier.iter().map(|k| k.label()).collect();
         let mut details: Vec<String> = earlier.iter().map(|k| k.detail()).collect();
         labels.push(now_label.clone());
@@ -867,6 +887,32 @@ mod tests {
         }
         assert_eq!(img.labels.last().unwrap(), "now (same picture since step 13)");
         assert!(img.labels.len() > MAX_REVIEW_FRAMES && img.labels.len() <= MAX_REVIEW_FRAMES_WIDE);
+    }
+
+    #[test]
+    fn the_same_page_with_other_content_is_kept_when_revisited() {
+        // A hero page (100) shown with one hero at step 4 and, after the menu, another at step 6:
+        // the same layout, 15% of the picture different, so one screen. Both contents are kept.
+        let mut log = KeyframeLog::default();
+        for (step, f) in [
+            (1, frame(10)),
+            (2, frame(30)),
+            (3, frame(50)),
+            (4, frame(100)),
+            (5, frame(150)),
+            (6, frame_with_band(100, 0.15)),
+            (7, frame(170)),
+            (8, frame(190)),
+            (9, frame(210)),
+            (10, frame(230)),
+        ] {
+            log.observed(step, &f, None);
+        }
+        let img = log.review_image(&frame(250), None);
+        for step in ["step 4", "step 6"] {
+            assert!(img.labels.iter().any(|l| l == step), "{step} missing: {:?}", img.labels);
+        }
+        assert!(img.same_screen(4, 6), "{:?}", img.labels);
     }
 
     #[test]
