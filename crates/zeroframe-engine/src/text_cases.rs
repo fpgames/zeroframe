@@ -23,6 +23,26 @@ struct RawCaseBlock {
     dsl_lines: Vec<String>,
     steps: Vec<String>,
     expected: Vec<String>,
+    preconditions: Vec<String>,
+    check_steps: Option<bool>,
+}
+
+/// Which list plain lines of a case go to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Steps,
+    Expected,
+    Preconditions,
+}
+
+const PRECONDITION_KEYS: [&str; 5] = ["preconditions", "precondition", "前提", "前提条件", "前置条件"];
+
+fn yes(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" | "是" | "开" | "开启" => Some(true),
+        "false" | "0" | "no" | "off" | "否" | "关" | "关闭" => Some(false),
+        _ => None,
+    }
 }
 
 /// Parse a Markdown (`.md`) or plain-text (`.txt`) black-box QA test document into a `TestSuiteSpec`.
@@ -50,11 +70,12 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
     let mut suite_retries: u32 = 0;
     let mut suite_default_max_steps: Option<u32> = None;
     let mut suite_fail_fast = false;
+    let mut suite_check_steps = false;
     let mut before_each_lines: Vec<String> = Vec::new();
 
     let mut cases: Vec<RawCaseBlock> = Vec::new();
     let mut current: Option<RawCaseBlock> = None;
-    let mut in_expected_section = false;
+    let mut section = Section::Steps;
     let mut in_dsl_fence = false;
     let mut loose_lines: Vec<String> = Vec::new();
 
@@ -111,7 +132,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                     cases.push(c);
                 }
             }
-            in_expected_section = false;
+            section = Section::Steps;
             continue;
         }
 
@@ -126,7 +147,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                 name: case_title,
                 ..Default::default()
             });
-            in_expected_section = false;
+            section = Section::Steps;
             continue;
         }
 
@@ -178,6 +199,29 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                         }
                     }
                 }
+                "check_steps" | "核对步骤" | "检查步骤" => {
+                    if let Some(on) = yes(val) {
+                        if let Some(ref mut cur) = current {
+                            cur.check_steps = Some(on);
+                        } else {
+                            suite_check_steps = on;
+                        }
+                        continue;
+                    }
+                }
+                k if PRECONDITION_KEYS.contains(&k) => {
+                    // `前提：…` on one line is a single precondition; a bare `前提：` opens a list.
+                    if val.is_empty() {
+                        section = Section::Preconditions;
+                    } else {
+                        let cur = current.get_or_insert_with(|| RawCaseBlock {
+                            name: fallback_name.to_string(),
+                            ..Default::default()
+                        });
+                        cur.preconditions.push(val.to_string());
+                    }
+                    continue;
+                }
                 "fail_fast" => {
                     if current.is_none() {
                         suite_fail_fast = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
@@ -191,7 +235,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                     continue;
                 }
                 "steps" | "操作步骤" | "步骤" => {
-                    in_expected_section = false;
+                    section = Section::Steps;
                     if !val.is_empty() {
                         let cur = current.get_or_insert_with(|| RawCaseBlock {
                             name: fallback_name.to_string(),
@@ -202,7 +246,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                     continue;
                 }
                 "expected" | "expect" | "assert" | "预期" | "预期结果" | "期望" | "期望结果" | "验证" | "断言" => {
-                    in_expected_section = true;
+                    section = Section::Expected;
                     if !val.is_empty() {
                         let cur = current.get_or_insert_with(|| RawCaseBlock {
                             name: fallback_name.to_string(),
@@ -219,14 +263,18 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
         // Section header without value (`步骤：` / `预期结果：` / `Steps:` / `Expected:`)
         let clean_header = line.trim_end_matches([':', '：']).trim().to_ascii_lowercase();
         if matches!(clean_header.as_str(), "steps" | "操作步骤" | "步骤" | "操作") {
-            in_expected_section = false;
+            section = Section::Steps;
             continue;
         }
         if matches!(
             clean_header.as_str(),
             "expected" | "expect" | "预期" | "预期结果" | "期望" | "期望结果" | "验证" | "断言"
         ) {
-            in_expected_section = true;
+            section = Section::Expected;
+            continue;
+        }
+        if PRECONDITION_KEYS.contains(&clean_header.as_str()) {
+            section = Section::Preconditions;
             continue;
         }
 
@@ -247,10 +295,10 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                 }
                 continue;
             }
-            if in_expected_section {
-                cur.expected.push(cleaned.to_string());
-            } else {
-                cur.steps.push(cleaned.to_string());
+            match section {
+                Section::Expected => cur.expected.push(cleaned.to_string()),
+                Section::Preconditions => cur.preconditions.push(cleaned.to_string()),
+                Section::Steps => cur.steps.push(cleaned.to_string()),
             }
         } else {
             loose_lines.push(cleaned.to_string());
@@ -300,6 +348,8 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                 task: None,
                 steps: b.steps,
                 expected: b.expected,
+                preconditions: b.preconditions,
+                check_steps: b.check_steps,
                 expect,
             }
         })
@@ -318,6 +368,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
         retries: suite_retries,
         freeze_threshold_steps: 4,
         fail_fast: suite_fail_fast,
+        check_steps: suite_check_steps,
         before_each: if before_each_lines.is_empty() {
             None
         } else {
@@ -347,7 +398,7 @@ pub fn format_blackbox_case_prompt(
             out.push_str(&format!("- {}\n", exp.trim()));
         }
         out.push_str(
-            "\nRules: Execute EVERY numbered step in order. Never claim a step happened without emitting its action line first. `done` is refused in a reply that also sends input: observe the resulting screen first. Send `done \"<summary>\"` alone once the current screen shows every expected outcome; a reviewer then checks each one on a fresh screenshot and the test continues if any is missing. If an expectation fails, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
+            "\nRules: Execute EVERY numbered step in order. Never claim a step happened without emitting its action line first. `done` is refused in a reply that also sends input: observe the resulting screen first. Send `done \"<summary>\"` alone once the screen has shown every expected outcome; a reviewer then checks each one on the run's screenshots and the test continues if any is missing. If an expectation fails, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
         );
     }
     out
@@ -499,6 +550,43 @@ done "ESC menu verified"
 
         assert_eq!(spec.cases[2].resolved_kind(), SuiteCaseKind::Dsl);
         assert!(spec.cases[2].script.as_deref().unwrap().contains("press esc"));
+    }
+
+    #[test]
+    fn parses_preconditions_and_step_checks() {
+        let md = r#"
+窗口: DemoGame
+核对步骤: 是
+
+## 用例1：切换账号进入训练场
+前置条件：
+- 使用账号 test02 登录
+步骤：
+1. 切换账号为 test02
+2. 从选人页进入训练场
+预期：
+- 进入训练场
+
+## Case 2: menu
+check_steps: no
+Preconditions: Logged in as guest
+1. Open the menu
+Expected: Menu is shown
+"#;
+        let spec = parse_text_suite(md, "fallback").unwrap();
+        assert!(spec.check_steps);
+        let a = &spec.cases[0];
+        assert_eq!(a.preconditions, vec!["使用账号 test02 登录"]);
+        assert_eq!(a.steps, vec!["切换账号为 test02", "从选人页进入训练场"]);
+        assert_eq!(a.expected, vec!["进入训练场"]);
+        assert_eq!(a.check_steps, None);
+        let b = &spec.cases[1];
+        assert_eq!(b.preconditions, vec!["Logged in as guest"]);
+        assert_eq!(b.steps, vec!["Open the menu"]);
+        assert_eq!(b.check_steps, Some(false));
+        assert!(a.compile_ai_task().unwrap().contains("Preconditions that must hold"));
+        assert!(!a.review_context(true).contains("1. 切换账号为 test02"));
+        assert!(a.review_context(false).contains("2. 从选人页进入训练场"));
     }
 
     #[test]

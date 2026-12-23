@@ -181,25 +181,48 @@ pub struct TestReport {
     pub screen_reactions: u32,
 }
 
-/// Verdict on one expectation, judged from the run's screenshots once the agent said it was done.
+/// Verdict on one check (a precondition, a step or an expected outcome), judged from the run's
+/// screenshots once the agent said it was done.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectationCheck {
     pub expectation: String,
+    /// What was checked: `precondition`, `step 2/3` or `expected`.
+    #[serde(default = "expected_kind")]
+    pub kind: String,
     /// `pass`, `fail` or `unsure`. Only `pass` with evidence counts.
     pub verdict: String,
     pub evidence: String,
-    /// The screenshots the reviewer cited, in the order given (e.g. `#2 step 3, checkpoint "shop"`).
+    /// The screenshots the reviewer cited, in the order given (e.g. `#2 step 3 (checkpoint "shop")`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<String>,
+}
+
+fn expected_kind() -> String {
+    "expected".into()
 }
 
 impl ExpectationCheck {
     pub fn unsure(expectation: &str, why: impl Into<String>) -> Self {
         Self {
             expectation: expectation.to_string(),
+            kind: expected_kind(),
             verdict: "unsure".into(),
             evidence: why.into(),
             frames: Vec::new(),
+        }
+    }
+
+    pub fn with_kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = kind.into();
+        self
+    }
+
+    /// The checked text, prefixed with its kind unless it is an expected outcome.
+    pub fn subject(&self) -> String {
+        if self.kind.is_empty() || self.kind == "expected" {
+            self.expectation.clone()
+        } else {
+            format!("[{}] {}", self.kind, self.expectation)
         }
     }
 

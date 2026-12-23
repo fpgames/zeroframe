@@ -18,10 +18,10 @@ use crate::executor::{
     execute_action, wait_for_screen_stable,
 };
 use crate::prompt::{
-    HISTORY_LINES, build_system_prompt, build_user_prompt, build_verify_system_prompt,
+    build_system_prompt, build_user_prompt, build_verify_system_prompt,
     build_verify_user_prompt, parse_verdicts,
 };
-use crate::review::KeyframeLog;
+use crate::review::{CheckItem, KeyframeLog, REVIEW_LOG_LINES, checklist, input_log_line};
 use crate::screen::ScreenWatch;
 
 /// After this many `done` claims the reviewer could not confirm, the run fails.
@@ -33,9 +33,17 @@ const MAX_THINK_SAMPLES: u32 = 12;
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub task: String,
-    /// What the screen must show for the run to pass, checked one by one on a fresh screenshot
+    /// What the screen must show for the run to pass, checked one by one on the run's screenshots
     /// once the agent says `done`. Empty: the task itself is the single expectation.
     pub expectations: Vec<String>,
+    /// What must hold for the run to count at all (e.g. the account it is logged in with),
+    /// checked like the expectations.
+    pub preconditions: Vec<String>,
+    /// Steps the reviewer checks were done as written and in this order. Empty: steps are not
+    /// checked one by one.
+    pub checked_steps: Vec<String>,
+    /// What the reviewer is told the run was about. `None`: the task.
+    pub review_task: Option<String>,
     pub target: CaptureTarget,
     pub mode: ExecutionMode,
     pub cursor_speed: CursorSpeed,
@@ -54,6 +62,9 @@ impl Default for RunOptions {
         Self {
             task: String::new(),
             expectations: Vec::new(),
+            preconditions: Vec::new(),
+            checked_steps: Vec::new(),
+            review_task: None,
             target: CaptureTarget::PrimaryDisplay,
             mode: ExecutionMode::default(),
             cursor_speed: CursorSpeed::Fast,
@@ -123,19 +134,8 @@ impl AgentRunner {
             });
         }
 
-        let expectations: Vec<String> = {
-            let listed: Vec<String> = opts
-                .expectations
-                .iter()
-                .map(|e| e.trim().to_string())
-                .filter(|e| !e.is_empty())
-                .collect();
-            if listed.is_empty() {
-                vec![format!("The task is complete: {}", opts.task.trim())]
-            } else {
-                listed
-            }
-        };
+        let checks = checklist(&opts.task, &opts.preconditions, &opts.checked_steps, &opts.expectations);
+        let mut input_log: Vec<String> = Vec::new();
 
         let coord_space = self.provider.coord_space();
         let system = build_system_prompt(coord_space, opts.game_testing);
@@ -400,6 +400,7 @@ impl AgentRunner {
                     }
                     facts.record(&action, &outcome);
                     history.push(outcome.history_line());
+                    input_log.extend(input_log_line(step, &action, &outcome));
                     if outcome.blocked {
                         let msg = format!(
                             "Stopped for safety: {}",
@@ -423,7 +424,7 @@ impl AgentRunner {
                         // Only a checkpoint with its screenshot counts as reached.
                         Action::Checkpoint { label } if outcome.ok => {
                             if let Some(shot) = outcome.keyframe.take() {
-                                keyframes.checkpoint(step, &label, shot.0);
+                                keyframes.checkpoint(step, &label, &shot.0, watch.ambient().as_ref());
                             }
                             checkpoints.push(label);
                         }
@@ -454,7 +455,7 @@ impl AgentRunner {
 
             if let Some(claim) = claimed_done.filter(|_| !finished_run) {
                 let (fresh, checks) = self
-                    .verify(&opts, &expectations, &claim, &facts, &keyframes, &anomalies, &history, step, &mut trace, &mut token_usage)
+                    .verify(&opts, &checks, &facts, &keyframes, &watch, &anomalies, &input_log, step, &mut trace, &mut token_usage)
                     .await;
                 let all_pass = !checks.is_empty() && checks.iter().all(ExpectationCheck::passed);
                 verification = checks;
@@ -468,7 +469,7 @@ impl AgentRunner {
                     .iter()
                     .enumerate()
                     .filter(|(_, c)| !c.passed())
-                    .map(|(i, c)| format!("{}. {} - {}: {}", i + 1, c.expectation, c.verdict, c.evidence))
+                    .map(|(i, c)| format!("{}. {} - {}: {}", i + 1, c.subject(), c.verdict, c.evidence))
                     .collect();
                 history.push(format!(
                     "done \"{claim}\" -> REJECTED by the reviewer: {}",
@@ -554,24 +555,28 @@ impl AgentRunner {
         Ok(report)
     }
 
-    /// Ask the model, as a strict reviewer with no stake in the claim, whether a fresh screenshot
-    /// shows each expectation. Anything not clearly shown is not a pass.
+    /// Ask the model, as a strict reviewer with no stake in the claim, whether the run's
+    /// screenshots show each check. Anything not clearly shown is not a pass. The reviewer is not
+    /// told what the tester claimed or how it named its checkpoints.
     #[allow(clippy::too_many_arguments)]
     async fn verify(
         &self,
         opts: &RunOptions,
-        expectations: &[String],
-        claim: &str,
+        checks: &[CheckItem],
         facts: &RunFacts,
         keyframes: &KeyframeLog,
+        watch: &ScreenWatch,
         anomalies: &[String],
-        history: &[String],
+        input_log: &[String],
         step: u32,
         trace: &mut Option<TestTraceRecorder>,
         token_usage: &mut TokenUsage,
     ) -> (Option<CapturedFrame>, Vec<ExpectationCheck>) {
         let unsure = |why: String| -> Vec<ExpectationCheck> {
-            expectations.iter().map(|e| ExpectationCheck::unsure(e, why.clone())).collect()
+            checks
+                .iter()
+                .map(|c| ExpectationCheck::unsure(&c.text, why.clone()).with_kind(c.kind.name()))
+                .collect()
         };
         let frame = match self
             .platform
@@ -582,7 +587,7 @@ impl AgentRunner {
             Err(e) => return (None, unsure(format!("could not capture the screen to check: {e}"))),
         };
         // The run's screens in time order, the current one last.
-        let shots = keyframes.review_image(&frame, "now, after the agent said done");
+        let shots = keyframes.review_image(&frame, watch.ambient().as_ref());
         let shot_path = trace.as_ref().and_then(|rec| {
             rec.save_screenshot(&format!("step{step:03}_verify"), &shots.jpeg)
                 .ok()
@@ -612,17 +617,16 @@ impl AgentRunner {
         for a in anomalies.iter().rev().take(3) {
             measured.push(format!("Anomaly: {a}"));
         }
-        for h in history.iter().rev().take(HISTORY_LINES).rev() {
-            measured.push(format!("Action: {h}"));
-        }
+        let inputs = &input_log[input_log.len().saturating_sub(REVIEW_LOG_LINES)..];
 
         let system = build_verify_system_prompt();
-        let user = build_verify_user_prompt(&opts.task, expectations, claim, &measured, &shots.labels);
+        let task = opts.review_task.as_deref().unwrap_or(&opts.task);
+        let user = build_verify_user_prompt(task, checks, &shots, inputs, &measured);
         let req = VisionRequest {
             system: system.clone(),
             user: user.clone(),
             jpeg: Some(shots.jpeg.clone()),
-            max_tokens: 80 + 80 * expectations.len() as u32,
+            max_tokens: 80 + 80 * checks.len() as u32,
             temperature: 0.0,
         };
         let mut reply = String::new();
@@ -646,7 +650,7 @@ impl AgentRunner {
 
         let checks = match outcome {
             Some(e) if reply.trim().is_empty() => unsure(format!("the reviewer request failed: {e}")),
-            _ => parse_verdicts(&reply, expectations, &shots.labels),
+            _ => parse_verdicts(&reply, checks, &shots),
         };
         if let Some(rec) = trace.as_mut() {
             for c in &checks {
@@ -657,7 +661,7 @@ impl AgentRunner {
                 };
                 let _ = rec.record(&TraceEvent::Assertion {
                     step,
-                    expectation: c.expectation.clone(),
+                    expectation: c.subject(),
                     passed: c.passed(),
                     verified: true,
                     detail: format!("{}: {}{cited}", c.verdict, c.evidence),

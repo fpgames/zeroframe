@@ -9,7 +9,7 @@ pub mod types;
 pub use coords::{CaptureMapping, CoordSpace, Point, Rect, fit_patch_aligned};
 pub use luma::{DirtyRect, FrameGate, LumaGrid};
 pub use motion::{
-    AmbientModel, ChangeDetector, MotionMask, StableDetector, changed_beyond_animation,
+    AmbientModel, ChangeDetector, MotionMask, StableDetector, changed_beyond_animation, changed_share,
 };
 pub use report::{
     SuiteCaseReport, SuiteReport, load_trace_events, render_run_html, render_run_junit_xml,

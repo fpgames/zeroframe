@@ -279,6 +279,16 @@ pub fn changed_beyond_animation(
     score.outside >= min_cells || is_global_shift(&score, ready.map_or(0.0, |a| a.motion_level()))
 }
 
+/// Share of the picture (0..=1) that differs between two frames, the screen's own animation
+/// ignored. The same measure [`changed_beyond_animation`] compares against a cell count.
+pub fn changed_share(reference: &LumaGrid, frame: &LumaGrid, ambient: Option<&AmbientModel>) -> f32 {
+    let mask = ambient
+        .filter(|a| a.is_ready())
+        .and_then(|a| a.mask())
+        .unwrap_or_else(|| MotionMask::for_grid(frame));
+    change_score(reference, frame, &mask).outside as f32 / frame.samples.len().max(1) as f32
+}
+
 /// Decides when a screen has settled, treating endlessly looping animation as settled.
 #[derive(Debug, Clone)]
 pub struct StableDetector {

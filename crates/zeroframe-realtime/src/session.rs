@@ -15,9 +15,8 @@ use zeroframe_core::{
     TestReport, TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget,
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
-use zeroframe_engine::prompt::{
-    HISTORY_LINES, build_verify_system_prompt, build_verify_user_prompt, parse_verdicts,
-};
+use zeroframe_engine::prompt::{build_verify_system_prompt, build_verify_user_prompt, parse_verdicts};
+use zeroframe_engine::review::{REVIEW_LOG_LINES, checklist, input_log_line};
 use zeroframe_engine::{
     ExecutionContext, KeyframeLog, ScreenWatch, bind_target, build_system_prompt, build_user_prompt,
     ensure_target_focused, execute_action, executor::wait_for_screen_stable,
@@ -40,6 +39,10 @@ pub struct RealtimeRunOptions {
     pub task: String,
     /// What the screen must show for the run to pass; empty means the task itself.
     pub expectations: Vec<String>,
+    /// What must hold for the run to count at all, checked like the expectations.
+    pub preconditions: Vec<String>,
+    /// Steps the reviewer checks were done as written and in this order.
+    pub checked_steps: Vec<String>,
     pub target: CaptureTarget,
     pub mode: ExecutionMode,
     pub coord_space: CoordSpace,
@@ -64,6 +67,8 @@ impl Default for RealtimeRunOptions {
             api_key: None,
             task: String::new(),
             expectations: Vec::new(),
+            preconditions: Vec::new(),
+            checked_steps: Vec::new(),
             target: CaptureTarget::PrimaryDisplay,
             mode: ExecutionMode::default(),
             coord_space: CoordSpace::Norm1000,
@@ -185,19 +190,8 @@ impl RealtimeAgentRunner {
         let mut rejected_done = 0u32;
         let mut keyframes = KeyframeLog::default();
         let mut screen_reactions = 0u32;
-        let expectations: Vec<String> = {
-            let listed: Vec<String> = opts
-                .expectations
-                .iter()
-                .map(|e| e.trim().to_string())
-                .filter(|e| !e.is_empty())
-                .collect();
-            if listed.is_empty() {
-                vec![format!("The task is complete: {}", opts.task.trim())]
-            } else {
-                listed
-            }
-        };
+        let checks = checklist(&opts.task, &opts.preconditions, &opts.checked_steps, &opts.expectations);
+        let mut input_log: Vec<String> = Vec::new();
 
         for step in 1..=opts.max_turns {
             last_step = step;
@@ -438,6 +432,7 @@ impl RealtimeAgentRunner {
                         step_inputs += 1;
                     }
                     history.push(outcome.history_line());
+                    input_log.extend(input_log_line(step, &action, &outcome));
                     if outcome.blocked {
                         let msg = format!(
                             "Stopped for safety: {}",
@@ -460,7 +455,7 @@ impl RealtimeAgentRunner {
                     match action {
                         Action::Checkpoint { label } if outcome.ok => {
                             if let Some(shot) = outcome.keyframe.take() {
-                                keyframes.checkpoint(step, &label, shot.0);
+                                keyframes.checkpoint(step, &label, &shot.0, watch.ambient().as_ref());
                             }
                             checkpoints.push(label);
                         }
@@ -499,7 +494,7 @@ impl RealtimeAgentRunner {
                     .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
                     .await
                     .map_err(|e| RealtimeError::Platform(e.to_string()))?;
-                let shots = keyframes.review_image(&fresh, "now, after the agent said done");
+                let shots = keyframes.review_image(&fresh, watch.ambient().as_ref());
                 if let Some(ref mut rec) = trace {
                     let shot = rec
                         .save_screenshot(&format!("step_{step}_verify"), &shots.jpeg)
@@ -518,14 +513,12 @@ impl RealtimeAgentRunner {
                         if r { "yes" } else { "no" }
                     ));
                 }
-                for h in history.iter().rev().take(HISTORY_LINES).rev() {
-                    facts.push(format!("Action: {h}"));
-                }
+                let inputs = &input_log[input_log.len().saturating_sub(REVIEW_LOG_LINES)..];
                 // The session's instructions are the agent's; this turn carries the reviewer's own.
                 let prompt = format!(
                     "{}\n\n{}",
                     build_verify_system_prompt(),
-                    build_verify_user_prompt(&opts.task, &expectations, &claim, &facts, &shots.labels)
+                    build_verify_user_prompt(&opts.task, &checks, &shots, inputs, &facts)
                 );
                 let reply = self
                     .realtime_reply(transport, opts.provider, &shots.jpeg, &prompt, opts.turn_timeout_ms)
@@ -539,20 +532,28 @@ impl RealtimeAgentRunner {
                     reply.as_deref().unwrap_or(""),
                 );
                 let checks = match reply {
-                    Ok(text) => parse_verdicts(&text, &expectations, &shots.labels),
-                    Err(e) => expectations
+                    Ok(text) => parse_verdicts(&text, &checks, &shots),
+                    Err(e) => checks
                         .iter()
-                        .map(|x| ExpectationCheck::unsure(x, format!("the reviewer request failed: {e}")))
+                        .map(|c| {
+                            ExpectationCheck::unsure(&c.text, format!("the reviewer request failed: {e}"))
+                                .with_kind(c.kind.name())
+                        })
                         .collect(),
                 };
                 if let Some(ref mut rec) = trace {
                     for c in &checks {
+                        let cited = if c.frames.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", c.frames.join(", "))
+                        };
                         let _ = rec.record(&TraceEvent::Assertion {
                             step,
-                            expectation: c.expectation.clone(),
+                            expectation: c.subject(),
                             passed: c.passed(),
                             verified: true,
-                            detail: format!("{}: {}", c.verdict, c.evidence),
+                            detail: format!("{}: {}{cited}", c.verdict, c.evidence),
                         });
                     }
                 }
@@ -568,7 +569,7 @@ impl RealtimeAgentRunner {
                     .iter()
                     .enumerate()
                     .filter(|(_, c)| !c.passed())
-                    .map(|(i, c)| format!("{}. {} - {}: {}", i + 1, c.expectation, c.verdict, c.evidence))
+                    .map(|(i, c)| format!("{}. {} - {}: {}", i + 1, c.subject(), c.verdict, c.evidence))
                     .collect();
                 history.push(format!(
                     "done \"{claim}\" -> REJECTED by the reviewer: {}",

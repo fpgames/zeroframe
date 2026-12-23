@@ -42,16 +42,16 @@ pub struct ActionOutcome {
     pub blocked: bool,
     /// Screenshot taken by a `checkpoint`.
     #[serde(skip)]
-    pub keyframe: Option<Jpeg>,
+    pub keyframe: Option<Keyshot>,
 }
 
-/// JPEG bytes that print as their size.
+/// A captured frame that prints as its size.
 #[derive(Clone)]
-pub struct Jpeg(pub Vec<u8>);
+pub struct Keyshot(pub Box<CapturedFrame>);
 
-impl std::fmt::Debug for Jpeg {
+impl std::fmt::Debug for Keyshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Jpeg({} bytes)", self.0.len())
+        write!(f, "Keyshot({}x{}, {} bytes)", self.0.width, self.0.height, self.0.jpeg.len())
     }
 }
 
@@ -489,7 +489,7 @@ pub async fn execute_action(
                             });
                         }
                         note = Some(shot_path.map_or_else(|| "screenshot taken".into(), |p| format!("saved {p}")));
-                        keyframe = Some(Jpeg(frame.jpeg));
+                        keyframe = Some(Keyshot(Box::new(frame)));
                     })
                 }
             }

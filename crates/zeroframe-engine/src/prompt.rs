@@ -1,5 +1,7 @@
 use zeroframe_core::{CapturedFrame, CoordSpace, ExpectationCheck};
 
+use crate::review::{CheckItem, CheckKind, ReviewImage};
+
 /// How many recent action results the model sees.
 pub const HISTORY_LINES: usize = 10;
 
@@ -94,74 +96,150 @@ pub fn build_user_prompt(
 }
 
 pub fn build_verify_system_prompt() -> String {
-    r#"You are a strict QA reviewer. A tester agent claims its goal is met. Judge ONLY from the attached screenshots and the measured facts.
+    r#"You are a strict QA reviewer. Judge ONLY from the attached screenshots and what the test engine measured. Nobody's description of the run is evidence.
 The image holds the run's screenshots in time order, each numbered in its top-left corner (left to right, then top to bottom); the last one is the screen right now.
-For every numbered expectation reply exactly one line:
+For every numbered check reply exactly one line:
 pass <n> #<shot>[,#<shot>...] "<what those screenshots show that proves it>"
 fail <n> #<shot> "<what contradicts it>"
 unsure <n> "<what is missing>"
 Rules:
-- pass only with evidence you can point at in the cited screenshots, cited in the order things happened. The agent's summary, its assert lines and checkpoint names are claims, not evidence.
-- An expectation about an earlier moment (a screen that opened and was closed again) is judged on the screenshot of that moment. If no screenshot shows it, answer unsure.
-- One line per expectation, no other text."#
+- pass only with evidence you can point at in the cited screenshots, cited in the order things happened.
+- Something that happens (moving, jumping, opening, switching, loading, changing) needs a cited screenshot before it and one after it that visibly differ. Screenshots the engine measured as the same picture or almost the same show that nothing visible happened between them.
+- Name what a screenshot shows from what is on it (title, layout, text), not from the step it was taken at.
+- [precondition] and [step] checks must be shown done the way they are written (the stated account, item, menu or route), steps in their order. If the screenshots or the inputs show another way, fail.
+- A check about an earlier moment is judged on the screenshot of that moment. If no screenshot shows it, or it is too small to read, answer unsure.
+- One line per check, no other text."#
         .to_string()
 }
 
+/// The reviewer's question: the task, the measured screenshots and inputs, and the checks. The
+/// tester's own words (its summary, checkpoint names, assert lines) are left out.
 pub fn build_verify_user_prompt(
     task: &str,
-    expectations: &[String],
-    claim: &str,
+    checks: &[CheckItem],
+    shots: &ReviewImage,
+    inputs: &[String],
     facts: &[String],
-    shots: &[String],
 ) -> String {
-    let mut out = format!("Task: {task}\nAgent's claim (unverified): {claim}\n\nScreenshots:\n");
-    for (i, s) in shots.iter().enumerate() {
-        out.push_str(&format!("#{} {s}\n", i + 1));
+    let mut out = format!("Task given to the tester:\n{}\n\nScreenshots, as measured by the test engine:\n", task.trim());
+    for line in shots.shot_lines() {
+        out.push_str(&line);
+        out.push('\n');
     }
-    out.push_str("\nExpectations:\n");
-    for (i, e) in expectations.iter().enumerate() {
-        out.push_str(&format!("{}. {e}\n", i + 1));
+    if !inputs.is_empty() {
+        out.push_str("\nInputs the engine sent, with results:\n");
+        for line in inputs {
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     if !facts.is_empty() {
-        out.push_str("\nMeasured by the test engine:\n");
+        out.push_str("\nOther measurements:\n");
         for f in facts {
             out.push_str("- ");
             out.push_str(f);
             out.push('\n');
         }
     }
-    out.push_str("\nOne verdict line per expectation:");
+    out.push_str("\nChecks:\n");
+    for (i, c) in checks.iter().enumerate() {
+        out.push_str(&format!("{}. [{}] {}\n", i + 1, c.kind.name(), c.text));
+    }
+    out.push_str("\nOne verdict line per check:");
     out
 }
 
-/// `#2,#5 "text"` -> ([2, 5], "text").
+/// `#2,#5 "text"`, `#5,6,8`, `#5-#8`, `#5、#6` -> (shots, "text"). After a list separator or a
+/// range sign a number belongs to the citation even without its `#`.
 fn split_citations(rest: &str) -> (Vec<usize>, String) {
-    let mut cites = Vec::new();
-    let mut s = rest.trim_start();
-    loop {
-        s = s.trim_start_matches([',', ' ', '\t']);
-        let Some(after) = s.strip_prefix('#') else { break };
-        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-        if digits.is_empty() {
-            break;
+    let c: Vec<char> = rest.chars().collect();
+    let n = c.len();
+    let skip_ws = |mut i: usize| {
+        while i < n && c[i].is_whitespace() {
+            i += 1;
         }
-        cites.push(digits.parse().unwrap_or(0));
-        s = &after[digits.len()..];
+        i
+    };
+    // An optional (or required) `#` and digits at `i`: (number, index after it).
+    let number = |i: usize, need_hash: bool| -> Option<(usize, usize)> {
+        let mut j = i;
+        if j < n && (c[j] == '#' || c[j] == '＃') {
+            j += 1;
+        } else if need_hash {
+            return None;
+        }
+        let digits_from = j;
+        while j < n && c[j].is_ascii_digit() {
+            j += 1;
+        }
+        (j > digits_from).then(|| (c[digits_from..j].iter().collect::<String>().parse().unwrap_or(usize::MAX), j))
+    };
+    let mut cites = Vec::new();
+    let mut i = skip_ws(0);
+    if let Some((first, after)) = number(i, true) {
+        cites.push(first);
+        i = after;
+        loop {
+            let j = skip_ws(i);
+            if j >= n {
+                i = j;
+                break;
+            }
+            match c[j] {
+                '-' | '–' | '—' | '~' | '～' => {
+                    let Some((to, after)) = number(skip_ws(j + 1), false) else { break };
+                    let from = cites.last().copied().unwrap_or(0);
+                    if to > from && to - from <= 32 {
+                        cites.extend(from + 1..=to);
+                    } else {
+                        cites.push(to);
+                    }
+                    i = after;
+                }
+                ',' | '，' | '、' | ';' | '；' | '&' | '+' | '/' => match number(skip_ws(j + 1), false) {
+                    Some((v, after)) => {
+                        cites.push(v);
+                        i = after;
+                    }
+                    None => {
+                        i = j + 1;
+                        break;
+                    }
+                },
+                '#' | '＃' => match number(j, true) {
+                    Some((v, after)) => {
+                        cites.push(v);
+                        i = after;
+                    }
+                    None => break,
+                },
+                _ => break,
+            }
+        }
     }
-    (cites, s.trim().trim_matches('"').trim().to_string())
+    let tail: String = c[i.min(n)..].iter().collect();
+    let evidence = tail
+        .trim()
+        .trim_start_matches([':', '：'])
+        .trim()
+        .trim_matches(['"', '“', '”', '「', '」'])
+        .trim()
+        .to_string();
+    (cites, evidence)
 }
 
-/// Read the reviewer's verdict lines against the numbered screenshots `shots`. An expectation
-/// that was skipped, given contradicting verdicts, passed without evidence or without a valid
-/// screenshot citation is `unsure`, never a pass.
-pub fn parse_verdicts(reply: &str, expectations: &[String], shots: &[String]) -> Vec<ExpectationCheck> {
+/// Read the reviewer's verdict lines against the numbered screenshots. A check that was skipped,
+/// given contradicting verdicts, passed without evidence or without a valid screenshot citation,
+/// passed on screenshots that are all the same picture, or a step shown done before an earlier
+/// step, is `unsure`, never a pass.
+pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) -> Vec<ExpectationCheck> {
     struct Seen {
         verdict: String,
         evidence: String,
         cites: Vec<usize>,
         conflict: bool,
     }
-    let mut found: Vec<Option<Seen>> = (0..expectations.len()).map(|_| None).collect();
+    let mut found: Vec<Option<Seen>> = (0..checks.len()).map(|_| None).collect();
     for line in reply.lines() {
         let line = line.trim().trim_start_matches(['-', '*', ' ']).trim();
         let mut parts = line.splitn(3, char::is_whitespace);
@@ -176,7 +254,7 @@ pub fn parse_verdicts(reply: &str, expectations: &[String], shots: &[String]) ->
         else {
             continue;
         };
-        if n == 0 || n > expectations.len() {
+        if n == 0 || n > checks.len() {
             continue;
         }
         let (cites, evidence) = split_citations(parts.next().unwrap_or(""));
@@ -197,45 +275,82 @@ pub fn parse_verdicts(reply: &str, expectations: &[String], shots: &[String]) ->
         }
     }
     let shot_count = shots.len().max(1);
-    expectations
+    let list = |cites: &[usize]| cites.iter().map(|c| format!("#{c}")).collect::<Vec<_>>().join(", ");
+    let mut cited: Vec<Vec<usize>> = Vec::with_capacity(checks.len());
+    let mut out: Vec<ExpectationCheck> = checks
         .iter()
         .zip(found)
-        .map(|(e, f)| {
-            let Some(mut seen) = f else {
-                return ExpectationCheck::unsure(e, "the reviewer gave no verdict");
-            };
-            if seen.conflict {
-                return ExpectationCheck::unsure(e, "the reviewer gave conflicting verdicts");
-            }
-            if seen.cites.is_empty() && shot_count == 1 {
-                seen.cites.push(1);
-            }
-            if let Some(bad) = seen.cites.iter().find(|&&c| c == 0 || c > shot_count) {
-                return ExpectationCheck::unsure(e, format!("cited screenshot #{bad} does not exist"));
-            }
-            if seen.verdict == "pass" {
-                if seen.evidence.is_empty() {
-                    return ExpectationCheck::unsure(e, "pass without stated evidence");
+        .map(|(item, f)| {
+            let unsure = |why: String| ExpectationCheck::unsure(&item.text, why).with_kind(item.kind.name());
+            let check = (|| {
+                let Some(mut seen) = f else {
+                    return (unsure("the reviewer gave no verdict".into()), Vec::new());
+                };
+                if seen.conflict {
+                    return (unsure("the reviewer gave conflicting verdicts".into()), Vec::new());
                 }
-                if seen.cites.is_empty() {
-                    return ExpectationCheck::unsure(e, "pass without citing a screenshot");
+                seen.cites.dedup();
+                if seen.cites.is_empty() && shot_count == 1 {
+                    seen.cites.push(1);
                 }
-                if seen.cites.windows(2).any(|w| w[1] < w[0]) {
-                    return ExpectationCheck::unsure(e, "screenshots cited out of time order");
+                if let Some(bad) = seen.cites.iter().find(|&&c| c == 0 || c > shot_count) {
+                    return (unsure(format!("cited screenshot #{bad} does not exist")), Vec::new());
                 }
-            }
-            ExpectationCheck {
-                expectation: e.clone(),
-                frames: seen
-                    .cites
-                    .iter()
-                    .map(|&c| format!("#{c} {}", shots.get(c - 1).map_or("", String::as_str)).trim().to_string())
-                    .collect(),
-                verdict: seen.verdict,
-                evidence: seen.evidence,
-            }
+                if seen.verdict == "pass" {
+                    if seen.evidence.is_empty() {
+                        return (unsure("pass without stated evidence".into()), Vec::new());
+                    }
+                    if seen.cites.is_empty() {
+                        return (unsure("pass without citing a screenshot".into()), Vec::new());
+                    }
+                    if seen.cites.windows(2).any(|w| w[1] < w[0]) {
+                        return (unsure("screenshots cited out of time order".into()), Vec::new());
+                    }
+                    if seen.cites.len() >= 2 && seen.cites.windows(2).all(|w| shots.same_picture(w[0], w[1])) {
+                        return (
+                            unsure(format!(
+                                "the cited screenshots {} are the same picture: nothing visibly happened between them (reviewer said: {})",
+                                list(&seen.cites),
+                                seen.evidence
+                            )),
+                            Vec::new(),
+                        );
+                    }
+                }
+                let check = ExpectationCheck {
+                    expectation: item.text.clone(),
+                    kind: item.kind.name(),
+                    frames: seen
+                        .cites
+                        .iter()
+                        .map(|&c| format!("#{c} {}", shots.details.get(c - 1).map_or("", String::as_str)).trim().to_string())
+                        .collect(),
+                    verdict: seen.verdict,
+                    evidence: seen.evidence,
+                };
+                (check, seen.cites)
+            })();
+            cited.push(check.1);
+            check.0
         })
-        .collect()
+        .collect();
+    // Steps must be shown done in their order.
+    let mut latest: Option<(usize, usize)> = None;
+    for ((item, check), cites) in checks.iter().zip(out.iter_mut()).zip(&cited) {
+        let CheckKind::Step { n, .. } = item.kind else { continue };
+        let Some(&done_at) = cites.iter().max().filter(|_| check.passed()) else { continue };
+        match latest {
+            Some((prev, prev_at)) if done_at < prev_at => {
+                *check = ExpectationCheck::unsure(
+                    &item.text,
+                    format!("shown done (#{done_at}) before step {prev} (#{prev_at}), which comes first"),
+                )
+                .with_kind(item.kind.name());
+            }
+            _ => latest = Some((n, done_at)),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -278,19 +393,30 @@ mod tests {
         assert!(p.contains("1280x765 px"));
     }
 
+    fn expected(texts: &[&str]) -> Vec<CheckItem> {
+        texts
+            .iter()
+            .map(|t| CheckItem { kind: CheckKind::Expected, text: t.to_string() })
+            .collect()
+    }
+
+    fn shots(labels: &[&str]) -> ReviewImage {
+        ReviewImage::described(labels.iter().map(|s| s.to_string()).collect())
+    }
+
     #[test]
     fn verdicts_default_to_unsure_and_only_pass_counts() {
-        let exp = vec!["menu open".to_string(), "volume at 0".to_string(), "saved".to_string()];
-        let shots = vec!["step 1".to_string(), "now".to_string()];
+        let exp = expected(&["menu open", "volume at 0", "saved"]);
         let v = parse_verdicts(
             "pass 1 #2 \"menu visible\"\n- FAIL 2: #1 \"slider at 80\"\nnonsense\npass 9 #1 \"x\"",
             &exp,
-            &shots,
+            &shots(&["step 1", "now"]),
         );
         assert_eq!(v.len(), 3);
         assert!(v[0].passed());
         assert_eq!(v[0].evidence, "menu visible");
         assert_eq!(v[0].frames, vec!["#2 now"]);
+        assert_eq!(v[0].kind, "expected");
         assert_eq!(v[1].verdict, "fail");
         assert_eq!(v[2].verdict, "unsure");
         assert!(!v[2].passed());
@@ -298,12 +424,12 @@ mod tests {
 
     #[test]
     fn a_pass_needs_evidence_a_citation_and_no_contradiction() {
-        let exp: Vec<String> = (1..=6).map(|i| format!("e{i}")).collect();
-        let shots: Vec<String> = ["start", "training", "menu", "now"].iter().map(|s| s.to_string()).collect();
+        let exp = expected(&["e1", "e2", "e3", "e4", "e5", "e6"]);
+        let sheet = shots(&["start", "training", "menu", "now"]);
         let v = parse_verdicts(
             "pass 1\npass 2 #2 \"\"\npass 3 #2 \"seen\"\nfail 3 #4 \"gone\"\npass 4 \"no shot\"\npass 5 #3,#2 \"backwards\"\npass 6 #2, #3 \"training then menu\"",
             &exp,
-            &shots,
+            &sheet,
         );
         assert!(v[..5].iter().all(|c| !c.passed() && c.verdict == "unsure"), "{v:#?}");
         assert!(v[2].evidence.contains("conflicting"));
@@ -312,10 +438,92 @@ mod tests {
         assert!(v[5].passed());
         assert_eq!(v[5].frames, vec!["#2 training", "#3 menu"]);
         // With a single screenshot the citation is implied.
-        let one = parse_verdicts("pass 1 \"visible\"", &exp[..1], &["now".to_string()]);
+        let one = parse_verdicts("pass 1 \"visible\"", &exp[..1], &shots(&["now"]));
         assert!(one[0].passed());
         // A pass with an empty evidence string never counts, however it was built.
         let bare = ExpectationCheck { evidence: " ".into(), ..one[0].clone() };
         assert!(!bare.passed());
+    }
+
+    #[test]
+    fn citation_lists_and_ranges_are_read_whole() {
+        let cases: &[(&str, &[usize], &str)] = &[
+            ("#5,6,8 \"a\"", &[5, 6, 8], "a"),
+            ("#5, 6, 8 \"a\"", &[5, 6, 8], "a"),
+            ("#5-#8 \"a\"", &[5, 6, 7, 8], "a"),
+            ("#5-8 a", &[5, 6, 7, 8], "a"),
+            ("#5–7 \"a\"", &[5, 6, 7], "a"),
+            ("#5、#6 “a”", &[5, 6], "a"),
+            ("#5 #6 \"a\"", &[5, 6], "a"),
+            ("#2, \"a\"", &[2], "a"),
+            ("#3: \"3 enemies left\"", &[3], "3 enemies left"),
+            ("#3 3 enemies left", &[3], "3 enemies left"),
+            ("#8-#5 \"a\"", &[8, 5], "a"),
+            ("\"no shot\"", &[], "no shot"),
+        ];
+        for (text, want, evidence) in cases {
+            let (cites, ev) = split_citations(text);
+            assert_eq!(&cites, want, "{text}");
+            assert_eq!(ev, *evidence, "{text}");
+        }
+        // Every listed screenshot is checked, so a missing one is caught.
+        let exp = expected(&["e1"]);
+        let v = parse_verdicts("pass 1 #2,3,9 \"x\"", &exp, &shots(&["a", "b", "c", "now"]));
+        assert!(v[0].evidence.contains("#9 does not exist"), "{v:#?}");
+        let v = parse_verdicts("pass 1 #3,2 \"x\"", &exp, &shots(&["a", "b", "c", "now"]));
+        assert!(v[0].evidence.contains("order"), "{v:#?}");
+    }
+
+    #[test]
+    fn steps_must_be_shown_in_order_and_identical_shots_prove_no_change() {
+        let checks = vec![
+            CheckItem { kind: CheckKind::Precondition, text: "account test02".into() },
+            CheckItem { kind: CheckKind::Step { n: 1, of: 2 }, text: "switch account".into() },
+            CheckItem { kind: CheckKind::Step { n: 2, of: 2 }, text: "enter training".into() },
+            CheckItem { kind: CheckKind::Expected, text: "character moved".into() },
+        ];
+        let sheet = shots(&["a", "b", "c", "now"]);
+        let v = parse_verdicts(
+            "pass 1 #1 \"test02 typed\"\npass 2 #3 \"account list shows test02\"\npass 3 #2 \"training\"\npass 4 #3,#4 \"moved left\"",
+            &checks,
+            &sheet,
+        );
+        assert!(v[0].passed() && v[1].passed() && v[3].passed(), "{v:#?}");
+        assert_eq!(v[0].kind, "precondition");
+        assert_eq!(v[2].kind, "step 2/2");
+        assert!(!v[2].passed() && v[2].evidence.contains("before step 1"), "{v:#?}");
+
+        // Screenshots #1 and #3 are one picture (the screen went back): no movement between them.
+        let img = first_and_last_identical();
+        let v = parse_verdicts("pass 1 #1,#3 \"jumped then moved left\"", &checks[3..], &img);
+        assert!(!v[0].passed() && v[0].evidence.contains("same picture"), "{v:#?}");
+        let v = parse_verdicts("pass 1 #1,#2 \"moved left\"", &checks[3..], &img);
+        assert!(v[0].passed(), "{v:#?}");
+    }
+
+    /// step 1, step 2, now - where `now` repeats step 1.
+    fn first_and_last_identical() -> ReviewImage {
+        let mut log = crate::review::KeyframeLog::default();
+        let mut a = frame();
+        a.jpeg = tiny_jpeg(0);
+        log.observed(1, &a, None);
+        let mut b = frame();
+        b.luma = LumaGrid::solid(200);
+        b.jpeg = tiny_jpeg(200);
+        log.observed(2, &b, None);
+        let img = log.review_image(&a, None);
+        assert_eq!(img.labels, vec!["step 1", "step 2", "now"]);
+        assert!(img.same_picture(1, 3) && !img.same_picture(1, 2));
+        assert!(img.shot_lines()[2].ends_with("100% of the picture differs from #2"), "{:?}", img.shot_lines());
+        img
+    }
+
+    fn tiny_jpeg(shade: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(64, 40, image::Rgb([shade, shade, shade]));
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
+            .encode(img.as_raw(), 64, 40, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        out
     }
 }

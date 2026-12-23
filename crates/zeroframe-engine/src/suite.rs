@@ -143,6 +143,14 @@ pub struct SuiteCaseSpec {
     /// Natural-language visual expectations to verify before marking the case passed.
     #[serde(default)]
     pub expected: Vec<String>,
+    /// What must hold for the case to count at all (e.g. "logged in as test02"). The reviewer
+    /// checks each one like an expectation.
+    #[serde(default)]
+    pub preconditions: Vec<String>,
+    /// Have the reviewer check that every step was done as written, in order. Default: the
+    /// suite's `check_steps`.
+    #[serde(default)]
+    pub check_steps: Option<bool>,
     #[serde(default)]
     pub expect: CaseExpectations,
 }
@@ -164,30 +172,51 @@ impl SuiteCaseSpec {
 
     /// Build the AI black-box prompt from either `task` or natural-language `steps` + `expected`.
     pub fn compile_ai_task(&self) -> Result<String> {
+        let mut full = if let Some(ref task) = self.task
+            && !task.trim().is_empty()
+        {
+            let mut full = task.clone();
+            if !self.expected.is_empty() {
+                full.push_str("\n\nExpected outcomes to verify visually:\n");
+                for e in &self.expected {
+                    full.push_str(&format!("- {}\n", e.trim()));
+                }
+            }
+            full
+        } else if !self.steps.is_empty() || !self.expected.is_empty() {
+            crate::text_cases::format_blackbox_case_prompt(&self.name, &self.steps, &self.expected)
+        } else {
+            bail!(
+                "AI case `{}` requires `task` or natural-language `steps`",
+                self.name
+            )
+        };
+        let preconditions: Vec<&str> = self.preconditions.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+        if !preconditions.is_empty() {
+            full.push_str("\n\nPreconditions that must hold (a reviewer checks them):\n");
+            for p in preconditions {
+                full.push_str(&format!("- {p}\n"));
+            }
+        }
+        Ok(full)
+    }
+
+    /// What the reviewer is told the case is about: its task, or its name and the steps the tester
+    /// was given when those are not checked one by one.
+    pub fn review_context(&self, check_steps: bool) -> String {
         if let Some(ref task) = self.task
             && !task.trim().is_empty()
         {
-            if self.expected.is_empty() {
-                return Ok(task.clone());
-            }
-            let mut full = task.clone();
-            full.push_str("\n\nExpected outcomes to verify visually:\n");
-            for e in &self.expected {
-                full.push_str(&format!("- {}\n", e.trim()));
-            }
-            return Ok(full);
+            return task.trim().to_string();
         }
-        if !self.steps.is_empty() || !self.expected.is_empty() {
-            return Ok(crate::text_cases::format_blackbox_case_prompt(
-                &self.name,
-                &self.steps,
-                &self.expected,
-            ));
+        let mut out = format!("Black-box test case: {}", self.name);
+        if !check_steps && !self.steps.is_empty() {
+            out.push_str("\nSteps the tester was given:");
+            for (i, step) in self.steps.iter().enumerate() {
+                out.push_str(&format!("\n{}. {}", i + 1, step.trim()));
+            }
         }
-        bail!(
-            "AI case `{}` requires `task` or natural-language `steps`",
-            self.name
-        )
+        out
     }
 }
 
@@ -218,6 +247,9 @@ pub struct TestSuiteSpec {
     pub fail_fast: bool,
     #[serde(default)]
     pub before_each: Option<BeforeEachScript>,
+    /// Default for every case's `check_steps`.
+    #[serde(default)]
+    pub check_steps: bool,
     pub cases: Vec<SuiteCaseSpec>,
 }
 
@@ -974,9 +1006,13 @@ impl SuiteRunner {
         };
 
         let runner = AgentRunner::new(Arc::clone(&self.platform), provider);
+        let check_steps = case.check_steps.unwrap_or(spec.check_steps);
         let run_opts = RunOptions {
             task,
             expectations: case.expected.clone(),
+            preconditions: case.preconditions.clone(),
+            checked_steps: if check_steps { case.steps.clone() } else { Vec::new() },
+            review_task: Some(case.review_context(check_steps)),
             target: target.clone(),
             mode,
             cursor_speed: spec.cursor_speed.unwrap_or(CursorSpeed::Fast),

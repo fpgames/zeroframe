@@ -247,14 +247,20 @@ async fn plain_text_markdown_blackbox_cases_drive_ai_and_report_token_usage() {
                 "unexpected prompt: {}",
                 req.user
             );
-            assert!(req.user.contains("Expected outcomes"));
             let out = if req.system.contains("strict QA reviewer") {
-                // The case's expectation is what gets checked.
-                assert!(req.user.contains("1. 大厅界面成功渲染") || req.user.contains("1. 画面流畅无卡死"), "{}", req.user);
+                // The case's expectation is what gets checked; the tester's instructions are not repeated.
+                assert!(
+                    req.user.contains("1. [expected] 大厅界面成功渲染") || req.user.contains("1. [expected] 画面流畅无卡死"),
+                    "{}",
+                    req.user
+                );
+                assert!(!req.user.contains("Rules:"), "{}", req.user);
                 "pass 1 #1 \"seen on the screenshot\"\n"
             } else if req.user.contains("Recent actions") {
+                assert!(req.user.contains("Expected outcomes"));
                 "done \"Black-box case verified\"\n"
             } else {
+                assert!(req.user.contains("Expected outcomes"));
                 "click 500 500\nhold w+shift 20\n"
             };
             Ok(Box::pin(stream::iter(vec![Ok(out.to_string())])))

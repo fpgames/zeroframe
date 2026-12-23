@@ -1,66 +1,177 @@
-//! Screenshots from the whole run, for the review that decides whether a run passed.
+//! Screenshots and checks for the review that decides whether a run passed.
 //!
 //! Many expectations are about a moment that is over by the time the agent says `done` ("the
 //! training screen opened, then closing it returned to the menu"). The reviewer therefore sees the
 //! screens of the run in time order, numbered, next to the current one, and has to cite the
-//! screenshot that proves each expectation.
+//! screenshot that proves each check. It is told only what the engine measured: the step each
+//! screenshot comes from and how much of the picture changed, never the tester's checkpoint names
+//! or claims.
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ImageFormat, Rgb, RgbImage};
-use zeroframe_core::{AmbientModel, CapturedFrame, LumaGrid, changed_beyond_animation};
+use zeroframe_core::{AmbientModel, CapturedFrame, LumaGrid, changed_beyond_animation, changed_share};
+use zeroframe_dsl::Action;
+
+use crate::executor::ActionOutcome;
 
 /// Most screenshots one review looks at, the current screen included.
 pub const MAX_REVIEW_FRAMES: usize = 9;
+/// Cells of the 256x160 grid that must differ, beyond the screen's own animation, for two
+/// screenshots to count as different pictures. Low enough that a few typed characters count.
+pub const SAME_PICTURE_CELLS: usize = 16;
+/// A change over this share of the picture starts a new stage of the run (another page or screen).
+const NEW_STAGE_SHARE: f32 = 0.2;
+/// Input log lines the reviewer sees, most recent last.
+pub const REVIEW_LOG_LINES: usize = 40;
 
 #[derive(Clone)]
 struct Keyframe {
-    label: String,
+    first_step: u32,
+    last_step: u32,
     jpeg: Vec<u8>,
-    /// Kept for observed screens, to skip ones that look like the previous.
-    luma: Option<LumaGrid>,
-    checkpoint: bool,
+    luma: LumaGrid,
+    /// Checkpoints taken on this picture. For the human report only: the reviewer never sees them.
+    checkpoints: Vec<String>,
 }
 
-/// Screens worth showing the reviewer, in the order they happened.
+impl Keyframe {
+    fn label(&self) -> String {
+        step_label(self.first_step, self.last_step)
+    }
+
+    fn detail(&self) -> String {
+        with_checkpoints(self.label(), &self.checkpoints)
+    }
+}
+
+fn step_label(first: u32, last: u32) -> String {
+    if first == last {
+        format!("step {first}")
+    } else {
+        format!("steps {first}-{last}")
+    }
+}
+
+fn with_checkpoints(mut label: String, names: &[String]) -> String {
+    if !names.is_empty() {
+        let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+        label.push_str(&format!(" (checkpoint {})", quoted.join(", ")));
+    }
+    label
+}
+
+/// Screens worth showing the reviewer, in the order they happened. A screen that looks like the
+/// one before it is merged into it, whether it was observed or a checkpoint.
 #[derive(Clone, Default)]
 pub struct KeyframeLog {
     frames: Vec<Keyframe>,
 }
 
-/// The image sent to the reviewer and what each numbered screenshot in it is.
+/// The image sent to the reviewer and what the engine knows about each numbered screenshot in it.
 #[derive(Debug, Clone)]
 pub struct ReviewImage {
     pub jpeg: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    /// `labels[i]` describes screenshot `#i+1`.
+    /// What the reviewer is told about screenshot `#i+1`: its step, nothing the tester wrote.
     pub labels: Vec<String>,
+    /// The same with the tester's checkpoint names, for the report.
+    pub details: Vec<String>,
+    /// Share of the picture that differs from the screenshot before it (`None` for the first).
+    pub changed: Vec<Option<f32>>,
+    /// `same[a * n + b]`: screenshots `#a+1` and `#b+1` are the same picture.
+    same: Vec<bool>,
+}
+
+impl ReviewImage {
+    /// Screenshots known only by their labels, all different pictures.
+    pub fn described(labels: Vec<String>) -> Self {
+        let n = labels.len();
+        Self {
+            jpeg: Vec::new(),
+            width: 0,
+            height: 0,
+            details: labels.clone(),
+            changed: (0..n).map(|i| (i > 0).then_some(1.0)).collect(),
+            same: (0..n * n).map(|k| k / n == k % n).collect(),
+            labels,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.labels.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.labels.is_empty()
+    }
+
+    /// Whether screenshots `#a` and `#b` (numbered from 1) show the same picture.
+    pub fn same_picture(&self, a: usize, b: usize) -> bool {
+        let n = self.len();
+        a >= 1 && b >= 1 && a <= n && b <= n && self.same.get((a - 1) * n + (b - 1)).copied().unwrap_or(false)
+    }
+
+    /// One line per screenshot for the reviewer: its step and how much it differs from the one
+    /// before it, as measured by the engine.
+    pub fn shot_lines(&self) -> Vec<String> {
+        (0..self.len())
+            .map(|i| {
+                let mut line = format!("#{} {}", i + 1, self.labels[i]);
+                if let Some(share) = self.changed.get(i).copied().flatten() {
+                    if self.same_picture(i, i + 1) {
+                        line.push_str(&format!(": same picture as #{i}"));
+                    } else if share < 0.01 {
+                        line.push_str(&format!(": {:.1}% of the picture differs from #{i} (almost the same)", share * 100.0));
+                    } else {
+                        line.push_str(&format!(": {:.0}% of the picture differs from #{i}", share * 100.0));
+                    }
+                }
+                line
+            })
+            .collect()
+    }
+
+    fn measured(&mut self, lumas: &[&LumaGrid], ambient: Option<&AmbientModel>) {
+        let n = lumas.len();
+        self.changed = (0..n)
+            .map(|i| (i > 0).then(|| changed_share(lumas[i - 1], lumas[i], ambient)))
+            .collect();
+        self.same = (0..n * n)
+            .map(|k| {
+                let (a, b) = (k / n, k % n);
+                a == b || !changed_beyond_animation(lumas[a.min(b)], lumas[a.max(b)], ambient, SAME_PICTURE_CELLS)
+            })
+            .collect();
+    }
 }
 
 impl KeyframeLog {
-    /// The screen the agent saw at the start of `step`. Skipped when it shows nothing new.
+    /// The screen the agent saw at the start of `step`.
     pub fn observed(&mut self, step: u32, frame: &CapturedFrame, ambient: Option<&AmbientModel>) {
-        if let Some(last) = self.frames.iter().rev().find_map(|k| k.luma.as_ref())
-            && !changed_beyond_animation(last, &frame.luma, ambient, 32)
+        self.add(step, frame, None, ambient);
+    }
+
+    /// A checkpoint screenshot. `name` goes to the report only: it is the tester's own words.
+    pub fn checkpoint(&mut self, step: u32, name: &str, frame: &CapturedFrame, ambient: Option<&AmbientModel>) {
+        self.add(step, frame, Some(name), ambient);
+    }
+
+    fn add(&mut self, step: u32, frame: &CapturedFrame, name: Option<&str>, ambient: Option<&AmbientModel>) {
+        if let Some(last) = self.frames.last_mut()
+            && !changed_beyond_animation(&last.luma, &frame.luma, ambient, SAME_PICTURE_CELLS)
         {
+            last.last_step = step;
+            last.checkpoints.extend(name.map(str::to_string));
             return;
         }
         self.frames.push(Keyframe {
-            label: format!("step {step}, screen the agent saw"),
+            first_step: step,
+            last_step: step,
             jpeg: frame.jpeg.clone(),
-            luma: Some(frame.luma.clone()),
-            checkpoint: false,
-        });
-    }
-
-    /// A checkpoint screenshot the agent asked for.
-    pub fn checkpoint(&mut self, step: u32, label: &str, jpeg: Vec<u8>) {
-        self.frames.push(Keyframe {
-            label: format!("step {step}, checkpoint \"{label}\""),
-            jpeg,
-            luma: None,
-            checkpoint: true,
+            luma: frame.luma.clone(),
+            checkpoints: name.map(str::to_string).into_iter().collect(),
         });
     }
 
@@ -72,63 +183,179 @@ impl KeyframeLog {
         self.frames.is_empty()
     }
 
-    /// At most `MAX_REVIEW_FRAMES - 1` earlier screens: checkpoints first, then observed screens
-    /// spread over the run (first and last included), back in time order.
-    fn pick(&self) -> Vec<&Keyframe> {
+    /// At most `MAX_REVIEW_FRAMES - 1` of the first `end` screens, back in time order: the first
+    /// screen, how each stage of the run (a page or screen) ended and began, then checkpoints and
+    /// other screens spread over the run.
+    fn pick(&self, end: usize, ambient: Option<&AmbientModel>) -> Vec<usize> {
         let room = MAX_REVIEW_FRAMES - 1;
-        if self.frames.len() <= room {
-            return self.frames.iter().collect();
+        if end <= room {
+            return (0..end).collect();
         }
-        let checkpoints: Vec<usize> = (0..self.frames.len()).filter(|&i| self.frames[i].checkpoint).collect();
-        let observed: Vec<usize> = (0..self.frames.len()).filter(|&i| !self.frames[i].checkpoint).collect();
-        let mut keep: Vec<usize> = checkpoints.iter().rev().take(room).copied().collect();
-        let left = room - keep.len();
-        if left > 0 && !observed.is_empty() {
-            if left == 1 {
-                keep.push(observed[0]);
-            } else {
-                for k in 0..left.min(observed.len()) {
-                    let at = k * (observed.len() - 1) / (left.min(observed.len()) - 1).max(1);
-                    keep.push(observed[at]);
-                }
+        let mut stages: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0;
+        for i in 1..end {
+            if changed_share(&self.frames[start].luma, &self.frames[i].luma, ambient) >= NEW_STAGE_SHARE {
+                stages.push((start, i - 1));
+                start = i;
+            }
+        }
+        stages.push((start, end - 1));
+        let lasts: Vec<usize> = stages.iter().map(|s| s.1).collect();
+        let firsts: Vec<usize> = stages.iter().map(|s| s.0).collect();
+        let checkpoints: Vec<usize> = (0..end).filter(|&i| !self.frames[i].checkpoints.is_empty()).collect();
+        let all: Vec<usize> = (0..end).collect();
+        let mut keep: Vec<usize> = Vec::with_capacity(room);
+        for i in std::iter::once(0)
+            .chain(spread(&lasts, room - 1))
+            .chain(firsts)
+            .chain(spread(&checkpoints, room))
+            .chain(spread(&all, room))
+        {
+            if keep.len() == room {
+                break;
+            }
+            if !keep.contains(&i) {
+                keep.push(i);
             }
         }
         keep.sort_unstable();
-        keep.dedup();
-        keep.into_iter().map(|i| &self.frames[i]).collect()
+        keep
     }
 
     /// One image for the reviewer: the earlier screens and `now` (always last) as numbered tiles in
     /// time order. With no earlier screens, `now` is sent as it is.
-    pub fn review_image(&self, now: &CapturedFrame, now_label: &str) -> ReviewImage {
-        let earlier = self.pick();
-        let mut labels: Vec<String> = earlier.iter().map(|k| k.label.clone()).collect();
-        labels.push(now_label.to_string());
+    pub fn review_image(&self, now: &CapturedFrame, ambient: Option<&AmbientModel>) -> ReviewImage {
+        // The latest screen may still be on show: then it is the current one.
+        let mut end = self.frames.len();
+        let mut now_label = "now".to_string();
+        let mut now_detail = now_label.clone();
+        if let Some(last) = self.frames.last()
+            && !changed_beyond_animation(&last.luma, &now.luma, ambient, SAME_PICTURE_CELLS)
+        {
+            end -= 1;
+            now_label = format!("now (same picture since step {})", last.first_step);
+            now_detail = with_checkpoints(now_label.clone(), &last.checkpoints);
+        }
+        let earlier: Vec<&Keyframe> = self.pick(end, ambient).into_iter().map(|i| &self.frames[i]).collect();
+        let mut labels: Vec<String> = earlier.iter().map(|k| k.label()).collect();
+        let mut details: Vec<String> = earlier.iter().map(|k| k.detail()).collect();
+        labels.push(now_label.clone());
+        details.push(now_detail.clone());
+        let mut lumas: Vec<&LumaGrid> = earlier.iter().map(|k| &k.luma).collect();
+        lumas.push(&now.luma);
+
+        let alone = |label: String, detail: String| {
+            let mut img = ReviewImage::described(vec![label]);
+            img.details = vec![detail];
+            img.jpeg = now.jpeg.clone();
+            img.width = now.width;
+            img.height = now.height;
+            img
+        };
         if earlier.is_empty() {
-            return ReviewImage {
-                jpeg: now.jpeg.clone(),
-                width: now.width,
-                height: now.height,
-                labels,
-            };
+            return alone(now_label, now_detail);
         }
         let mut tiles: Vec<&[u8]> = earlier.iter().map(|k| k.jpeg.as_slice()).collect();
         tiles.push(&now.jpeg);
         let aspect = now.height.max(1) as f64 / now.width.max(1) as f64;
         match contact_sheet(&tiles, aspect) {
-            Some((jpeg, width, height)) => ReviewImage {
-                jpeg,
-                width,
-                height,
-                labels,
-            },
-            None => ReviewImage {
-                jpeg: now.jpeg.clone(),
-                width: now.width,
-                height: now.height,
-                labels: vec![now_label.to_string()],
-            },
+            Some((jpeg, width, height)) => {
+                let mut img = ReviewImage {
+                    jpeg,
+                    width,
+                    height,
+                    labels,
+                    details,
+                    changed: Vec::new(),
+                    same: Vec::new(),
+                };
+                img.measured(&lumas, ambient);
+                img
+            }
+            None => alone(now_label, now_detail),
         }
+    }
+}
+
+/// `k` of `items` spread evenly, the last always included (and the first when `k > 1`).
+fn spread(items: &[usize], k: usize) -> Vec<usize> {
+    if k == 0 || items.is_empty() {
+        return Vec::new();
+    }
+    if items.len() <= k {
+        return items.to_vec();
+    }
+    if k == 1 {
+        return vec![items[items.len() - 1]];
+    }
+    (0..k).map(|j| items[j * (items.len() - 1) / (k - 1)]).collect()
+}
+
+/// What the reviewer checks, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckKind {
+    /// Must hold for the run to count at all (e.g. the account it is logged in with).
+    Precondition,
+    /// A step of the case, checked in order: `n` of `of`.
+    Step { n: usize, of: usize },
+    /// An expected outcome.
+    Expected,
+}
+
+impl CheckKind {
+    pub fn name(&self) -> String {
+        match self {
+            Self::Precondition => "precondition".into(),
+            Self::Step { n, of } => format!("step {n}/{of}"),
+            Self::Expected => "expected".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckItem {
+    pub kind: CheckKind,
+    pub text: String,
+}
+
+/// Preconditions, then the steps in order, then the expected outcomes; the task itself when no
+/// outcome is listed.
+pub fn checklist(task: &str, preconditions: &[String], steps: &[String], expectations: &[String]) -> Vec<CheckItem> {
+    let clean = |list: &[String]| -> Vec<String> {
+        list.iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect()
+    };
+    let steps = clean(steps);
+    let mut expected = clean(expectations);
+    if expected.is_empty() {
+        expected.push(format!("The task is complete: {}", task.trim()));
+    }
+    let mut items: Vec<CheckItem> = clean(preconditions)
+        .into_iter()
+        .map(|text| CheckItem { kind: CheckKind::Precondition, text })
+        .collect();
+    let of = steps.len();
+    items.extend(
+        steps
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| CheckItem { kind: CheckKind::Step { n: i + 1, of }, text }),
+    );
+    items.extend(expected.into_iter().map(|text| CheckItem { kind: CheckKind::Expected, text }));
+    items
+}
+
+/// The engine's record of one action for the reviewer: what was sent and what the engine measured.
+/// Actions that only carry the tester's own words (checkpoint names, assert, say, done, fail) and
+/// inspection are left out.
+pub fn input_log_line(step: u32, action: &Action, outcome: &ActionOutcome) -> Option<String> {
+    match action {
+        Action::Checkpoint { .. }
+        | Action::Assert { .. }
+        | Action::Say { .. }
+        | Action::Done { .. }
+        | Action::Fail { .. }
+        | Action::Inspect { .. } => None,
+        _ => Some(format!("step {step}: {}", outcome.history_line())),
     }
 }
 
@@ -221,42 +448,55 @@ mod tests {
     use super::*;
     use zeroframe_core::{CaptureMapping, Rect};
 
-    fn frame(shade: u8) -> CapturedFrame {
-        let img = RgbImage::from_pixel(640, 384, Rgb([shade, shade, shade]));
+    fn frame_from(img: RgbImage) -> CapturedFrame {
+        let (w, h) = (img.width(), img.height());
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 80)
-            .encode(img.as_raw(), 640, 384, image::ExtendedColorType::Rgb8)
+            .encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
             .unwrap();
         CapturedFrame {
             seq: 0,
             timestamp_ms: 0,
-            width: 640,
-            height: 384,
+            width: w,
+            height: h,
             jpeg,
-            luma: LumaGrid::from_rgb(img.as_raw(), 640, 384),
-            mapping: CaptureMapping::full_display(Rect::new(0.0, 0.0, 640.0, 384.0), 640, 384, 640, 384, 1.0),
+            luma: LumaGrid::from_rgb(img.as_raw(), w, h),
+            mapping: CaptureMapping::full_display(Rect::new(0.0, 0.0, w as f64, h as f64), w, h, w, h, 1.0),
             dirty_rect: None,
             window: None,
         }
     }
 
+    fn frame(shade: u8) -> CapturedFrame {
+        frame_from(RgbImage::from_pixel(640, 384, Rgb([shade, shade, shade])))
+    }
+
+    /// `shade` everywhere, with a bright box covering `share` of the width at the top.
+    fn frame_with_box(shade: u8, share: f32) -> CapturedFrame {
+        let mut img = RgbImage::from_pixel(640, 384, Rgb([shade, shade, shade]));
+        for y in 0..40 {
+            for x in 0..(640.0 * share) as u32 {
+                img.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        frame_from(img)
+    }
+
     #[test]
-    fn earlier_screens_come_first_in_time_order_and_repeats_are_skipped() {
+    fn earlier_screens_come_first_in_time_order_and_repeats_merge() {
         let mut log = KeyframeLog::default();
         log.observed(1, &frame(20), None);
         log.observed(2, &frame(20), None); // nothing new
-        log.checkpoint(2, "training_open", frame(120).jpeg);
-        log.observed(3, &frame(200), None);
-        let img = log.review_image(&frame(90), "now");
-        assert_eq!(
-            img.labels,
-            vec![
-                "step 1, screen the agent saw",
-                "step 2, checkpoint \"training_open\"",
-                "step 3, screen the agent saw",
-                "now"
-            ]
-        );
+        log.checkpoint(2, "loaded", &frame(20), None); // nor here
+        log.checkpoint(3, "training_open", &frame(120), None);
+        log.observed(4, &frame(200), None);
+        let img = log.review_image(&frame(90), None);
+        assert_eq!(img.labels, vec!["steps 1-2", "step 3", "step 4", "now"]);
+        // The tester's names never reach the reviewer, only the report.
+        assert!(img.shot_lines().iter().all(|l| !l.contains("loaded") && !l.contains("training")));
+        assert_eq!(img.details[0], "steps 1-2 (checkpoint \"loaded\")");
+        assert_eq!(img.details[1], "step 3 (checkpoint \"training_open\")");
+        assert!(img.shot_lines()[1].contains("100% of the picture differs from #1"), "{:?}", img.shot_lines());
         assert!(img.width <= 1568 && img.height <= 1568);
         assert!((img.width / 28 + 1) * (img.height / 28 + 1) <= 1700);
         let sheet = image::load_from_memory(&img.jpeg).unwrap().to_rgb8();
@@ -269,28 +509,76 @@ mod tests {
     }
 
     #[test]
-    fn long_runs_keep_checkpoints_and_the_start() {
+    fn small_changes_are_measured_and_identical_screens_are_known() {
         let mut log = KeyframeLog::default();
-        for step in 1..=20u32 {
-            log.observed(step, &frame(if step % 2 == 0 { 40 } else { 200 }), None);
-            if step % 5 == 0 {
-                log.checkpoint(step, &format!("cp{step}"), frame(1).jpeg);
-            }
+        log.observed(1, &frame(60), None);
+        log.observed(2, &frame_with_box(60, 0.05), None); // a few typed characters
+        log.observed(3, &frame(60), None); // back to the first picture
+        let img = log.review_image(&frame(200), None);
+        assert_eq!(img.labels, vec!["step 1", "step 2", "step 3", "now"]);
+        let lines = img.shot_lines();
+        assert!(lines[1].contains("(almost the same)"), "{lines:?}");
+        assert!(img.same_picture(1, 3) && !img.same_picture(1, 2) && !img.same_picture(3, 4));
+        assert!(img.same_picture(2, 2));
+    }
+
+    #[test]
+    fn the_current_screen_absorbs_the_latest_identical_one() {
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(20), None);
+        log.checkpoint(3, "result", &frame(150), None);
+        let img = log.review_image(&frame(150), None);
+        assert_eq!(img.labels, vec!["step 1", "now (same picture since step 3)"]);
+        assert_eq!(img.details[1], "now (same picture since step 3) (checkpoint \"result\")");
+    }
+
+    #[test]
+    fn long_runs_keep_the_start_and_every_stage() {
+        let mut log = KeyframeLog::default();
+        // Stage A (login): steps 1-6, a box growing as text is typed. Stage B: steps 7-20, a page
+        // that changes slightly every step, with a checkpoint every step.
+        for step in 1..=6u32 {
+            log.observed(step, &frame_with_box(30, step as f32 * 0.1), None);
         }
-        let img = log.review_image(&frame(250), "now");
+        for step in 7..=20u32 {
+            log.observed(step, &frame_with_box(200, (step - 6) as f32 * 0.05), None);
+            log.checkpoint(step, &format!("cp{step}"), &frame_with_box(200, (step - 6) as f32 * 0.05), None);
+        }
+        let img = log.review_image(&frame(100), None);
         assert_eq!(img.labels.len(), MAX_REVIEW_FRAMES);
-        assert_eq!(img.labels[0], "step 1, screen the agent saw");
-        for cp in ["cp5", "cp10", "cp15", "cp20"] {
-            assert!(img.labels.iter().any(|l| l.contains(cp)), "{:?}", img.labels);
-        }
+        assert_eq!(img.labels[0], "step 1");
+        // The end of the login stage and the start of the next one are both kept.
+        assert!(img.labels.iter().any(|l| l == "step 6"), "{:?}", img.labels);
+        assert!(img.labels.iter().any(|l| l == "step 7"), "{:?}", img.labels);
+        assert!(img.labels.iter().any(|l| l == "step 20"), "{:?}", img.labels);
         assert_eq!(img.labels.last().unwrap(), "now");
+        let steps: Vec<u32> = img.labels[..8]
+            .iter()
+            .map(|l| l.trim_start_matches("step ").parse().unwrap())
+            .collect();
+        assert!(steps.windows(2).all(|w| w[0] < w[1]), "{steps:?}");
     }
 
     #[test]
     fn without_earlier_screens_the_current_one_is_sent_as_is() {
         let now = frame(30);
-        let img = KeyframeLog::default().review_image(&now, "now");
+        let img = KeyframeLog::default().review_image(&now, None);
         assert_eq!(img.jpeg, now.jpeg);
         assert_eq!(img.labels, vec!["now"]);
+        assert_eq!(img.shot_lines(), vec!["#1 now"]);
+    }
+
+    #[test]
+    fn checks_list_preconditions_then_steps_then_outcomes() {
+        let items = checklist(
+            "log in",
+            &[" account test02 ".into(), "".into()],
+            &["switch account".into(), "enter training".into()],
+            &[],
+        );
+        let kinds: Vec<String> = items.iter().map(|c| c.kind.name()).collect();
+        assert_eq!(kinds, vec!["precondition", "step 1/2", "step 2/2", "expected"]);
+        assert_eq!(items[0].text, "account test02");
+        assert_eq!(items[3].text, "The task is complete: log in");
     }
 }

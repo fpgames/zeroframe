@@ -113,7 +113,7 @@ pub fn render_run_html(
     }
 
     if !report.verification.is_empty() {
-        body.push_str(r#"<section class="card"><h2>Expectations Checked on Screen</h2><ul>"#);
+        body.push_str(r#"<section class="card"><h2>Checked on Screen</h2><ul>"#);
         for c in &report.verification {
             let cls = if c.passed() { "pass" } else { "fail" };
             let cited = if c.frames.is_empty() {
@@ -125,7 +125,7 @@ pub fn render_run_html(
                 body,
                 r#"<li><span class="tag {cls}">{}</span> {} — {}{cited}</li>"#,
                 html_escape(&if c.passed() { "PASS".to_string() } else { c.verdict.to_uppercase() }),
-                html_escape(&c.expectation),
+                html_escape(&c.subject()),
                 html_escape(&c.evidence)
             );
         }
@@ -562,7 +562,7 @@ fn append_junit_testcase(
             .verification
             .iter()
             .filter(|c| !c.passed())
-            .map(|c| format!("expectation not met ({}): {} - {}", c.verdict, c.expectation, c.evidence))
+            .map(|c| format!("expectation not met ({}): {} - {}", c.verdict, c.subject(), c.evidence))
             .collect();
         let msg = if !report.anomalies.is_empty() {
             report.anomalies.join("; ")
@@ -586,7 +586,7 @@ fn append_junit_testcase(
         report.checkpoints.join(", "),
     );
     for c in &report.verification {
-        let _ = write!(out, "\nverified {}: {} - {}", c.verdict, c.expectation, c.evidence);
+        let _ = write!(out, "\nverified {}: {} - {}", c.verdict, c.subject(), c.evidence);
         if !c.frames.is_empty() {
             let _ = write!(out, " [{}]", c.frames.join(", "));
         }

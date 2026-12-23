@@ -357,14 +357,21 @@ async fn the_reviewer_sees_the_runs_screens_in_time_order() {
         .await
         .unwrap();
     assert!(report.passed, "{report:#?}");
+    // The report keeps the tester's checkpoint name; the reviewer never saw it.
     assert_eq!(
         report.verification[0].frames,
-        vec!["#2 step 1, checkpoint \"shop_open\"", "#3 step 2, screen the agent saw"]
+        vec!["#2 steps 1-2 (checkpoint \"shop_open\")", "#3 now (same picture since step 3)"]
     );
     let review = provider.requests.lock().unwrap().iter().find(|r| is_review(r)).cloned().unwrap();
-    assert!(review.user.contains("#1 step 1, screen the agent saw"), "{}", review.user);
-    assert!(review.user.contains("now, after the agent said done"), "{}", review.user);
-    assert!(!review.user.contains("Checkpoints recorded"), "names alone are not evidence");
+    assert!(review.user.contains("#1 step 1\n"), "{}", review.user);
+    assert!(review.user.contains("#2 steps 1-2: "), "{}", review.user);
+    assert!(review.user.contains("#3 now (same picture since step 3): "), "{}", review.user);
+    assert!(review.user.contains("% of the picture differs from #1"), "{}", review.user);
+    assert!(review.user.contains("step 1: click 500 500"), "{}", review.user);
+    assert!(review.user.contains("step 2: press esc"), "{}", review.user);
+    for words in ["shop_open", "shop opened and closed", "checkpoint", "claim"] {
+        assert!(!review.user.contains(words), "the tester's words `{words}` reached the reviewer: {}", review.user);
+    }
     let sheet = image::load_from_memory(review.jpeg.as_deref().unwrap()).unwrap();
     assert!(sheet.width() > 1280 && sheet.width() <= 1568, "a contact sheet, not one frame: {}", sheet.width());
 }
@@ -482,4 +489,67 @@ cases:
     assert!(!case.passed, "{case:#?}");
     assert_eq!(case.screen_reactions, 0);
     assert!(case.anomalies.iter().any(|a| a.contains("no input visibly changed it")), "{case:#?}");
+}
+
+#[tokio::test]
+async fn preconditions_and_steps_are_checked_in_order() {
+    let yaml = r#"
+name: "accounts"
+window: "DemoGame"
+cases:
+  - name: "switch account"
+    kind: ai
+    preconditions:
+      - "Logged in as test02"
+    steps:
+      - "Switch the account to test02"
+      - "Enter the training ground"
+    check_steps: true
+    expected:
+      - "The training ground is shown"
+    max_steps: 6
+"#;
+    let provider = Scripted::new(
+        vec!["click 500 500\ntype \"test02\"\n", "done \"in training\"\n", "done \"in training\"\n"],
+        vec![
+            // Step 2 is shown done before step 1: not a pass.
+            "pass 1 #2 \"test02 in the account box\"\npass 2 #2 \"account list shows test02\"\npass 3 #1 \"training\"\npass 4 #2 \"training ground\"\n",
+            "pass 1 #2 \"test02 in the account box\"\npass 2 #1,#2 \"account switched to test02\"\npass 3 #2 \"training ground opened\"\npass 4 #2 \"training ground\"\n",
+        ],
+    );
+    let report = zeroframe_engine::SuiteRunner::new(Arc::new(MockPlatform::new()))
+        .run(
+            &zeroframe_engine::TestSuiteSpec::from_yaml_str(yaml).unwrap(),
+            std::path::Path::new("."),
+            zeroframe_engine::SuiteRunOptions {
+                provider_override: Some(provider.clone()),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    let case = &report.cases[0].report;
+    assert!(case.passed, "{case:#?}");
+    assert_eq!(provider.reviews(), 2);
+    let kinds: Vec<&str> = case.verification.iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["precondition", "step 1/2", "step 2/2", "expected"]);
+
+    let requests = provider.requests.lock().unwrap().clone();
+    assert!(requests[0].user.contains("Preconditions that must hold"), "{}", requests[0].user);
+    let review = requests.iter().find(|r| is_review(r)).unwrap();
+    for line in [
+        "1. [precondition] Logged in as test02",
+        "2. [step 1/2] Switch the account to test02",
+        "3. [step 2/2] Enter the training ground",
+        "4. [expected] The training ground is shown",
+        "Black-box test case: switch account",
+        "step 1: type \"test02\"",
+    ] {
+        assert!(review.user.contains(line), "missing `{line}` in: {}", review.user);
+    }
+    assert!(!review.user.contains("Rules:"), "the tester's instructions are not the reviewer's: {}", review.user);
+    // The first, out-of-order review was rejected with the reason the tester can act on.
+    let retry = provider.agent_prompts().last().cloned().unwrap();
+    assert!(retry.contains("before step 1"), "{retry}");
 }
