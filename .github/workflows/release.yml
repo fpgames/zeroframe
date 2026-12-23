@@ -84,7 +84,7 @@ jobs:
       - name: Merge SHA256SUMS
         run: |
           cd dist
-          cat *.sha256 > SHA256SUMS.txt
+          cat *.sha256 | tr -d '\r' > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
