@@ -48,7 +48,7 @@ jobs:
           STAGE="${{ matrix.asset_name }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$STAGE/"
-          cp README.md README.zh-CN.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          cp README.md README.en.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
           cp -R examples "$STAGE/examples"
           tar -czf "${{ matrix.asset_name }}.tar.gz" "$STAGE"
           shasum -a 256 "${{ matrix.asset_name }}.tar.gz" > "${{ matrix.asset_name }}.sha256"
@@ -59,7 +59,7 @@ jobs:
           $stage = "${{ matrix.asset_name }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/"
-          Copy-Item README.md, README.zh-CN.md, LICENSE-MIT, LICENSE-APACHE "$stage/"
+          Copy-Item README.md, README.en.md, LICENSE-MIT, LICENSE-APACHE "$stage/"
           Copy-Item -Recurse examples "$stage/examples"
           Compress-Archive -Path "$stage/*" -DestinationPath "${{ matrix.asset_name }}.zip" -Force
           $hash = (Get-FileHash "${{ matrix.asset_name }}.zip" -Algorithm SHA256).Hash.ToLower()
