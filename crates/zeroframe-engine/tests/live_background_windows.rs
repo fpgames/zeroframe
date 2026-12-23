@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetCursorPos, SetForegroundWindow, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_CHAR, WM_DESTROY,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW, WM_ACTIVATE,
 };
 use windows::core::{HSTRING, w};
 use zeroframe_core::{CaptureTarget, CoordSpace, CursorSpeed, ExecutionMode, WaitBudget};
@@ -63,6 +63,8 @@ struct GameState {
     scroll_y: i32,
     typed: Vec<u16>,
     ever_active: bool,
+    /// Real activations by the system. ZeroFrame never sends WM_ACTIVATE, so any is a focus steal.
+    real_activations: u32,
     events: u32,
 }
 
@@ -76,6 +78,7 @@ impl GameState {
             "w_held_ms": self.w_held_ms as u64, "sprint_ms": self.sprint_ms as u64,
             "jumps": self.jumps, "scrolls": self.scrolls, "scroll_y": self.scroll_y,
             "typed": String::from_utf16_lossy(&self.typed), "ever_active": self.ever_active,
+            "real_activations": self.real_activations,
         });
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, v.to_string()).unwrap();
@@ -142,6 +145,7 @@ unsafe extern "system" fn game_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_CHAR if wp.0 >= 0x20 => g.typed.push(wp.0 as u16),
             WM_ACTIVATEAPP if wp.0 != 0 => g.ever_active = true,
+            WM_ACTIVATE if wp.0 & 0xFFFF != 0 => g.real_activations += 1,
             _ => return false,
         }
         g.events += 1;
@@ -343,6 +347,7 @@ async fn act(platform: &Arc<dyn DesktopPlatform>, target: &CaptureTarget, script
     )
     .await;
     assert!(res.outcomes.iter().all(|o| o.ok), "{res:?}");
+    println!("after `{}`: foreground {:#x}", script.replace('\n', " | "), foreground());
     res
 }
 
@@ -435,6 +440,7 @@ async fn covered_same_named_window_is_driven_without_disturbing_the_user() {
     // The user keeps their cursor and their window; the twin saw nothing at all.
     assert_eq!(platform.cursor_position().unwrap(), user_cursor);
     assert_eq!(foreground(), user_front, "foreground window changed");
+    assert_eq!(f(&s, "real_activations"), 0.0, "the game was really activated: {s}");
     let t = twin.read();
     for key in ["clicks", "yaw", "jumps", "w_held_ms", "scrolls"] {
         assert_eq!(f(&t, key), 0.0, "twin received `{key}`: {t}");
@@ -454,6 +460,7 @@ async fn covered_same_named_window_is_driven_without_disturbing_the_user() {
     act(&platform, &restored, "click 500 500").await;
     assert_eq!(f(&game.read(), "clicks"), 4.0);
     assert_eq!(foreground(), user_front, "restoring took the foreground");
+    assert_eq!(f(&game.read(), "real_activations"), 0.0, "restoring activated the game");
     assert_eq!(platform.cursor_position().unwrap(), user_cursor);
 
     // The bound game exits: the same-named twin must not inherit the session.

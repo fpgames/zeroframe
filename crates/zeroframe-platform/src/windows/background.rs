@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -26,8 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, GA_ROOT, GCL_STYLE, GUITHREADINFO, GetAncestor, GetClassLongPtrW, GetClientRect,
     GetClipCursor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
     GetWindowThreadProcessId, HTCLOSE, IsWindow, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
-    SC_CLOSE, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetCursorPos, WA_ACTIVE, WA_INACTIVE,
-    WHEEL_DELTA, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    SC_CLOSE, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
+    WHEEL_DELTA, WM_ACTIVATEAPP, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -103,9 +103,10 @@ fn run(rx: mpsc::Receiver<Job>) {
 
 #[derive(Default)]
 struct State {
-    /// Windows we told that they are active, so they can be told otherwise on exit.
-    activated: HashSet<isize>,
-    /// Windows that grabbed the user's cursor when told they are active. Never told again.
+    /// Windows we told that they are active, and when, so they can be told otherwise on exit.
+    activated: HashMap<isize, Instant>,
+    /// Windows that grabbed the user's cursor or the foreground when told they are active.
+    /// Never told again.
     grabbers: HashSet<isize>,
     /// Keys currently held down, per window, as left/right specific virtual keys.
     held: Vec<(isize, u16)>,
@@ -165,6 +166,8 @@ impl State {
             width: win.bounds.width,
             height: win.bounds.height,
         };
+        let user_front = unsafe { GetForegroundWindow() };
+        let user_input = last_user_input();
         self.prepare(&t)?;
         let res = match input {
             BackgroundInput::Move { at } => self.move_to(&t, t.offset(at)),
@@ -187,6 +190,12 @@ impl State {
         if !is_foreground(t.top) && clip_is_inside(t.top) {
             self.stop_grabbing(&t);
         }
+        // The game came to the front on its own while the user touched nothing: put the user's
+        // window back. Never expected, but taking over the screen is the one thing we must not do.
+        let was_front = !user_front.is_invalid() && unsafe { GetAncestor(user_front, GA_ROOT) } == t.top;
+        if !was_front && is_foreground(t.top) && last_user_input() == user_input {
+            self.give_back_foreground(&t, user_front);
+        }
         res
     }
 
@@ -194,26 +203,68 @@ impl State {
 
     /// Many games pause or ignore input until they are told they are active. Tell only this window;
     /// the foreground window stays whatever the user is working in.
+    ///
+    /// `WM_ACTIVATE` is deliberately not sent: its default handling focuses the window, and a game
+    /// that is allowed to take the foreground (for example because the user's terminal launched it)
+    /// would then jump in front of the user.
     fn prepare(&mut self, t: &Target) -> Result<()> {
         let key = t.top.0 as isize;
         let fg = unsafe { GetForegroundWindow() };
-        // If the user is in another window of the same app, activating this one would really switch
-        // windows under them, because both share one foreground thread.
-        let same_thread = !fg.is_invalid() && unsafe { GetWindowThreadProcessId(fg, None) } == t.thread;
-        if same_thread || self.grabbers.contains(&key) || gui_info(t.thread).hwndActive == t.top {
+        if is_foreground(t.top) {
+            // Really active; it will be told when the user leaves it, so tell it again afterwards.
+            self.activated.remove(&key);
             return Ok(());
         }
-        let first = !self.activated.contains(&key);
+        // If the user is in another window of the same app, both share one input thread.
+        let same_thread = !fg.is_invalid() && unsafe { GetWindowThreadProcessId(fg, None) } == t.thread;
+        if same_thread || self.grabbers.contains(&key) {
+            return Ok(());
+        }
+        let first = match self.activated.get(&key) {
+            // Repeated now and then, in case the game saw a real deactivation in between.
+            Some(at) if at.elapsed() < Duration::from_secs(2) => return Ok(()),
+            Some(_) => false,
+            None => true,
+        };
         let before = CursorWatch::start(t.top);
         post(t.top, WM_ACTIVATEAPP, 1, 0)?;
-        post(t.top, WM_ACTIVATE, WA_ACTIVE as usize, 0)?;
         post(t.top, WM_SETFOCUS, 0, 0)?;
-        self.activated.insert(key);
-        if first && before.grabbed_within(Duration::from_millis(120)) {
-            self.stop_grabbing(t);
-            before.restore();
+        self.activated.insert(key, Instant::now());
+        if first {
+            match before.watch(Duration::from_millis(120)) {
+                Reaction::Calm => {}
+                Reaction::GrabbedCursor => {
+                    self.stop_grabbing(t);
+                    before.restore();
+                }
+                Reaction::TookForeground => self.give_back_foreground(t, fg),
+            }
         }
         Ok(())
+    }
+
+    /// The game made itself the foreground window. Return it to `user_front` and stop telling the
+    /// game it is active, so it has no reason to do it again.
+    fn give_back_foreground(&mut self, t: &Target, user_front: HWND) {
+        let key = t.top.0 as isize;
+        tracing::warn!(window_id = key, "the game took the foreground while in the background; gave it back");
+        deactivate(t.top);
+        self.activated.remove(&key);
+        self.grabbers.insert(key);
+        if user_front.is_invalid() || !unsafe { IsWindow(Some(user_front)).as_bool() } {
+            return;
+        }
+        // Only the foreground thread may hand the foreground on; share its input state briefly.
+        let me = unsafe { GetCurrentThreadId() };
+        let fg_thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) };
+        let borrow = fg_thread != 0 && self.attached != Some(fg_thread);
+        unsafe {
+            let joined = borrow && AttachThreadInput(me, fg_thread, true).as_bool();
+            let _ = SetForegroundWindow(user_front);
+            if joined {
+                let _ = AttachThreadInput(me, fg_thread, false);
+            }
+        }
     }
 
     /// The game locked the user's cursor into its window. Undo that and stop pretending it is active.
@@ -458,7 +509,7 @@ impl Drop for State {
             let _ = post(HWND(top as *mut c_void), msg, generic_vk(vk) as usize, lparam as isize);
         }
         self.share_key_state(0);
-        for top in self.activated.drain() {
+        for (top, _) in self.activated.drain() {
             let top = HWND(top as *mut c_void);
             if !is_foreground(top) {
                 deactivate(top);
@@ -526,7 +577,6 @@ fn post(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<()> {
 
 fn deactivate(top: HWND) {
     let _ = post(top, WM_KILLFOCUS, 0, 0);
-    let _ = post(top, WM_ACTIVATE, WA_INACTIVE as usize, 0);
     let _ = post(top, WM_ACTIVATEAPP, 0, 0);
 }
 
@@ -659,7 +709,14 @@ fn covers_desktop(r: &RECT) -> bool {
     }
 }
 
-/// Notices a game moving or confining the user's real cursor.
+/// How a game reacted to being told it is active.
+enum Reaction {
+    Calm,
+    GrabbedCursor,
+    TookForeground,
+}
+
+/// Notices a game moving or confining the user's real cursor, or taking the foreground.
 struct CursorWatch {
     top: HWND,
     cursor: POINT,
@@ -677,28 +734,30 @@ impl CursorWatch {
         }
     }
 
-    fn grabbed_within(&self, period: Duration) -> bool {
+    fn watch(&self, period: Duration) -> Reaction {
         let center = window_center(self.top);
         let near = |p: POINT| (p.x - center.x).abs() <= 1 && (p.y - center.y).abs() <= 1;
         let mut centered = 0;
         for _ in 0..(period.as_millis() / 10) {
             thread::sleep(Duration::from_millis(10));
+            let untouched = last_user_input() == self.user_input;
             if is_foreground(self.top) {
-                return false;
+                // The user switching to the game themselves is fine.
+                return if untouched { Reaction::TookForeground } else { Reaction::Calm };
             }
             if !self.clipped && clip_is_inside(self.top) {
-                return true;
+                return Reaction::GrabbedCursor;
             }
             let now = real_cursor();
             // Moved although the user touched nothing, or pinned to the middle of the game.
-            if now != self.cursor && last_user_input() == self.user_input {
-                return true;
+            if now != self.cursor && untouched {
+                return Reaction::GrabbedCursor;
             }
             if near(now) && !near(self.cursor) {
                 centered += 1;
             }
         }
-        centered >= 3
+        if centered >= 3 { Reaction::GrabbedCursor } else { Reaction::Calm }
     }
 
     fn restore(&self) {
