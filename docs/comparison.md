@@ -3,7 +3,7 @@
 This document provides an objective, clean-room engineering comparison focused on the three dimensions that matter most for production **black-box game QA** and **desktop automation** — **Efficiency (效率)**, **Stability (稳定性)**, and **Token Consumption (Token 消耗)** — plus the **Plain-Text / Markdown Black-Box QA Workflow** versus voice-first copilots.
 
 Systems compared:
-1. **ZeroFrame (`v0.1.1`)** (`fpgames/zeroframe`, dual-licensed `MIT OR Apache-2.0`, ~5.9 MB single Rust binary) — an open-source, millisecond-latency engine built for **black-box game QA** (plain-text/Markdown + YAML suites) and **ultra-fast desktop control**.
+1. **ZeroFrame (`v0.1.2`)** (`fpgames/zeroframe`, dual-licensed `MIT OR Apache-2.0`, ~5.9 MB single Rust binary) — an open-source, millisecond-latency engine built for **black-box game QA** (plain-text/Markdown + YAML suites) and **ultra-fast desktop control**.
 2. **Computer Use** — covering both the **classic discrete HTTP Computer Use loop** (Anthropic Computer Use / OpenAI HTTP CUA 1-action-per-turn JSON tool calling) and modern **AX/CDP-first local drivers** (benchmarked live on the same machine using `cua-driver 0.73.7`).
 3. **OpenAI Skydive** (launched publicly on macOS 2026-12-14 and Windows 2026-12-18 inside the ChatGPT desktop app) — OpenAI's closed-source real-time voice + video desktop copilot.
 
@@ -13,7 +13,7 @@ Systems compared:
 
 ## 1. Executive Summary Matrix
 
-| Dimension | **ZeroFrame (`v0.1.1`)** | **Computer Use** (Classic HTTP CUA / `cua-driver`) | **OpenAI Skydive** (ChatGPT Desktop) |
+| Dimension | **ZeroFrame (`v0.1.2`)** | **Computer Use** (Classic HTTP CUA / `cua-driver`) | **OpenAI Skydive** (ChatGPT Desktop) |
 |---|---|---|---|
 | **Primary Positioning** | **Black-box Game QA** (plain-text/Markdown & YAML suites) + ultra-fast desktop control + MCP server | General office/browser desktop automation (HTTP screenshot loop or AX/CDP driver) | Interactive personal & office desktop copilot (real-time voice + screen) |
 | **Test Case Input Style** | **Plain-text / Markdown (`.md`/`.txt`/inline `--text`)**, **YAML suites**, **deterministic DSL**, **CLI prompt**, **MCP**, **Realtime WS** | Programmatic API prompts or recorded step scripts (`cua-driver`) | **Voice-first / live chat** interactive control (no batch `.md`/`.txt` QA case runner) |
@@ -61,7 +61,7 @@ Consider a standard black-box game test case: *Click PLAY → wait out 250 ms an
 
 Running the exact same **3-case pure-Canvas game QA suite (`examples/game-qa-cases.md`, `1000×600`, 0 AX buttons)** directly through an agent session using `cua-driver 0.73.7` MCP tools vs ZeroFrame revealed concrete architectural gaps:
 
-| Dimension | **ZeroFrame (`v0.1.1+`)** | **AX-First CUA MCP Session (`cua-driver 0.73.7`)** |
+| Dimension | **ZeroFrame (`v0.1.2`)** | **AX-First CUA MCP Session (`cua-driver 0.73.7`)** |
 |---|---|---|
 | **Same-window warm capture p50 & payload** | **3.09 ms** p50 · **180.6 KB** JPEG | **72.89 ms** p50 (**23.6× slower**) · **1,030.3 KB** PNG+AX (**5.7× larger**) |
 | **Tool schema token overhead** | **~440 tokens** (built-in DSL prompt) / **~880 tokens** (12-tool MCP) | **~17,500+ tokens** (`70,264 B` across 25 MCP tool schemas) — **20×–40× larger** |
