@@ -387,18 +387,18 @@ pub fn press_keys(keys: &[String], hold_ms: u64) -> Result<()> {
     Ok(())
 }
 
-fn modifier_flag(key: &str) -> u64 {
+pub(super) fn modifier_flag(key: &str) -> u64 {
     match key {
         "shift" | "lshift" | "rshift" => K_CG_EVENT_FLAG_MASK_SHIFT,
-        "ctrl" | "control" | "lctrl" => K_CG_EVENT_FLAG_MASK_CONTROL,
-        "alt" | "option" | "opt" => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        "ctrl" | "control" | "lctrl" | "rctrl" => K_CG_EVENT_FLAG_MASK_CONTROL,
+        "alt" | "option" | "opt" | "ralt" => K_CG_EVENT_FLAG_MASK_ALTERNATE,
         "cmd" | "command" | "meta" | "super" | "win" => K_CG_EVENT_FLAG_MASK_COMMAND,
         _ => 0,
     }
 }
 
 /// US ANSI virtual keycodes (hardware scancode level — works directly with Unity/Unreal/Metal games).
-fn mac_keycode(key: &str) -> Option<u16> {
+pub(super) fn mac_keycode(key: &str) -> Option<u16> {
     Some(match key.to_ascii_lowercase().as_str() {
         "a" => 0x00, "s" => 0x01, "d" => 0x02, "f" => 0x03, "h" => 0x04, "g" => 0x05,
         "z" => 0x06, "x" => 0x07, "c" => 0x08, "v" => 0x09, "b" => 0x0B, "q" => 0x0C,

@@ -16,7 +16,7 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_engine::{
-    ExecutionContext, build_system_prompt, build_user_prompt, ensure_target_focused,
+    ExecutionContext, bind_target, build_system_prompt, build_user_prompt, ensure_target_focused,
     execute_action, executor::wait_for_screen_stable,
 };
 use zeroframe_platform::DesktopPlatform;
@@ -59,7 +59,7 @@ impl Default for RealtimeRunOptions {
             api_key: None,
             task: String::new(),
             target: CaptureTarget::PrimaryDisplay,
-            mode: ExecutionMode::Foreground,
+            mode: ExecutionMode::default(),
             coord_space: CoordSpace::Norm1000,
             cursor_speed: CursorSpeed::Fast,
             typing_interval_us: 250,
@@ -132,10 +132,13 @@ impl RealtimeAgentRunner {
     pub async fn run_with_transport<T: RealtimeTransport + ?Sized>(
         &self,
         transport: &mut T,
-        opts: RealtimeRunOptions,
+        mut opts: RealtimeRunOptions,
         model: &str,
         stop: Arc<AtomicBool>,
     ) -> Result<TestReport> {
+        opts.target = bind_target(&self.platform, &opts.target, opts.mode)
+            .await
+            .map_err(|e| RealtimeError::Platform(e.to_string()))?;
         let run_id = format!("rt-{}", &Uuid::new_v4().to_string()[..8]);
         let started = Instant::now();
         let mut trace = opts
@@ -206,9 +209,7 @@ impl RealtimeAgentRunner {
                     .await
                     .map_err(|e| RealtimeError::Platform(e.to_string()))?,
             };
-            if step == 1 {
-                ensure_target_focused(&self.platform, &frame, opts.mode).await;
-            }
+            ensure_target_focused(&self.platform, frame.window.as_ref(), opts.mode).await;
             let capture_ms = cap_t0.elapsed().as_millis() as u64;
 
             if bound_pid.is_none()

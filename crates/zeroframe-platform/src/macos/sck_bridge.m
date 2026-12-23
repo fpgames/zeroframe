@@ -213,46 +213,15 @@ int zf_sck_is_hot_active(void) {
     return active;
 }
 
-int zf_sck_focus_pid(uint32_t pid) {
-    @autoreleasepool {
-        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
-        BOOL ok = NO;
-        if (app) {
-            ok = [app activateWithOptions:(NSApplicationActivateIgnoringOtherApps | NSApplicationActivateAllWindows)];
-        }
-        if (AXIsProcessTrusted()) {
-            AXUIElementRef axApp = AXUIElementCreateApplication((pid_t)pid);
-            if (axApp) {
-                AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute, kCFBooleanTrue);
-                CFTypeRef mainWin = NULL;
-                if (AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute, &mainWin) == kAXErrorSuccess && mainWin) {
-                    AXUIElementPerformAction((AXUIElementRef)mainWin, kAXRaiseAction);
-                    CFRelease(mainWin);
-                } else {
-                    CFTypeRef wins = NULL;
-                    if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &wins) == kAXErrorSuccess && wins) {
-                        if (CFGetTypeID(wins) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)wins) > 0) {
-                            AXUIElementRef w0 = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)wins, 0);
-                            AXUIElementPerformAction(w0, kAXRaiseAction);
-                        }
-                        CFRelease(wins);
-                    }
-                }
-                CFRelease(axApp);
-                ok = YES;
-            }
-        }
-        return ok ? 1 : 0;
-    }
-}
-
 char *zf_sck_list_windows_json(void) {
     @autoreleasepool {
         CFArrayRef list = CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
             kCGNullWindowID);
         NSMutableArray *items = [NSMutableArray array];
-        pid_t frontPid = [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier;
+        // The list is ordered front to back. NSWorkspace.frontmostApplication is not used because it
+        // only refreshes on a running main run loop, which a CLI / MCP process does not have.
+        BOOL sawFront = NO;
         double mainScale = [NSScreen mainScreen].backingScaleFactor ?: 2.0;
 
         if (list) {
@@ -280,8 +249,9 @@ char *zf_sck_list_windows_json(void) {
                     @"width" : @(w),
                     @"height" : @(h),
                     @"scale_factor" : @(mainScale),
-                    @"is_focused" : (pid == (uint32_t)frontPid) ? @YES : @NO
+                    @"is_focused" : sawFront ? @NO : @YES
                 }];
+                sawFront = YES;
             }
             CFRelease(list);
         }
@@ -308,12 +278,17 @@ void zf_sck_free_frame(ZeroFrameOut *out) {
     }
 }
 
-static int start_or_reuse_stream(uint32_t targetKind, uint64_t targetId, uint32_t maxWidth,
-                                 char *errBuf, size_t errCap) {
+static int start_or_reuse_stream(uint32_t targetKind, uint64_t targetId, double targetW, double targetH,
+                                 uint32_t maxWidth, char *errBuf, size_t errCap) {
     os_unfair_lock_lock(&g_globalLock);
     ZeroFrameSCKHolder *cur = g_holder;
     BOOL reuse = (cur != nil && cur.active && cur.targetKind == targetKind &&
                   cur.targetId == targetId && cur.maxWidth == maxWidth);
+    // The stream keeps the size it was started with, so a resized window needs a new one.
+    if (reuse && targetKind == 1 &&
+        (fabs(cur.targetRect.size.width - targetW) > 1.0 || fabs(cur.targetRect.size.height - targetH) > 1.0)) {
+        reuse = NO;
+    }
     os_unfair_lock_unlock(&g_globalLock);
     if (reuse) {
         return 0;
@@ -411,7 +386,8 @@ static int start_or_reuse_stream(uint32_t targetKind, uint64_t targetId, uint32_
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.colorSpaceName = kCGColorSpaceSRGB;
     cfg.scalesToFit = YES;
-    cfg.showsCursor = YES;
+    // For a window target the pointer passing over it is the user's, not the test's.
+    cfg.showsCursor = targetKind == 0;
     cfg.capturesAudio = NO;
     cfg.queueDepth = 8;
     // Keep the persistent stream fresh at up to 120 Hz sampling intervals.
@@ -461,11 +437,11 @@ static int start_or_reuse_stream(uint32_t targetKind, uint64_t targetId, uint32_
     return 0;
 }
 
-int zf_sck_grab_frame(uint32_t targetKind, uint64_t targetId, uint32_t maxWidth,
-                         uint8_t jpegQuality, ZeroFrameOut *out, char *errBuf, size_t errCap) {
+int zf_sck_grab_frame(uint32_t targetKind, uint64_t targetId, double targetW, double targetH,
+                         uint32_t maxWidth, uint8_t jpegQuality, ZeroFrameOut *out, char *errBuf, size_t errCap) {
     @autoreleasepool {
         memset(out, 0, sizeof(*out));
-        int rc = start_or_reuse_stream(targetKind, targetId, maxWidth, errBuf, errCap);
+        int rc = start_or_reuse_stream(targetKind, targetId, targetW, targetH, maxWidth, errBuf, errCap);
         if (rc != 0) return rc;
 
         os_unfair_lock_lock(&g_globalLock);

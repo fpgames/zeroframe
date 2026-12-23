@@ -14,7 +14,8 @@ use futures_util::StreamExt;
 use uuid::Uuid;
 
 use crate::executor::{
-    ExecutionContext, ensure_target_focused, execute_action, wait_for_screen_stable,
+    BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused,
+    execute_action, wait_for_screen_stable,
 };
 use crate::prompt::{build_system_prompt, build_user_prompt};
 
@@ -39,7 +40,7 @@ impl Default for RunOptions {
         Self {
             task: String::new(),
             target: CaptureTarget::PrimaryDisplay,
-            mode: ExecutionMode::Foreground,
+            mode: ExecutionMode::default(),
             cursor_speed: CursorSpeed::Fast,
             typing_interval_us: 250,
             max_image_width: 1280,
@@ -65,7 +66,8 @@ impl AgentRunner {
 
     /// Execute an autonomous black-box test / desktop task with streaming action execution,
     /// RTT-compensated WaitBudget, adaptive screen settling, and game crash/freeze anomaly detection.
-    pub async fn run(&self, opts: RunOptions, stop: Arc<AtomicBool>) -> anyhow::Result<TestReport> {
+    pub async fn run(&self, mut opts: RunOptions, stop: Arc<AtomicBool>) -> anyhow::Result<TestReport> {
+        opts.target = bind_target(&self.platform, &opts.target, opts.mode).await?;
         let run_id = format!("run-{}", &Uuid::new_v4().to_string()[..8]);
         let started = Instant::now();
         let mut trace = opts
@@ -129,9 +131,7 @@ impl AgentRunner {
                     .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
                     .await?,
             };
-            if step == 1 {
-                ensure_target_focused(&self.platform, &frame, opts.mode).await;
-            }
+            ensure_target_focused(&self.platform, frame.window.as_ref(), opts.mode).await;
             let capture_ms = cap_start.elapsed().as_millis() as u64;
 
             if bound_pid.is_none()
@@ -143,9 +143,12 @@ impl AgentRunner {
             if !frame.dirty_rect.is_some_and(|d| d.changed_cells > 32) && step > 1 {
                 unchanged_streak += 1;
                 if unchanged_streak >= opts.freeze_threshold_steps {
-                    let msg = format!(
+                    let mut msg = format!(
                         "Screen unchanged across {unchanged_streak} consecutive steps (possible game freeze or blocked input)"
                     );
+                    if opts.mode == ExecutionMode::Background {
+                        msg = format!("{msg}. {BACKGROUND_NO_EFFECT_HINT}");
+                    }
                     anomalies.push(msg.clone());
                     if let Some(ref mut rec) = trace {
                         let _ = rec.record(&TraceEvent::Anomaly {

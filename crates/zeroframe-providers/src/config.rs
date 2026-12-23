@@ -32,7 +32,7 @@ impl Default for ZeroFrameConfig {
     fn default() -> Self {
         Self {
             model: "auto".into(),
-            mode: ExecutionMode::Foreground,
+            mode: ExecutionMode::default(),
             cursor_speed: CursorSpeed::Fast,
             max_image_width: 1280,
             jpeg_quality: 75,
@@ -423,7 +423,9 @@ pub fn starter_config_toml(recommended_model: &str) -> String {
 model = "{recommended_model}"
 
 # Execution defaults tuned for ultra-low latency & black-box game testing:
-mode = "foreground"       # foreground | background | dry_run | guide
+# background = operate the game window without taking your mouse, keyboard focus or active app
+# foreground = take over the real mouse & keyboard (only for games that ignore background input)
+mode = "background"       # background | foreground | dry_run | guide
 cursor_speed = "fast"     # fast | balanced | deliberate
 max_image_width = 1280
 jpeg_quality = 75

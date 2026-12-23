@@ -4,12 +4,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use zeroframe_core::{
-    CaptureMapping, CaptureTarget, CapturedFrame, CursorSpeed, DisplayInfo, FrameGate, LumaGrid,
+    BackgroundInput, CaptureMapping, CaptureTarget, CapturedFrame, CursorSpeed, DisplayInfo, FrameGate, LumaGrid,
     MouseButton, PlatformCapabilities, Point, Rect, TargetWindow, UiElement,
 };
 use image::{ImageBuffer, Rgb, codecs::jpeg::JpegEncoder};
 
-use crate::{DesktopPlatform, Result};
+use crate::{DesktopPlatform, Result, resolve_target_window};
 
 /// Deterministic in-memory mock platform simulating a game window for tests & offline benchmarks.
 pub struct MockPlatform {
@@ -24,6 +24,8 @@ struct MockState {
     pub events: Vec<String>,
     pub alive_pid: bool,
     pub frozen: bool,
+    pub windows: Vec<TargetWindow>,
+    pub minimized: Vec<TargetWindow>,
 }
 
 impl Default for MockPlatform {
@@ -43,8 +45,32 @@ impl MockPlatform {
                 events: Vec::new(),
                 alive_pid: true,
                 frozen: false,
+                windows: vec![Self::window(1001, 4242, "DemoGame - BlackBox Test Window")],
+                minimized: Vec::new(),
             }),
         }
+    }
+
+    /// A 1280x720 `DemoGame` window with the given identity.
+    pub fn window(window_id: u64, pid: u32, title: &str) -> TargetWindow {
+        TargetWindow {
+            window_id,
+            pid,
+            app_name: "DemoGame".into(),
+            title: title.into(),
+            bounds: Rect::new(0.0, 0.0, 1280.0, 720.0),
+            scale_factor: 1.0,
+            is_focused: true,
+            is_minimized: false,
+        }
+    }
+
+    pub fn set_windows(&self, windows: Vec<TargetWindow>) {
+        self.state.lock().unwrap().windows = windows;
+    }
+
+    pub fn set_minimized_windows(&self, windows: Vec<TargetWindow>) {
+        self.state.lock().unwrap().minimized = windows;
     }
 
     pub fn recorded_events(&self) -> Vec<String> {
@@ -86,6 +112,7 @@ impl DesktopPlatform for MockPlatform {
             supports_relative_mouse: true,
             supports_scancode_input: true,
             supports_background_uia: true,
+            supports_background_input: true,
             notes: vec!["In-memory deterministic MockPlatform".into()],
         }
     }
@@ -101,15 +128,32 @@ impl DesktopPlatform for MockPlatform {
     }
 
     fn list_windows(&self) -> Result<Vec<TargetWindow>> {
-        Ok(vec![TargetWindow {
-            window_id: 1001,
-            pid: 4242,
-            app_name: "DemoGame".into(),
-            title: "DemoGame - BlackBox Test Window".into(),
-            bounds: Rect::new(0.0, 0.0, 1280.0, 720.0),
-            scale_factor: 1.0,
-            is_focused: true,
-        }])
+        Ok(self.state.lock().unwrap().windows.clone())
+    }
+
+    fn list_minimized_windows(&self) -> Result<Vec<TargetWindow>> {
+        Ok(self.state.lock().unwrap().minimized.clone())
+    }
+
+    async fn restore_window_quietly(&self, win: &TargetWindow) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.minimized.retain(|w| w.window_id != win.window_id);
+        st.windows.push(TargetWindow {
+            is_minimized: false,
+            is_focused: false,
+            ..win.clone()
+        });
+        st.events.push(format!("restore win={}", win.window_id));
+        Ok(())
+    }
+
+    async fn background_input(&self, win: &TargetWindow, input: BackgroundInput) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if !st.frozen && !matches!(input, BackgroundInput::Move { .. }) {
+            st.screen_luma = st.screen_luma.wrapping_add(23);
+        }
+        st.events.push(format!("bg win={} {input:?}", win.window_id));
+        Ok(())
     }
 
     fn is_pid_alive(&self, _pid: u32) -> bool {
@@ -118,10 +162,14 @@ impl DesktopPlatform for MockPlatform {
 
     async fn capture(
         &self,
-        _target: &CaptureTarget,
+        target: &CaptureTarget,
         max_width: u32,
         jpeg_quality: u8,
     ) -> Result<CapturedFrame> {
+        let window = match resolve_target_window(self, target)? {
+            Some(w) => Some(w),
+            None => self.state.lock().unwrap().windows.first().cloned(),
+        };
         let w = max_width.min(1280).max(320);
         let h = (w * 9 / 16).max(180);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -150,15 +198,7 @@ impl DesktopPlatform for MockPlatform {
                 1.0,
             ),
             dirty_rect: dirty,
-            window: Some(TargetWindow {
-                window_id: 1001,
-                pid: 4242,
-                app_name: "DemoGame".into(),
-                title: "DemoGame - BlackBox Test Window".into(),
-                bounds: Rect::new(0.0, 0.0, 1280.0, 720.0),
-                scale_factor: 1.0,
-                is_focused: true,
-            }),
+            window,
         })
     }
 

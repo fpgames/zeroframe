@@ -14,6 +14,6 @@ pub use report::{
 pub use timing::{CursorSpeed, WaitBudget, cursor_ease, plan_cursor_path};
 pub use trace::{AnomalyKind, TestReport, TestTraceRecorder, TokenUsage, TraceEvent};
 pub use types::{
-    CaptureTarget, CapturedFrame, DisplayInfo, ExecutionMode, KeyModifier, MouseButton,
+    BackgroundInput, CaptureTarget, CapturedFrame, DisplayInfo, ExecutionMode, KeyModifier, MouseButton,
     PlatformCapabilities, TargetWindow, UiElement,
 };

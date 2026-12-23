@@ -27,7 +27,7 @@ use zeroframe_engine::{
     ensure_target_focused, execute_batch,
     executor::{wait_for_screen_change, wait_for_screen_stable},
 };
-use zeroframe_platform::DesktopPlatform;
+use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
 use zeroframe_providers::{ZeroFrameConfig, build_provider, detect_available_providers};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -47,6 +47,8 @@ pub struct McpState {
 pub struct SessionState {
     pub mode: ExecutionMode,
     pub target: CaptureTarget,
+    /// Windows already looked up by title / id, so repeated calls keep hitting the same window.
+    pub pins: HashMap<String, CaptureTarget>,
     pub last_target: Option<CaptureTarget>,
     pub last_mapping: Option<zeroframe_core::CaptureMapping>,
     pub trace_dir: Option<PathBuf>,
@@ -72,6 +74,7 @@ impl McpState {
             inner: Arc::new(Mutex::new(SessionState {
                 mode,
                 target: CaptureTarget::PrimaryDisplay,
+                pins: HashMap::new(),
                 last_target: None,
                 last_mapping: None,
                 trace_dir,
@@ -91,7 +94,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_windows",
-            "description": "List visible desktop and game windows (window_id, pid, app_name, title, bounds) so you can bind ZeroFrame to a specific game window.",
+            "description": "List open windows (window_id, pid, app_name, title, bounds, is_minimized). Several windows can share a title; window_id is always unique, so bind with it.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -100,8 +103,8 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "window_title": { "type": "string", "description": "Optional game/app window title or app name substring to capture." },
-                    "window_id": { "type": "integer", "description": "Optional exact OS window ID." },
+                    "window_id": { "type": "integer", "description": "Exact window from desktop_windows. Preferred: never ambiguous." },
+                    "window_title": { "type": "string", "description": "Window title or app name. Fails with a candidate list if several windows match." },
                     "max_width": { "type": "integer", "default": 1280 },
                     "quality": { "type": "integer", "default": 75 },
                     "inspect_ui": { "type": "boolean", "default": false, "description": "Opt-in on-demand AX/UIA probe (skip for GPU games)." }
@@ -110,14 +113,15 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_act",
-            "description": "Execute one or multiple plain-text DSL action lines in a single zero-stall batch. Supports desktop & game primitives: click, double, right, move, drag, aim/move_rel (3D camera), scroll, type, press, key_down, key_up, hold <key> <ms>, wait, wait_change, wait_stable, checkpoint.",
+            "description": "Execute one or multiple plain-text DSL action lines in a single batch. In background mode (default) input goes straight to the bound window: the user's mouse, keyboard focus and foreground app are untouched, and the result reports `screen_changed`. Supports desktop & game primitives: click, double, right, move, drag, aim/move_rel (3D camera), scroll, type, press, key_down, key_up, hold <key> <ms>, wait, wait_change, wait_stable, checkpoint.",
             "inputSchema": {
                 "type": "object",
                 "required": ["actions"],
                 "properties": {
                     "actions": { "type": "string", "description": "Newline-separated DSL commands, e.g. `click 500 620\\nwait_change 3000\\nhold w+shift 1200`." },
                     "coord_space": { "type": "string", "enum": ["norm1000", "image_pixels", "logical_points"], "default": "norm1000" },
-                    "window_title": { "type": "string", "description": "Optional window title to bind coordinates against." },
+                    "window_id": { "type": "integer", "description": "Exact window from desktop_windows (not needed after desktop_set_mode bound one)." },
+                    "window_title": { "type": "string", "description": "Window title or app name. Fails with a candidate list if several windows match." },
                     "observe_after": { "type": "boolean", "default": false, "description": "If true, wait briefly for screen settle and return the updated screenshot." }
                 }
             }
@@ -157,13 +161,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_set_mode",
-            "description": "Switch execution mode (foreground | background | dry_run | guide) and/or bind a persistent game window target.",
+            "description": "Bind one window for all later calls and/or switch execution mode. `background` (default) operates the window without taking the mouse or focus, so the user can keep working. `foreground` takes over the real mouse and keyboard; use it only if the game ignores background input, and tell the user first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mode": { "type": "string", "enum": ["foreground", "background", "dry_run", "guide"] },
-                    "window_title": { "type": "string", "description": "Bind all future observe/act calls to this window (empty string resets to PrimaryDisplay)." },
-                    "window_id": { "type": "integer" },
+                    "window_id": { "type": "integer", "description": "Exact window from desktop_windows. Stays bound even if other windows with the same title open later." },
+                    "window_title": { "type": "string", "description": "Alternative to window_id. Fails with a candidate list if several windows match. Empty string unbinds." },
                     "trace_dir": { "type": "string", "description": "Optional folder for JSONL test traces and checkpoint screenshots." }
                 }
             }
@@ -177,6 +181,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "task": { "type": "string" },
                     "model": { "type": "string", "description": "Optional provider:model override (e.g. claude-cli:sonnet, qwen:qwen3-vl-plus, doubao:doubao-seed-2-2-turbo, ollama:qwen3-vl:8b)." },
+                    "window_id": { "type": "integer" },
                     "window_title": { "type": "string" },
                     "max_steps": { "type": "integer", "default": 20 },
                     "trace_dir": { "type": "string" }
@@ -203,7 +208,8 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "suite_path": { "type": "string", "description": "Path to a ZeroFrame YAML (.yaml/.yml), Markdown (.md), or plain-text (.txt) test suite file." },
                     "text_cases": { "type": "string", "description": "Inline plain-text or Markdown natural-language black-box test cases (alternative to `suite_path`)." },
-                    "window_title": { "type": "string", "description": "Optional target game/app window title override." },
+                    "window_id": { "type": "integer", "description": "Exact window from desktop_windows; use it when titles repeat." },
+                    "window_title": { "type": "string", "description": "Target window title, for cases that do not name one." },
                     "model": { "type": "string", "description": "Optional vision provider:model override for natural-language AI cases." },
                     "trace_dir": { "type": "string", "description": "Optional output directory for trace, suite-report.html, and junit.xml." },
                     "dry_run": { "type": "boolean", "default": false },
@@ -292,11 +298,12 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             Ok(text_result(serde_json::to_string_pretty(&body).unwrap()))
         }
         "desktop_windows" => {
-            let wins = state.platform.list_windows().map_err(|e| e.to_string())?;
+            let mut wins = state.platform.list_windows().map_err(|e| e.to_string())?;
+            wins.extend(state.platform.list_minimized_windows().unwrap_or_default());
             Ok(text_result(serde_json::to_string_pretty(&wins).unwrap()))
         }
         "desktop_observe" => {
-            let target = target_from_args(&args, &state.inner).await;
+            let target = target_from_args(state, &args).await?;
             let max_w = args
                 .get("max_width")
                 .and_then(Value::as_u64)
@@ -361,14 +368,20 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 Some("logical_points") => CoordSpace::LogicalPoints,
                 _ => CoordSpace::Norm1000,
             };
-            let target = target_from_args(&args, &state.inner).await;
+            let target = target_from_args(state, &args).await?;
 
-            // Ensure we have up-to-date mapping for the target window/display.
-            let (mode, cached_mapping) = {
+            let window = resolve_target_window(state.platform.as_ref(), &target)
+                .map_err(|e| e.to_string())?;
+            let (mode, mut cached_mapping) = {
                 let st = state.inner.lock().await;
                 let matched = st.last_target.as_ref() == Some(&target);
                 (st.mode, if matched { st.last_mapping } else { None })
             };
+            // The window may have moved since the last screenshot.
+            if let (Some(m), Some(w)) = (cached_mapping.as_mut(), window.as_ref()) {
+                m.target_rect = w.bounds;
+            }
+            ensure_target_focused(&state.platform, window.as_ref(), mode).await;
             let mapping = match cached_mapping {
                 Some(m) => m,
                 None => {
@@ -377,7 +390,6 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                         .capture(&target, state.config.max_image_width, state.config.jpeg_quality)
                         .await
                         .map_err(|e| e.to_string())?;
-                    ensure_target_focused(&state.platform, &f, mode).await;
                     let mut st = state.inner.lock().await;
                     st.last_target = Some(target.clone());
                     st.last_mapping = Some(f.mapping);
@@ -436,7 +448,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .get("timeout_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(5_000);
-            let target = target_from_args(&args, &state.inner).await;
+            let target = target_from_args(state, &args).await?;
             let f0 = state
                 .platform
                 .capture(&target, state.config.max_image_width, state.config.jpeg_quality)
@@ -491,7 +503,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             }))
         }
         "desktop_inspect" => {
-            let target = target_from_args(&args, &state.inner).await;
+            let target = target_from_args(state, &args).await?;
             let pt = match (
                 args.get("x").and_then(Value::as_f64),
                 args.get("y").and_then(Value::as_f64),
@@ -511,7 +523,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or("checkpoint");
-            let target = target_from_args(&args, &state.inner).await;
+            let target = target_from_args(state, &args).await?;
             let frame = state
                 .platform
                 .capture(&target, state.config.max_image_width, state.config.jpeg_quality)
@@ -535,35 +547,49 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             ))
         }
         "desktop_set_mode" => {
+            let mode = match args.get("mode").and_then(Value::as_str) {
+                Some("dry_run") => Some(ExecutionMode::DryRun),
+                Some("guide") => Some(ExecutionMode::Guide),
+                Some("background") => Some(ExecutionMode::Background),
+                Some("foreground") => Some(ExecutionMode::Foreground),
+                Some(other) => return Err(format!("unknown mode `{other}`")),
+                None => None,
+            };
+            let unbind = args
+                .get("window_title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.trim().is_empty());
+            // Binding is an explicit request, so look the window up afresh.
+            let bound = match requested_window(&args) {
+                Some((key, wanted)) => {
+                    let pinned = pin_target(state.platform.as_ref(), &wanted)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Some((key, pinned))
+                }
+                None if unbind => Some((String::new(), CaptureTarget::PrimaryDisplay)),
+                None => None,
+            };
             let mut st = state.inner.lock().await;
-            if let Some(m) = args.get("mode").and_then(Value::as_str) {
-                st.mode = match m {
-                    "dry_run" => ExecutionMode::DryRun,
-                    "guide" => ExecutionMode::Guide,
-                    "background" => ExecutionMode::Background,
-                    "foreground" => ExecutionMode::Foreground,
-                    other => return Err(format!("unknown mode `{other}`")),
-                };
+            if let Some(m) = mode {
+                st.mode = m;
             }
-            if let Some(title) = args.get("window_title").and_then(Value::as_str) {
-                st.target = if title.trim().is_empty() {
-                    CaptureTarget::PrimaryDisplay
-                } else {
-                    CaptureTarget::WindowTitle(title.to_string())
-                };
-                st.last_target = None;
-                st.last_mapping = None;
-            }
-            if let Some(wid) = args.get("window_id").and_then(Value::as_u64) {
-                st.target = CaptureTarget::WindowId(wid);
+            if let Some((key, target)) = bound {
+                if !key.is_empty() {
+                    st.pins.insert(key, target.clone());
+                }
+                st.target = target;
                 st.last_target = None;
                 st.last_mapping = None;
             }
             if let Some(dir) = args.get("trace_dir").and_then(Value::as_str) {
                 st.trace_dir = Some(PathBuf::from(dir));
             }
+            let window = resolve_target_window(state.platform.as_ref(), &st.target)
+                .ok()
+                .flatten();
             Ok(text_result(
-                json!({ "mode": st.mode, "target": st.target }).to_string(),
+                json!({ "mode": st.mode, "target": st.target, "window": window }).to_string(),
             ))
         }
         "desktop_run_task" => {
@@ -578,7 +604,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .resolve_provider(model_override)
                 .map_err(|e| e.to_string())?;
             let provider = build_provider(resolved).map_err(|e| e.to_string())?;
-            let target = target_from_args(&args, &state.inner).await;
+            let target = target_from_args(state, &args).await?;
             let max_steps = args
                 .get("max_steps")
                 .and_then(Value::as_u64)
@@ -692,10 +718,11 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             } else {
                 return Err("missing `suite_path` or `text_cases`".into());
             };
-            let window_override = args
-                .get("window_title")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            // Window from this call, else the one bound to the session, else whatever the file names.
+            let window_override = match target_from_args(state, &args).await? {
+                CaptureTarget::Pinned { window_id, .. } => Some(format!("id:{window_id}")),
+                _ => None,
+            };
             let model_override = args
                 .get("model")
                 .and_then(Value::as_str)
@@ -715,10 +742,12 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .or_else(|| state.config.trace_dir.as_ref().map(PathBuf::from))
                 .or_else(|| Some(PathBuf::from("runs")));
 
+            // A mode switched on for this session beats the file; otherwise the file decides.
+            let session_mode = state.inner.lock().await.mode;
             let mode_override = if dry_run {
                 Some(ExecutionMode::DryRun)
             } else {
-                Some(state.inner.lock().await.mode)
+                (session_mode != state.config.mode).then_some(session_mode)
             };
             state.stop_flag.store(false, Ordering::Relaxed);
             let runner = SuiteRunner::new(state.platform.clone());
@@ -751,16 +780,31 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
     }
 }
 
-async fn target_from_args(args: &Value, inner: &Mutex<SessionState>) -> CaptureTarget {
-    if let Some(wid) = args.get("window_id").and_then(Value::as_u64) {
-        return CaptureTarget::WindowId(wid);
+/// The window named in a tool call, with a key identifying the request.
+fn requested_window(args: &Value) -> Option<(String, CaptureTarget)> {
+    if let Some(id) = args.get("window_id").and_then(Value::as_u64) {
+        return Some((format!("id:{id}"), CaptureTarget::WindowId(id)));
     }
-    if let Some(title) = args.get("window_title").and_then(Value::as_str)
-        && !title.trim().is_empty()
+    let title = args.get("window_title").and_then(Value::as_str)?.trim();
+    (!title.is_empty()).then(|| (title.to_string(), CaptureTarget::from_selector(title)))
+}
+
+/// The window a tool call should use: the one it names, else the one bound to the session. A window
+/// is looked up once and then stays locked for as long as its process lives.
+async fn target_from_args(state: &McpState, args: &Value) -> Result<CaptureTarget, String> {
+    let Some((key, wanted)) = requested_window(args) else {
+        return Ok(state.inner.lock().await.target.clone());
+    };
+    if let Some(t @ CaptureTarget::Pinned { pid, .. }) = state.inner.lock().await.pins.get(&key)
+        && state.platform.is_pid_alive(*pid)
     {
-        return CaptureTarget::WindowTitle(title.to_string());
+        return Ok(t.clone());
     }
-    inner.lock().await.target.clone()
+    let pinned = pin_target(state.platform.as_ref(), &wanted)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.inner.lock().await.pins.insert(key, pinned.clone());
+    Ok(pinned)
 }
 
 fn text_result(text: String) -> Value {

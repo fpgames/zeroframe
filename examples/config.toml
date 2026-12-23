@@ -8,7 +8,9 @@
 
 model = "auto"
 
-mode = "foreground"       # foreground | background | dry_run | guide
+# background = operate the game window without taking your mouse, keyboard focus or active app
+# foreground = take over the real mouse & keyboard (only for games that ignore background input)
+mode = "background"       # background | foreground | dry_run | guide
 cursor_speed = "fast"     # fast | balanced | deliberate
 max_image_width = 1280
 jpeg_quality = 75

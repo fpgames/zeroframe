@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
   pull_request:
 
 jobs:
@@ -22,3 +22,8 @@ jobs:
         run: cargo test --workspace
       - name: Build release binary
         run: cargo build --release -p zeroframe-cli
+      - name: Live background-input test (real Windows desktop)
+        if: runner.os == 'Windows'
+        env:
+          ZEROFRAME_LIVE: "1"
+        run: cargo test -p zeroframe-engine --test live_background_windows -- --nocapture --test-threads=1

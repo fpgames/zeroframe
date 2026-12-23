@@ -1,16 +1,18 @@
+mod background;
 pub mod input;
 
 use std::ffi::{CStr, c_char};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use zeroframe_core::{
-    CaptureMapping, CaptureTarget, CapturedFrame, CursorSpeed, DisplayInfo, FrameGate, LumaGrid,
+    BackgroundInput, CaptureMapping, CaptureTarget, CapturedFrame, CursorSpeed, DisplayInfo, FrameGate, LumaGrid,
     MouseButton, PlatformCapabilities, Point, Rect, TargetWindow, UiElement,
 };
 use serde::Deserialize;
 
 use crate::{DesktopPlatform, PlatformError, Result, resolve_target_window};
+use background::BackgroundState;
 
 #[repr(C)]
 struct ZeroFrameOut {
@@ -33,7 +35,9 @@ struct ZeroFrameOut {
 unsafe extern "C" {
     fn zf_sck_preflight_permission() -> i32;
     fn zf_sck_is_hot_active() -> i32;
-    fn zf_sck_focus_pid(pid: u32) -> i32;
+    fn zf_focus_window(pid: u32, window_id: u32) -> i32;
+    fn zf_list_minimized_windows_json() -> *mut c_char;
+    fn zf_restore_window_quietly(pid: u32, window_id: u32) -> i32;
     fn zf_sck_list_windows_json() -> *mut c_char;
     fn zf_ax_inspect_json(
         pid: u32,
@@ -47,6 +51,8 @@ unsafe extern "C" {
     fn zf_sck_grab_frame(
         target_kind: u32,
         target_id: u64,
+        target_w: f64,
+        target_h: f64,
         max_width: u32,
         jpeg_quality: u8,
         out: *mut ZeroFrameOut,
@@ -98,10 +104,46 @@ struct RawMacWindow {
     height: f64,
     scale_factor: f64,
     is_focused: bool,
+    #[serde(default)]
+    is_minimized: bool,
+}
+
+/// Take ownership of a malloc'd JSON window list from the native bridge.
+unsafe fn parse_window_list(raw: *mut c_char) -> Result<Vec<TargetWindow>> {
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let json = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+    unsafe { zf_sck_free_string(raw) };
+    let parsed: Vec<RawMacWindow> = serde_json::from_str(&json)
+        .map_err(|e| PlatformError::CaptureFailed(format!("window list parse failed: {e}")))?;
+    Ok(parsed
+        .into_iter()
+        .map(|w| TargetWindow {
+            window_id: w.window_id,
+            pid: w.pid,
+            app_name: w.app_name,
+            title: w.title,
+            bounds: Rect::new(w.x, w.y, w.width, w.height),
+            scale_factor: w.scale_factor,
+            is_focused: w.is_focused,
+            is_minimized: w.is_minimized,
+        })
+        .collect())
+}
+
+/// Owner of the frontmost normal window.
+fn front_window_pid() -> Option<u32> {
+    unsafe { parse_window_list(zf_sck_list_windows_json()) }
+        .ok()?
+        .into_iter()
+        .find(|w| w.is_focused)
+        .map(|w| w.pid)
 }
 
 pub struct MacPlatform {
     gate: Mutex<FrameGate>,
+    background: Arc<Mutex<BackgroundState>>,
 }
 
 impl Default for MacPlatform {
@@ -114,6 +156,7 @@ impl MacPlatform {
     pub fn new() -> Self {
         Self {
             gate: Mutex::new(FrameGate::default()),
+            background: Arc::default(),
         }
     }
 }
@@ -140,6 +183,7 @@ impl DesktopPlatform for MacPlatform {
             supports_relative_mouse: true,
             supports_scancode_input: true,
             supports_background_uia: ax,
+            supports_background_input: ax,
             notes,
         }
     }
@@ -175,28 +219,46 @@ impl DesktopPlatform for MacPlatform {
     }
 
     fn list_windows(&self) -> Result<Vec<TargetWindow>> {
-        let raw_ptr = unsafe { zf_sck_list_windows_json() };
-        if raw_ptr.is_null() {
+        unsafe { parse_window_list(zf_sck_list_windows_json()) }
+    }
+
+    fn list_minimized_windows(&self) -> Result<Vec<TargetWindow>> {
+        if !unsafe { AXIsProcessTrusted() } {
             return Ok(Vec::new());
         }
-        let json_str = unsafe { CStr::from_ptr(raw_ptr) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { zf_sck_free_string(raw_ptr) };
+        unsafe { parse_window_list(zf_list_minimized_windows_json()) }
+    }
 
-        let parsed: Vec<RawMacWindow> = serde_json::from_str(&json_str).unwrap_or_default();
-        Ok(parsed
-            .into_iter()
-            .map(|w| TargetWindow {
-                window_id: w.window_id,
-                pid: w.pid,
-                app_name: w.app_name,
-                title: w.title,
-                bounds: Rect::new(w.x, w.y, w.width, w.height),
-                scale_factor: w.scale_factor,
-                is_focused: w.is_focused,
-            })
-            .collect())
+    async fn restore_window_quietly(&self, win: &TargetWindow) -> Result<()> {
+        let (pid, id) = (win.pid, win.window_id as u32);
+        let rc = tokio::task::spawn_blocking(move || unsafe { zf_restore_window_quietly(pid, id) })
+            .await
+            .map_err(|e| PlatformError::InputFailed(e.to_string()))?;
+        if rc == 1 {
+            Ok(())
+        } else {
+            Err(PlatformError::TargetNotFound(format!(
+                "window_id={id} is minimized and could not be restored; please restore it once by hand"
+            )))
+        }
+    }
+
+    async fn background_input(&self, win: &TargetWindow, input: BackgroundInput) -> Result<()> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(PlatformError::PermissionDenied(
+                "Accessibility permission is required to send input (System Settings -> Privacy & Security -> Accessibility)".into(),
+            ));
+        }
+        let state = Arc::clone(&self.background);
+        let win = win.clone();
+        tokio::task::spawn_blocking(move || {
+            state
+                .lock()
+                .map_err(|_| PlatformError::InputFailed("background input state poisoned".into()))?
+                .send(&win, input)
+        })
+        .await
+        .map_err(|e| PlatformError::InputFailed(e.to_string()))?
     }
 
     fn is_pid_alive(&self, pid: u32) -> bool {
@@ -218,6 +280,8 @@ impl DesktopPlatform for MacPlatform {
             (None, CaptureTarget::Display(id)) => (0u32, *id as u64),
             (None, _) => (0u32, 0u64),
         };
+        let window_rect = resolved.as_ref().map(|w| w.bounds);
+        let (target_w, target_h) = window_rect.map_or((0.0, 0.0), |r| (r.width, r.height));
 
         let frame_raw = tokio::task::spawn_blocking(move || {
             let mut out = ZeroFrameOut {
@@ -241,6 +305,8 @@ impl DesktopPlatform for MacPlatform {
                 zf_sck_grab_frame(
                     target_kind,
                     target_id,
+                    target_w,
+                    target_h,
                     max_width,
                     jpeg_quality,
                     &mut out,
@@ -264,7 +330,13 @@ impl DesktopPlatform for MacPlatform {
                 samples: out.luma.to_vec(),
             };
             let mapping = CaptureMapping::full_display(
-                Rect::new(out.target_x, out.target_y, out.target_w, out.target_h),
+                // The stream remembers where the window was when it started; use where it is now.
+                window_rect.unwrap_or(Rect::new(
+                    out.target_x,
+                    out.target_y,
+                    out.target_w,
+                    out.target_h,
+                )),
                 out.source_width,
                 out.source_height,
                 out.width,
@@ -371,8 +443,8 @@ impl DesktopPlatform for MacPlatform {
             .map_err(|e| PlatformError::InputFailed(e.to_string()))?
     }
 
-    async fn focus_window(&self, _window_id: u64, pid: u32) -> Result<()> {
-        let ok = unsafe { zf_sck_focus_pid(pid) != 0 };
+    async fn focus_window(&self, window_id: u64, pid: u32) -> Result<()> {
+        let ok = unsafe { zf_focus_window(pid, window_id as u32) != 0 };
         if ok {
             Ok(())
         } else {

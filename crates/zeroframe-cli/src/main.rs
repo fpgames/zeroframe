@@ -13,7 +13,7 @@ use zeroframe_core::{
 use zeroframe_dsl::{StreamingActionParser, parse_script};
 use zeroframe_engine::{
     AgentRunner, ExecutionContext, RunOptions, SuiteRunOptions, SuiteRunner, TestSuiteSpec,
-    ensure_target_focused, execute_batch,
+    bind_target, ensure_target_focused, execute_batch,
 };
 use zeroframe_mcp::{McpState, serve_http, serve_stdio};
 use zeroframe_platform::{DesktopPlatform, mock::MockPlatform, native_platform};
@@ -23,7 +23,7 @@ use zeroframe_providers::{
 use zeroframe_realtime::{
     RealtimeAgentRunner, RealtimeRunOptions, find_realtime_spec, list_realtime_specs,
 };
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
@@ -39,6 +39,14 @@ struct Cli {
     /// Use the in-memory mock platform instead of real OS capture/input (great for CI & dry testing)
     #[arg(long, global = true)]
     mock: bool,
+
+    /// Operate the target window without touching the real mouse, keyboard focus or foreground app (default)
+    #[arg(long, global = true, conflicts_with = "foreground")]
+    background: bool,
+
+    /// Take over the real mouse and keyboard; only for games that ignore background input
+    #[arg(long, global = true)]
+    foreground: bool,
 
     #[command(subcommand)]
     cmd: Command,
@@ -61,6 +69,35 @@ impl From<CoordArg> for CoordSpace {
     }
 }
 
+#[derive(Args)]
+struct WindowArgs {
+    /// Window title or app name. Stops with a list of candidates if several windows match
+    #[arg(long)]
+    window: Option<String>,
+    /// Exact window from `zeroframe windows`; use this when several windows share a title
+    #[arg(long, conflicts_with_all = ["window", "pid"])]
+    window_id: Option<u64>,
+    /// Main window of this process
+    #[arg(long, conflicts_with = "window")]
+    pid: Option<u32>,
+}
+
+impl WindowArgs {
+    fn target(&self) -> CaptureTarget {
+        match self.selector() {
+            Some(s) => CaptureTarget::from_selector(&s),
+            None => CaptureTarget::PrimaryDisplay,
+        }
+    }
+
+    fn selector(&self) -> Option<String> {
+        self.window_id
+            .map(|id| format!("id:{id}"))
+            .or_else(|| self.pid.map(|pid| format!("pid:{pid}")))
+            .or_else(|| self.window.clone().filter(|w| !w.trim().is_empty()))
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Generate a starter ~/.config/zeroframe/config.toml with auto-detected zero-key providers
@@ -76,8 +113,8 @@ enum Command {
     Windows,
     /// Capture one frame and print capture latency + dirty rect
     Observe {
-        #[arg(long)]
-        window: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long, default_value_t = 1280)]
@@ -88,8 +125,8 @@ enum Command {
     /// Execute one or more DSL action lines immediately
     Act {
         actions: String,
-        #[arg(long)]
-        window: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         #[arg(long, value_enum, default_value_t = CoordArg::Norm1000)]
         coord: CoordArg,
         #[arg(long)]
@@ -98,8 +135,8 @@ enum Command {
     /// Run a black-box game test DSL script file and save a structured trace/report
     Exec {
         script: PathBuf,
-        #[arg(long)]
-        window: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         #[arg(long, value_enum, default_value_t = CoordArg::Norm1000)]
         coord: CoordArg,
         #[arg(long)]
@@ -114,8 +151,8 @@ enum Command {
         /// Inline plain-text or Markdown black-box test case specification (alternative to FILE)
         #[arg(long)]
         text: Option<String>,
-        #[arg(long)]
-        window: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -133,8 +170,8 @@ enum Command {
     },
     /// On-demand OS Accessibility / UI Automation inspection (opt-in; 0 ms overhead on normal runs)
     Inspect {
-        #[arg(long)]
-        window: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         #[arg(long)]
         x: Option<f64>,
         #[arg(long)]
@@ -143,8 +180,8 @@ enum Command {
     /// Run an autonomous vision-driven black-box game test or desktop task
     Run {
         task: String,
-        #[arg(long)]
-        window: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         #[arg(long)]
         model: Option<String>,
         #[arg(long, default_value_t = 20)]
@@ -165,8 +202,8 @@ enum Command {
         /// Optional WebSocket endpoint URL override (e.g. ws://127.0.0.1:8765/v1/realtime)
         #[arg(long)]
         url: Option<String>,
-        #[arg(long)]
-        window: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         #[arg(long, default_value_t = 20)]
         max_turns: u32,
         #[arg(long)]
@@ -203,7 +240,15 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cfg = ZeroFrameConfig::load(cli.config.as_deref());
+    let mut cfg = ZeroFrameConfig::load(cli.config.as_deref());
+    let mode_flag = match (cli.background, cli.foreground) {
+        (true, _) => Some(ExecutionMode::Background),
+        (_, true) => Some(ExecutionMode::Foreground),
+        _ => None,
+    };
+    if let Some(mode) = mode_flag {
+        cfg.mode = mode;
+    }
     let platform: Arc<dyn DesktopPlatform> = if cli.mock {
         Arc::new(MockPlatform::new())
     } else {
@@ -247,6 +292,16 @@ async fn main() -> Result<()> {
             println!("Accessibility / HID : {}", yes_no(caps.accessibility_granted));
             println!("Relative Mouse (3D) : {}", yes_no(caps.supports_relative_mouse));
             println!("Hardware ScanCode   : {}", yes_no(caps.supports_scancode_input));
+            println!("Background Control  : {}", yes_no(caps.supports_background_input));
+            println!(
+                "Input Mode          : {}",
+                match cfg.mode {
+                    ExecutionMode::Background => "background (your mouse, keyboard and active app are left alone)",
+                    ExecutionMode::Foreground => "foreground (takes over the mouse and keyboard while running)",
+                    ExecutionMode::DryRun => "dry_run (no input is sent)",
+                    ExecutionMode::Guide => "guide (no input is sent)",
+                }
+            );
             println!("Displays            : {}", displays.len());
             println!("Visible Windows     : {}", windows.len());
             for note in &caps.notes {
@@ -305,7 +360,8 @@ async fn main() -> Result<()> {
             }
         }
         Command::Windows => {
-            let wins = platform.list_windows()?;
+            let mut wins = platform.list_windows()?;
+            wins.extend(platform.list_minimized_windows().unwrap_or_default());
             println!("{}", serde_json::to_string_pretty(&wins)?);
         }
         Command::Observe {
@@ -314,10 +370,7 @@ async fn main() -> Result<()> {
             max_width,
             quality,
         } => {
-            let target = match window {
-                Some(t) => CaptureTarget::WindowTitle(t),
-                None => CaptureTarget::PrimaryDisplay,
-            };
+            let target = window.target();
             let t0 = Instant::now();
             let frame = platform.capture(&target, max_width, quality).await?;
             let ms = t0.elapsed().as_millis();
@@ -346,19 +399,17 @@ async fn main() -> Result<()> {
         } => {
             let parsed = parse_script(&actions)
                 .map_err(|(line, err)| anyhow::anyhow!("DSL error at line {line}: {err}"))?;
-            let target = match window {
-                Some(t) => CaptureTarget::WindowTitle(t),
-                None => CaptureTarget::PrimaryDisplay,
-            };
-            let frame = platform
-                .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
-                .await?;
+            let target = window.target();
             let mode = if dry_run {
                 ExecutionMode::DryRun
             } else {
                 cfg.mode
             };
-            ensure_target_focused(&platform, &frame, mode).await;
+            let target = bind_target(&platform, &target, mode).await?;
+            let frame = platform
+                .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
+                .await?;
+            ensure_target_focused(&platform, frame.window.as_ref(), mode).await;
             let ctx = ExecutionContext {
                 mode,
                 coord_space: coord.into(),
@@ -385,19 +436,17 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("failed to read {}", script.display()))?;
             let parsed = parse_script(&raw)
                 .map_err(|(line, err)| anyhow::anyhow!("DSL error at line {line}: {err}"))?;
-            let target = match window {
-                Some(t) => CaptureTarget::WindowTitle(t),
-                None => CaptureTarget::PrimaryDisplay,
-            };
-            let frame = platform
-                .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
-                .await?;
+            let target = window.target();
             let mode = if dry_run {
                 ExecutionMode::DryRun
             } else {
                 cfg.mode
             };
-            ensure_target_focused(&platform, &frame, mode).await;
+            let target = bind_target(&platform, &target, mode).await?;
+            let frame = platform
+                .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
+                .await?;
+            ensure_target_focused(&platform, frame.window.as_ref(), mode).await;
             let ctx = ExecutionContext {
                 mode,
                 coord_space: coord.into(),
@@ -503,12 +552,12 @@ async fn main() -> Result<()> {
                 .or_else(|| Some(PathBuf::from("runs")));
             let runner = SuiteRunner::new(platform);
             let opts = SuiteRunOptions {
-                window_override: window,
+                window_override: window.selector(),
                 model_override: model,
                 mode_override: if dry_run {
                     Some(ExecutionMode::DryRun)
                 } else {
-                    None
+                    mode_flag
                 },
                 fail_fast_override: fail_fast,
                 output_dir,
@@ -530,10 +579,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Inspect { window, x, y } => {
-            let target = match window {
-                Some(t) => CaptureTarget::WindowTitle(t),
-                None => CaptureTarget::PrimaryDisplay,
-            };
+            let target = window.target();
             let pt = match (x, y) {
                 (Some(px), Some(py)) => Some(Point::new(px, py)),
                 _ => None,
@@ -558,10 +604,7 @@ async fn main() -> Result<()> {
             let runner = AgentRunner::new(platform, provider);
             let opts = RunOptions {
                 task,
-                target: match window {
-                    Some(t) => CaptureTarget::WindowTitle(t),
-                    None => CaptureTarget::PrimaryDisplay,
-                },
+                target: window.target(),
                 mode: if dry_run {
                     ExecutionMode::DryRun
                 } else {
@@ -607,10 +650,7 @@ async fn main() -> Result<()> {
                 model,
                 api_key: None,
                 task,
-                target: match window {
-                    Some(t) => CaptureTarget::WindowTitle(t),
-                    None => CaptureTarget::PrimaryDisplay,
-                },
+                target: window.target(),
                 mode: if dry_run {
                     ExecutionMode::DryRun
                 } else {

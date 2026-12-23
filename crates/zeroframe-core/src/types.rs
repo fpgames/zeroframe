@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::coords::{CaptureMapping, Rect};
+use crate::coords::{CaptureMapping, Point, Rect};
 use crate::luma::{DirtyRect, LumaGrid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -10,11 +10,29 @@ pub enum ExecutionMode {
     DryRun,
     /// Observe & annotate only; refuses input injection.
     Guide,
-    /// Target-window background input (AX / UIA / PostMessage) without hijacking the cursor.
-    Background,
-    /// Full HID foreground input (fastest & required for GPU-rendered games).
+    /// Default. Deliver input straight to the bound window: the real cursor, keyboard focus and
+    /// frontmost app are left alone, so the user can keep working while a test runs.
     #[default]
+    Background,
+    /// Take over the real mouse & keyboard (system-wide HID input). Opt-in, for games that only
+    /// read hardware-level input (RawInput / DirectInput / polled key state).
     Foreground,
+}
+
+/// One input gesture delivered to a specific window by `DesktopPlatform::background_input`.
+/// Positions are fractions (`0.0..=1.0`) of the window, so they stay correct when the user moves or
+/// resizes the window between the screenshot and the action.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BackgroundInput {
+    Move { at: Point },
+    MoveRelative { dx: f64, dy: f64, steps: u16 },
+    Click { at: Point, button: MouseButton, count: u8 },
+    Drag { from: Point, to: Point, duration_ms: u64 },
+    Scroll { dx: i32, dy: i32, at: Option<Point> },
+    Text { text: String, interval_us: u64 },
+    KeyDown { key: String },
+    KeyUp { key: String },
+    Keys { keys: Vec<String>, hold_ms: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +70,9 @@ pub struct TargetWindow {
     pub bounds: Rect,
     pub scale_factor: f64,
     pub is_focused: bool,
+    /// Minimized windows render nothing; they are restored behind other windows when bound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_minimized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -61,8 +82,40 @@ pub enum CaptureTarget {
     PrimaryDisplay,
     Display(u32),
     WindowId(u64),
+    /// Window title or app name. Must identify exactly one window (see `resolve_target_window`).
     WindowTitle(String),
     Pid(u32),
+    /// A window locked for the whole session. Other windows with the same name can never take its
+    /// place; if the game recreates its window, only windows of the same process are considered.
+    Pinned { window_id: u64, pid: u32 },
+}
+
+impl CaptureTarget {
+    /// Parse a user-supplied window selector: `id:<window_id>`, `pid:<pid>`, or a title / app name.
+    pub fn from_selector(raw: &str) -> Self {
+        let s = raw.trim();
+        if let Some((prefix, value)) = s.split_once(':') {
+            let value = value.trim();
+            match prefix.trim().to_ascii_lowercase().as_str() {
+                "id" | "window_id" => {
+                    if let Ok(id) = value.parse() {
+                        return Self::WindowId(id);
+                    }
+                }
+                "pid" => {
+                    if let Ok(pid) = value.parse() {
+                        return Self::Pid(pid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::WindowTitle(s.to_string())
+    }
+
+    pub fn is_window(&self) -> bool {
+        !matches!(self, Self::PrimaryDisplay | Self::Display(_))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -100,5 +153,26 @@ pub struct PlatformCapabilities {
     pub supports_relative_mouse: bool,
     pub supports_scancode_input: bool,
     pub supports_background_uia: bool,
+    /// Can operate a bound window without taking the mouse, keyboard focus or foreground.
+    pub supports_background_input: bool,
     pub notes: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selector_parses_ids_and_keeps_titles_with_colons() {
+        assert_eq!(CaptureTarget::from_selector("id:15506"), CaptureTarget::WindowId(15506));
+        assert_eq!(CaptureTarget::from_selector(" PID: 42 "), CaptureTarget::Pid(42));
+        assert_eq!(
+            CaptureTarget::from_selector("NieR: Automata"),
+            CaptureTarget::WindowTitle("NieR: Automata".into())
+        );
+        assert_eq!(
+            CaptureTarget::from_selector("id: not a number"),
+            CaptureTarget::WindowTitle("id: not a number".into())
+        );
+    }
 }

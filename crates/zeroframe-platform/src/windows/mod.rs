@@ -4,10 +4,13 @@
 //! - Relative `MOUSEEVENTF_MOVE` deltas for 3D camera aiming + `PerMonitorAwareV2` DPI handling
 //! - Overlay capture exclusion (`WDA_EXCLUDEFROMCAPTURE`)
 //! - Process liveness (`GetExitCodeProcess`) for automated game crash detection
+//! - Background mode (default): window messages to the bound window only, see `background.rs`
 
+mod background;
 pub mod uia;
 pub mod wgc;
 
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -16,12 +19,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use zeroframe_core::{
-    CaptureMapping, CaptureTarget, CapturedFrame, CursorSpeed, DisplayInfo, FrameGate, LumaGrid,
+    BackgroundInput, CaptureMapping, CaptureTarget, CapturedFrame, CursorSpeed, DisplayInfo, FrameGate, LumaGrid,
     MouseButton, PlatformCapabilities, Point, Rect, TargetWindow, UiElement, fit_patch_aligned,
     plan_cursor_path,
 };
 use image::{ImageBuffer, Rgba, codecs::jpeg::JpegEncoder, imageops::FilterType};
-use windows::core::BOOL;
+use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, STILL_ACTIVE};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -32,8 +35,10 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY,
     SelectObject,
 };
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
@@ -48,13 +53,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SetForegroundWindow, ShowWindow, SW_RESTORE, WHEEL_DELTA,
+    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WHEEL_DELTA, WINDOWPLACEMENT,
+    WS_EX_TOPMOST,
 };
 
 use crate::{DesktopPlatform, PlatformError, Result, resolve_target_window};
+use background::BackgroundWorker;
 use wgc::{WgcManager, WgcTargetKey};
 
 pub use wgc::exclude_window_from_capture;
@@ -77,6 +86,7 @@ pub struct WindowsPlatform {
     seq: AtomicU64,
     gate: Mutex<FrameGate>,
     wgc: Arc<WgcManager>,
+    background: BackgroundWorker,
 }
 
 impl Default for WindowsPlatform {
@@ -92,6 +102,7 @@ impl WindowsPlatform {
             seq: AtomicU64::new(0),
             gate: Mutex::new(FrameGate::default()),
             wgc: Arc::new(WgcManager::new()),
+            background: BackgroundWorker::default(),
         }
     }
 }
@@ -102,7 +113,8 @@ impl DesktopPlatform for WindowsPlatform {
         let wgc_supported = wgc::is_wgc_supported();
         let wgc_active = self.wgc.is_hot_active();
         let mut notes = vec![
-            "PerMonitorAwareV2 DPI enabled; hardware ScanCode SendInput active for DirectInput/Unity/Unreal games".into(),
+            "Background mode (default): input goes to the bound window as window messages; the real cursor, keyboard focus and foreground window stay with the user".into(),
+            "Foreground mode: hardware ScanCode SendInput for games that only read Raw Input / DirectInput; PerMonitorAwareV2 DPI enabled".into(),
         ];
         if wgc_supported {
             notes.push(
@@ -122,6 +134,7 @@ impl DesktopPlatform for WindowsPlatform {
             supports_relative_mouse: true,
             supports_scancode_input: true,
             supports_background_uia: true,
+            supports_background_input: true,
             notes,
         }
     }
@@ -136,84 +149,23 @@ impl DesktopPlatform for WindowsPlatform {
 
     fn list_windows(&self) -> Result<Vec<TargetWindow>> {
         ensure_dpi_aware();
-        struct Ctx {
-            fg: HWND,
-            out: Vec<TargetWindow>,
-        }
-        let mut ctx = Ctx {
-            fg: unsafe { GetForegroundWindow() },
-            out: Vec::new(),
-        };
+        Ok(enumerate_windows(false))
+    }
 
-        unsafe extern "system" fn enum_win(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
-            if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
-                return BOOL(1);
-            }
-            let mut cloaked: u32 = 0;
-            let _ = unsafe {
-                DwmGetWindowAttribute(
-                    hwnd,
-                    DWMWA_CLOAKED,
-                    &mut cloaked as *mut u32 as *mut _,
-                    size_of::<u32>() as u32,
-                )
-            };
-            if cloaked != 0 {
-                return BOOL(1);
-            }
+    fn list_minimized_windows(&self) -> Result<Vec<TargetWindow>> {
+        ensure_dpi_aware();
+        Ok(enumerate_windows(true))
+    }
 
-            let len = unsafe { GetWindowTextLengthW(hwnd) };
-            if len <= 0 {
-                return BOOL(1);
-            }
-            let mut buf = vec![0u16; (len + 1) as usize];
-            let got = unsafe { GetWindowTextW(hwnd, &mut buf) };
-            let title = String::from_utf16_lossy(&buf[..got as usize]);
+    async fn restore_window_quietly(&self, win: &TargetWindow) -> Result<()> {
+        let id = win.window_id;
+        tokio::task::spawn_blocking(move || restore_quietly(HWND(id as usize as *mut _)))
+            .await
+            .map_err(|e| PlatformError::InputFailed(e.to_string()))?
+    }
 
-            let mut rect = RECT::default();
-            let got_dwm = unsafe {
-                DwmGetWindowAttribute(
-                    hwnd,
-                    DWMWA_EXTENDED_FRAME_BOUNDS,
-                    &mut rect as *mut RECT as *mut _,
-                    size_of::<RECT>() as u32,
-                )
-                .is_ok()
-            };
-            if !got_dwm && unsafe { GetWindowRect(hwnd, &mut rect).is_err() } {
-                return BOOL(1);
-            }
-            let w = (rect.right - rect.left) as f64;
-            let h = (rect.bottom - rect.top) as f64;
-            if w < 64.0 || h < 64.0 {
-                return BOOL(1);
-            }
-
-            let mut pid = 0u32;
-            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-            let dpi = unsafe { GetDpiForWindow(hwnd) };
-            let scale_factor = if dpi > 0 {
-                (dpi as f64 / 96.0).max(1.0)
-            } else {
-                1.0
-            };
-            ctx.out.push(TargetWindow {
-                window_id: hwnd.0 as usize as u64,
-                pid,
-                app_name: title.clone(),
-                title,
-                bounds: Rect::new(rect.left as f64, rect.top as f64, w, h),
-                scale_factor,
-                is_focused: hwnd == ctx.fg,
-            });
-            BOOL(1)
-        }
-
-        unsafe {
-            let _ = EnumWindows(Some(enum_win), LPARAM(&mut ctx as *mut Ctx as isize));
-        }
-        Ok(ctx.out)
+    async fn background_input(&self, win: &TargetWindow, input: BackgroundInput) -> Result<()> {
+        self.background.send(win.clone(), input).await
     }
 
     fn is_pid_alive(&self, pid: u32) -> bool {
@@ -254,6 +206,7 @@ impl DesktopPlatform for WindowsPlatform {
             )
         };
 
+        let fallback_window = resolved.as_ref().map(|w| w.window_id);
         let wgc = Arc::clone(&self.wgc);
         let raw_cap = tokio::task::spawn_blocking(move || {
             // Primary path: persistent Windows.Graphics.Capture + Direct3D 11 staging readback.
@@ -279,7 +232,7 @@ impl DesktopPlatform for WindowsPlatform {
                         "WGC GPU capture unavailable for target; falling back to GDI BitBlt"
                     );
                     let (src_w, src_h, out_w, out_h, jpeg, luma) =
-                        capture_rect_bgra(target_rect, max_width, jpeg_quality)?;
+                        capture_rect_bgra(fallback_window, target_rect, max_width, jpeg_quality)?;
                     let ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
@@ -618,6 +571,12 @@ fn send_mouse_abs(pt: Point, flags: MOUSE_EVENT_FLAGS) {
     }
 }
 
+/// Keys that sit outside the original keyboard block and carry the "extended" flag, so arrows are
+/// not read as the numeric pad and right Ctrl/Alt are not read as the left ones.
+fn is_extended_key(vk: u16) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0xA3 | 0xA5)
+}
+
 /// Hardware ScanCode key event so DirectInput / RawInput / Unity / Unreal games accept every keystroke.
 fn make_scancode_key(vk: u16, key_up: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
@@ -625,7 +584,7 @@ fn make_scancode_key(vk: u16, key_up: bool) -> INPUT {
     if key_up {
         flags |= KEYEVENTF_KEYUP;
     }
-    if matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C) {
+    if is_extended_key(vk) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     INPUT {
@@ -752,50 +711,19 @@ fn encode_rgba_to_jpeg(
     Ok((out_w, out_h, jpeg))
 }
 
+/// GDI capture used when Windows.Graphics.Capture is unavailable. A window is asked to draw itself,
+/// so other windows covering it do not end up in the picture; displays copy the screen.
 fn capture_rect_bgra(
+    window: Option<u64>,
     rect: Rect,
     max_width: u32,
     jpeg_quality: u8,
 ) -> Result<(u32, u32, u32, u32, Vec<u8>, LumaGrid)> {
-    let w = (rect.width.round() as i32).max(1);
-    let h = (rect.height.round() as i32).max(1);
-    let x = rect.x.round() as i32;
-    let y = rect.y.round() as i32;
-
-    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-    unsafe {
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
-        let old = SelectObject(hdc_mem, hbm.into());
-        let ok = BitBlt(hdc_mem, 0, 0, w, h, Some(hdc_screen), x, y, SRCCOPY);
-        let mut bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let _ = GetDIBits(
-            hdc_mem,
-            hbm,
-            0,
-            h as u32,
-            Some(bgra.as_mut_ptr() as *mut _),
-            &mut bi,
-            DIB_RGB_COLORS,
-        );
-        SelectObject(hdc_mem, old);
-        let _ = DeleteObject(hbm.into());
-        let _ = DeleteDC(hdc_mem);
-        let _ = ReleaseDC(None, hdc_screen);
-        ok.map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
-    }
+    let printed = window.and_then(|id| print_window_bgra(HWND(id as usize as *mut _), rect));
+    let (w, h, mut bgra) = match printed {
+        Some(found) => found,
+        None => screen_bgra(rect)?,
+    };
 
     let src_w = w as u32;
     let src_h = h as u32;
@@ -809,6 +737,281 @@ fn capture_rect_bgra(
     let (out_w, out_h, jpeg) = encode_rgba_to_jpeg(bgra, src_w, src_h, max_width, jpeg_quality)?;
 
     Ok((src_w, src_h, out_w, out_h, jpeg, luma))
+}
+
+/// Top-down 32-bit pixels of a memory DC's bitmap.
+unsafe fn read_bitmap(hdc_mem: HDC, hbm: windows::Win32::Graphics::Gdi::HBITMAP, w: i32, h: i32) -> Vec<u8> {
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetDIBits(
+            hdc_mem,
+            hbm,
+            0,
+            h as u32,
+            Some(bgra.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+    }
+    bgra
+}
+
+fn screen_bgra(rect: Rect) -> Result<(i32, i32, Vec<u8>)> {
+    let w = (rect.width.round() as i32).max(1);
+    let h = (rect.height.round() as i32).max(1);
+    let x = rect.x.round() as i32;
+    let y = rect.y.round() as i32;
+    unsafe {
+        let hdc_screen = GetDC(None);
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+        let old = SelectObject(hdc_mem, hbm.into());
+        let ok = BitBlt(hdc_mem, 0, 0, w, h, Some(hdc_screen), x, y, SRCCOPY);
+        let bgra = read_bitmap(hdc_mem, hbm, w, h);
+        SelectObject(hdc_mem, old);
+        let _ = DeleteObject(hbm.into());
+        let _ = DeleteDC(hdc_mem);
+        let _ = ReleaseDC(None, hdc_screen);
+        ok.map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
+        Ok((w, h, bgra))
+    }
+}
+
+/// Have the window render itself (`PW_RENDERFULLCONTENT` also covers DirectX content), then crop the
+/// invisible resize border so the result lines up with `visible` (the DWM frame bounds).
+fn print_window_bgra(hwnd: HWND, visible: Rect) -> Option<(i32, i32, Vec<u8>)> {
+    const PW_RENDERFULLCONTENT: u32 = 0x2;
+    let mut wr = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut wr) }.ok()?;
+    let (full_w, full_h) = (wr.right - wr.left, wr.bottom - wr.top);
+    if full_w <= 0 || full_h <= 0 {
+        return None;
+    }
+    let full = unsafe {
+        let hdc_screen = GetDC(None);
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        let hbm = CreateCompatibleBitmap(hdc_screen, full_w, full_h);
+        let old = SelectObject(hdc_mem, hbm.into());
+        let printed = PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        let bgra = printed.then(|| read_bitmap(hdc_mem, hbm, full_w, full_h));
+        SelectObject(hdc_mem, old);
+        let _ = DeleteObject(hbm.into());
+        let _ = DeleteDC(hdc_mem);
+        let _ = ReleaseDC(None, hdc_screen);
+        bgra?
+    };
+    let ox = ((visible.x.round() as i32) - wr.left).clamp(0, full_w - 1);
+    let oy = ((visible.y.round() as i32) - wr.top).clamp(0, full_h - 1);
+    let w = (visible.width.round() as i32).clamp(1, full_w - ox);
+    let h = (visible.height.round() as i32).clamp(1, full_h - oy);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for row in oy..oy + h {
+        let start = ((row * full_w + ox) * 4) as usize;
+        out.extend_from_slice(&full[start..start + (w * 4) as usize]);
+    }
+    // A window that cannot render off-screen prints nothing but black; let the caller fall back.
+    if out.chunks_exact(4).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0) {
+        return None;
+    }
+    Some((w, h, out))
+}
+
+/// Visible, titled, uncloaked top-level windows; either the normal ones or only the minimized ones.
+fn enumerate_windows(minimized: bool) -> Vec<TargetWindow> {
+    struct Ctx {
+        fg: HWND,
+        minimized: bool,
+        out: Vec<TargetWindow>,
+    }
+    let mut ctx = Ctx {
+        fg: unsafe { GetForegroundWindow() },
+        minimized,
+        out: Vec::new(),
+    };
+
+    unsafe extern "system" fn enum_win(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        if let Some(win) = window_info(hwnd, ctx.fg, ctx.minimized) {
+            ctx.out.push(win);
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_win), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    let names = app_names(ctx.out.iter().map(|w| w.pid));
+    for w in &mut ctx.out {
+        if let Some(name) = names.get(&w.pid) {
+            w.app_name = name.clone();
+        }
+    }
+    ctx.out
+}
+
+fn window_info(hwnd: HWND, fg: HWND, minimized: bool) -> Option<TargetWindow> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() != minimized {
+            return None;
+        }
+    }
+    let mut cloaked: u32 = 0;
+    let _ = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            size_of::<u32>() as u32,
+        )
+    };
+    if cloaked != 0 {
+        return None;
+    }
+
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let got = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    let title = String::from_utf16_lossy(&buf[..got.max(0) as usize]);
+
+    let mut rect = RECT::default();
+    if minimized {
+        // Where it will reappear when restored.
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+        rect = placement.rcNormalPosition;
+    } else {
+        let got_dwm = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut _,
+                size_of::<RECT>() as u32,
+            )
+            .is_ok()
+        };
+        if !got_dwm {
+            unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        }
+    }
+    let w = (rect.right - rect.left) as f64;
+    let h = (rect.bottom - rect.top) as f64;
+    if w < 64.0 || h < 64.0 {
+        return None;
+    }
+
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale_factor = if dpi > 0 {
+        (dpi as f64 / 96.0).max(1.0)
+    } else {
+        1.0
+    };
+    Some(TargetWindow {
+        window_id: hwnd.0 as usize as u64,
+        pid,
+        // Replaced by the executable name when it can be read.
+        app_name: title.clone(),
+        title,
+        bounds: Rect::new(rect.left as f64, rect.top as f64, w, h),
+        scale_factor,
+        is_focused: hwnd == fg,
+        is_minimized: minimized,
+    })
+}
+
+/// Executable name without `.exe` per process, e.g. `MyGame`. Window lists are read on every frame,
+/// so names are cached; entries for processes that no longer own a window are dropped.
+fn app_names(pids: impl Iterator<Item = u32>) -> HashMap<u32, String> {
+    static CACHE: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let mut current = HashMap::new();
+    for pid in pids {
+        if current.contains_key(&pid) {
+            continue;
+        }
+        let name = match cache.get(&pid) {
+            Some(name) => Some(name.clone()),
+            None => process_name(pid),
+        };
+        if let Some(name) = name {
+            current.insert(pid, name);
+        }
+    }
+    *cache = current.clone();
+    current
+}
+
+fn process_name(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(handle);
+        ok.ok()?;
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+        (!stem.is_empty()).then(|| stem.to_string())
+    }
+}
+
+/// Un-minimize a window without activating it, and keep the user's window in front of it.
+fn restore_quietly(hwnd: HWND) -> Result<()> {
+    let gone = || PlatformError::TargetNotFound(format!("window_id={} is gone", hwnd.0 as usize));
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Err(gone());
+        }
+        let fg = GetForegroundWindow();
+        // Async: a frozen game must not freeze the test run as well.
+        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        for _ in 0..75 {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return Err(gone());
+            }
+            if !IsIconic(hwnd).as_bool() {
+                let fg_topmost = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+                if !fg.is_invalid() && fg != hwnd && !fg_topmost {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(fg),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Err(PlatformError::TargetNotFound(format!(
+        "window_id={} is minimized and did not respond to being restored; restore it once by hand",
+        hwnd.0 as usize
+    )))
 }
 
 fn win_vk(key: &str) -> Option<u16> {
@@ -842,8 +1045,13 @@ fn win_vk(key: &str) -> Option<u16> {
         "up" => 0x26,
         "right" => 0x27,
         "down" => 0x28,
-        "delete" | "del" => 0x2E,
-        "win" | "meta" | "super" | "cmd" | "command" => 0x5B,
+        "insert" | "ins" => 0x2D,
+        "delete" | "del" | "forwarddelete" => 0x2E,
+        "capslock" => 0x14,
+        "win" | "meta" | "super" | "cmd" | "command" | "lwin" => 0x5B,
+        "rwin" => 0x5C,
+        ";" => 0xBA, "=" | "equal" => 0xBB, "," => 0xBC, "-" | "minus" => 0xBD, "." => 0xBE,
+        "/" => 0xBF, "`" | "grave" => 0xC0, "[" => 0xDB, "\\" => 0xDC, "]" => 0xDD, "'" => 0xDE,
         "f1" => 0x70, "f2" => 0x71, "f3" => 0x72, "f4" => 0x73, "f5" => 0x74, "f6" => 0x75,
         "f7" => 0x76, "f8" => 0x77, "f9" => 0x78, "f10" => 0x79, "f11" => 0x7A, "f12" => 0x7B,
         _ => return None,
@@ -861,6 +1069,7 @@ mod tests {
         assert_eq!(caps.os, "windows");
         assert!(caps.supports_scancode_input);
         assert!(caps.supports_relative_mouse);
+        assert!(caps.supports_background_input);
         assert!(!plat.wgc.is_hot_active());
         // Display enumeration should succeed even on headless CI runners.
         assert!(plat.list_displays().is_ok());

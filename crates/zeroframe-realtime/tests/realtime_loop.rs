@@ -131,9 +131,10 @@ async fn realtime_ws_loop_executes_streaming_dsl_across_all_vendor_codecs() {
         assert_eq!(report.summary, "Realtime QA passed");
 
         let events = platform.recorded_events();
-        assert!(events.iter().any(|e| e.contains("click Leftx1")));
-        assert!(events.iter().any(|e| e.contains("press w+shift hold=20ms")));
-        assert!(events.iter().any(|e| e.contains("move_rel 100 -10")));
+        assert!(events.iter().all(|e| e.starts_with("bg win=1001 ")), "{events:?}");
+        assert!(events.iter().any(|e| e.contains("Click {") && e.contains("Left, count: 1")));
+        assert!(events.iter().any(|e| e.contains(r#"["w", "shift"], hold_ms: 20"#)));
+        assert!(events.iter().any(|e| e.contains("dx: 100.0, dy: -10.0")));
 
         // Verify HTML timeline and JUnit XML were automatically generated.
         let trace_dir = std::path::PathBuf::from(report.trace_dir.unwrap());

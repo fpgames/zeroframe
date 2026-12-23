@@ -112,6 +112,15 @@ impl CaptureMapping {
         }
     }
 
+    /// Convert a coordinate in `space` to a `0.0..=1.0` fraction of the captured target.
+    pub fn to_fraction(&self, x: f64, y: f64, space: CoordSpace) -> Point {
+        let p = self.to_logical(x, y, space);
+        Point::new(
+            ((p.x - self.target_rect.x) / self.target_rect.width.max(1.0)).clamp(0.0, 1.0),
+            ((p.y - self.target_rect.y) / self.target_rect.height.max(1.0)).clamp(0.0, 1.0),
+        )
+    }
+
     /// Convert OS global logical points back to 0..1000 normalized coordinates within target_rect.
     pub fn to_norm1000(&self, p: Point) -> Point {
         let nx = ((p.x - self.target_rect.x) / self.target_rect.width.max(1.0)).clamp(0.0, 1.0);

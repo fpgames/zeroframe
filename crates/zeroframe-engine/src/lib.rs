@@ -5,7 +5,7 @@ pub mod suite;
 pub mod text_cases;
 
 pub use executor::{
-    ActionOutcome, BatchOutcome, ExecutionContext, ensure_target_focused, execute_action,
+    ActionOutcome, BatchOutcome, ExecutionContext, bind_target, ensure_target_focused, execute_action,
     execute_batch,
 };
 pub use prompt::{build_system_prompt, build_user_prompt};

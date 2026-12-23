@@ -46,24 +46,26 @@ async fn mcp_zero_key_observe_act_inspect_and_suite_flow() {
     assert_eq!(content[0]["type"], "image");
     assert_eq!(content[0]["mimeType"], "image/jpeg");
 
-    let act = handle_rpc(
+    // Background mode is the default: without a window it must refuse, not grab the real mouse.
+    let unbound = call(&state, "desktop_act", json!({ "actions": "click 500 500" })).await;
+    let text = unbound["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("none is selected"), "{text}");
+    assert!(platform.recorded_events().is_empty());
+
+    let bind = call(&state, "desktop_set_mode", json!({ "window_title": "DemoGame" })).await;
+    assert!(bind.get("isError").is_none(), "{bind}");
+    let act = call(
         &state,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "desktop_act",
-                "arguments": {
-                    "actions": "click 500 500\nhold w 40\naim 50 0 2"
-                }
-            }
-        }),
+        "desktop_act",
+        json!({ "actions": "click 500 500\nhold w 40\naim 50 0 2" }),
     )
-    .await
-    .unwrap();
-    assert!(act["result"].get("isError").is_none());
-    assert_eq!(platform.recorded_events().len(), 3);
+    .await;
+    assert!(act.get("isError").is_none());
+    let batch: Value = serde_json::from_str(act["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch["screen_changed"], true);
+    let events = platform.recorded_events();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|e| e.starts_with("bg win=1001 ")), "{events:?}");
 
     // Inspect UI elements via MCP
     let insp = handle_rpc(
@@ -154,6 +156,94 @@ cases:
     assert_eq!(md_json["name"], "Inline MD Suite");
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+async fn call(state: &McpState, tool: &str, args: Value) -> Value {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": args }
+    });
+    handle_rpc(state, req).await.unwrap()["result"].clone()
+}
+
+#[tokio::test]
+async fn same_named_windows_are_reported_and_the_bound_one_stays_bound() {
+    let platform = Arc::new(MockPlatform::new());
+    platform.set_windows(vec![
+        MockPlatform::window(1, 10, "MyGame"),
+        MockPlatform::window(2, 20, "MyGame"),
+    ]);
+    let state = McpState::new(platform.clone(), ZeroFrameConfig::default());
+
+    // The title alone is not enough: the agent gets both candidates and nothing is clicked.
+    let err = call(
+        &state,
+        "desktop_act",
+        json!({ "window_title": "MyGame", "actions": "click 500 500" }),
+    )
+    .await;
+    assert_eq!(err["isError"], true);
+    let msg = err["content"][0]["text"].as_str().unwrap();
+    assert!(msg.contains("window_id=1") && msg.contains("window_id=2"), "{msg}");
+    assert!(platform.recorded_events().is_empty());
+
+    call(&state, "desktop_set_mode", json!({ "window_id": 2 })).await;
+    // A third window with the same title opens in front of the bound one.
+    platform.set_windows(vec![
+        MockPlatform::window(3, 30, "MyGame"),
+        MockPlatform::window(1, 10, "MyGame"),
+        MockPlatform::window(2, 20, "MyGame"),
+    ]);
+    call(&state, "desktop_act", json!({ "actions": "press esc" })).await;
+    let events = platform.recorded_events();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].starts_with("bg win=2 "), "{events:?}");
+
+    // The bound game closes. Its namesakes must not inherit the session.
+    platform.set_windows(vec![
+        MockPlatform::window(3, 30, "MyGame"),
+        MockPlatform::window(1, 10, "MyGame"),
+    ]);
+    let gone = call(&state, "desktop_act", json!({ "actions": "press esc" })).await;
+    assert_eq!(gone["isError"], true);
+    assert_eq!(platform.recorded_events().len(), 1);
+}
+
+#[tokio::test]
+async fn binding_a_minimized_window_restores_it_without_focusing() {
+    let platform = Arc::new(MockPlatform::new());
+    let mut hidden = MockPlatform::window(7, 70, "HiddenGame");
+    hidden.is_minimized = true;
+    platform.set_minimized_windows(vec![hidden]);
+    let state = McpState::new(platform.clone(), ZeroFrameConfig::default());
+
+    let res = call(&state, "desktop_set_mode", json!({ "window_title": "HiddenGame" })).await;
+    assert!(res.get("isError").is_none(), "{res}");
+    assert_eq!(platform.recorded_events(), vec!["restore win=7"]);
+}
+
+#[tokio::test]
+async fn foreground_mode_focuses_the_bound_window_on_every_batch() {
+    let platform = Arc::new(MockPlatform::new());
+    let mut win = MockPlatform::window(9, 90, "RawInputGame");
+    win.is_focused = false;
+    platform.set_windows(vec![win]);
+    let state = McpState::new(platform.clone(), ZeroFrameConfig::default());
+    call(
+        &state,
+        "desktop_set_mode",
+        json!({ "mode": "foreground", "window_id": 9 }),
+    )
+    .await;
+
+    // Observing first caches the coordinate mapping; the act must still bring the window forward.
+    call(&state, "desktop_observe", json!({})).await;
+    call(&state, "desktop_act", json!({ "actions": "press esc" })).await;
+    let events = platform.recorded_events();
+    assert_eq!(events[0], "focus win=9 pid=90");
+    assert!(events[1].starts_with("press esc"), "{events:?}");
 }
 
 #[tokio::test]

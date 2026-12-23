@@ -8,6 +8,7 @@
 //! - Automatic crash (`ProcessExited`) and freeze (`GameFreeze`) failure detection
 //! - Single-file HTML visual timeline report (`suite-report.html`) and CI JUnit XML (`junit.xml`)
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +27,9 @@ use zeroframe_dsl::{Action, parse_script};
 use zeroframe_platform::DesktopPlatform;
 use zeroframe_providers::{VisionProvider, ZeroFrameConfig, build_provider};
 
-use crate::executor::{ExecutionContext, ensure_target_focused, execute_action};
+use crate::executor::{
+    BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused, execute_action,
+};
 use crate::runner::{AgentRunner, RunOptions};
 
 fn default_true() -> bool {
@@ -325,6 +328,8 @@ impl SuiteRunner {
         let fail_fast = opts.fail_fast_override || spec.fail_fast;
 
         let mut case_reports = Vec::with_capacity(spec.cases.len());
+        // Every case that names the same window keeps using the exact window found first.
+        let mut bound: HashMap<String, CaptureTarget> = HashMap::new();
 
         for (case_idx, case) in spec.cases.iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
@@ -333,15 +338,13 @@ impl SuiteRunner {
 
             let max_retries = case.retries.unwrap_or(spec.retries);
             let kind = case.resolved_kind();
-            let target = match case
+            let selector = case
                 .window
                 .as_ref()
                 .or(opts.window_override.as_ref())
                 .or(spec.window.as_ref())
-            {
-                Some(w) if !w.trim().is_empty() => CaptureTarget::WindowTitle(w.clone()),
-                _ => CaptureTarget::PrimaryDisplay,
-            };
+                .map(|w| w.trim().to_string())
+                .unwrap_or_default();
 
             let case_started = Instant::now();
             let mut attempts = 0u32;
@@ -352,6 +355,23 @@ impl SuiteRunner {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+
+                // Look the window up again only if the game was closed or crashed in between.
+                let target = match bound.get(&selector) {
+                    Some(t @ CaptureTarget::Pinned { pid, .. }) if self.platform.is_pid_alive(*pid) => {
+                        t.clone()
+                    }
+                    _ => {
+                        let wanted = if selector.is_empty() {
+                            CaptureTarget::PrimaryDisplay
+                        } else {
+                            CaptureTarget::from_selector(&selector)
+                        };
+                        let t = bind_target(&self.platform, &wanted, effective_mode).await?;
+                        bound.insert(selector.clone(), t.clone());
+                        t
+                    }
+                };
 
                 let slug = format!(
                     "{:02}-{}-a{}",
@@ -553,7 +573,7 @@ impl SuiteRunner {
             .platform
             .capture(target, spec.max_image_width, spec.jpeg_quality)
             .await?;
-        ensure_target_focused(&self.platform, &baseline, mode).await;
+        ensure_target_focused(&self.platform, baseline.window.as_ref(), mode).await;
         let bound_pid = baseline.window.as_ref().map(|w| w.pid);
         let mut last_luma = baseline.luma.clone();
 
@@ -731,9 +751,12 @@ impl SuiteRunner {
                             && unchanged_streak >= spec.freeze_threshold_steps
                         {
                             frozen = true;
-                            let msg = format!(
+                            let mut msg = format!(
                                 "Possible game freeze: {unchanged_streak} consecutive interactive steps produced zero visual change"
                             );
+                            if mode == ExecutionMode::Background {
+                                msg = format!("{msg}. {BACKGROUND_NO_EFFECT_HINT}");
+                            }
                             anomalies.push(msg.clone());
                             if let Some(ref mut rec) = trace {
                                 let _ = rec.record(&TraceEvent::Anomaly {
@@ -865,6 +888,7 @@ impl SuiteRunner {
                 jpeg_quality: spec.jpeg_quality,
                 mapping: frame.mapping,
             };
+            ensure_target_focused(&self.platform, frame.window.as_ref(), mode).await;
             let mut credit = WaitBudget::zero();
             for act in before_actions {
                 let _ = execute_action(&self.platform, &ctx, act, &mut credit, stop, 0, None).await;
