@@ -2,110 +2,100 @@
 
 # ZeroFrame
 
-**用 Rust 打造的超低延迟游戏黑盒测试与 AI 桌面操控引擎**
+**毫秒级黑盒游戏测试 & AI 桌面操控引擎（Rust 单二进制）**
 
-*零 SDK 侵入 · 零无障碍树依赖 · 毫秒级热流抓屏 · 支持 MCP 与个人订阅免 API Key 开箱即用*
+*零 SDK 侵入 · 零无障碍树依赖 · 2 ms 热流抓屏 · 接入任意 AI Agent 免 API Key*
 
+[![Release](https://img.shields.io/github/v/release/fpgames/zeroframe?color=22c55e)](https://github.com/fpgames/zeroframe/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
-[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-informational.svg)](#平台支持)
-[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#1-作为-mcp-工具接入任意-ai-agent完全不需要-api-key)
+[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-informational.svg)](#5-模型速查边界说明与高频排查)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#32-接入各种-ai-agentmcp-模式免-api-key)
 
-**简体中文** · **[English](README.en.md)** · [架构文档](docs/architecture.md) · **[横向对比（vs Computer Use / Skydive）](docs/comparison.md)** · [贡献指南](CONTRIBUTING.md)
+**简体中文** · **[English](README.en.md)** · **[实测对比（vs Computer Use / Skydive）](docs/comparison.md)** · [架构文档](docs/architecture.md) · [贡献指南](CONTRIBUTING.md)
 
 </div>
 
 ---
 
-## ZeroFrame 是什么？
+## 1. 这是什么？用来干啥的？
 
-**ZeroFrame** 是由 **[fpgames](https://github.com/fpgames)** 发起的开源项目——一个仅 ~5 MB 的纯 Rust 单二进制引擎，专为**高效游戏黑盒测试（Black-Box Game QA）**与**极速桌面自动化**打造，同时可作为标准 MCP 工具接入任意 AI Agent。
+**ZeroFrame** 是一个仅 ~5 MB 的纯 Rust 单二进制引擎（macOS / Windows），专门解决**纯 GPU 画面无法被传统 UI 自动化工具操控**的问题（Unity、Unreal、Godot、Cocos、原生游戏、H5 Canvas 等几乎不暴露无障碍树 AX/UIA）。
 
-传统 UI 测试工具与桌面 Agent 高度依赖 DOM / 无障碍树（AX / UIA），且每轮重新截图延迟高。但**游戏几乎不暴露无障碍树**——Unity、Unreal、Godot、Cocos 等引擎渲染的是纯 GPU 画布，并且强依赖硬件扫描码（ScanCode）、组合键按住时长（如 `hold w+shift 1500` 疾跑）以及 3D 相对视角移动（`aim`）。
+它提供 **3 种核心用法**：
 
-ZeroFrame 从操作系统底层重新设计整条「看屏 → 决策 → 操控 → 取证」链路：
-
-- **毫秒级双端常驻热流抓屏**：
-  - **macOS**：进程内保持 `ScreenCaptureKit`（120Hz）常驻，热取帧 + 256×160 Luma 脏区检测在 Apple Silicon 上实测 **p50 仅 2.08 ms**（告别每次截屏 300–500 ms 的冷启动）。
-  - **Windows**：常驻 `Windows.Graphics.Capture`（`Direct3D11CaptureFramePool::CreateFreeThreaded`）+ Direct3D 11 Staging Readback，支持 DirectX / Vulkan / 无边框游戏不黑屏，支持 `WDA_EXCLUDEFROMCAPTURE` 叠加层隐藏，并在无 GPU / CI 环境下自动兜底 GDI `BitBlt`。
-- **原生游戏级 HID 输入**：
-  - **macOS**：基于 Apple 公开 CoreGraphics API，设置 `localEventsSuppressionInterval = 0.0` 消除系统默认 250 ms 鼠标跳转静默期，支持 0.25 ms 极速 Unicode/中文键入、临界阻尼平滑移动与 3D 相对鼠标增量。
-  - **Windows**：开启 `PerMonitorAwareV2` 高分屏感知，通过 **硬件 ScanCode (`KEYEVENTF_SCANCODE`) `SendInput`** 确保 DirectInput / RawInput / Unity / Unreal 游戏稳定接收按键，并支持纯相对 `MOUSEEVENTF_MOVE` 3D 视角控制。
-- **窗口级隔离与分辨率无关坐标**：按标题 / `window_id` / `pid` 绑定目标游戏窗口，默认采用 `0..1000` 窗口归一化坐标，无惧 Retina 2x、Windows 150% DPI 或窗口尺寸变化。
-- **纯文本 / Markdown & YAML 黑盒 QA 套件 + Token 统计报表**：直接用中文/英文自然语言编写 `.md` / `.txt` 黑盒测试用例（[examples/game-qa-cases.md](examples/game-qa-cases.md)），或使用 `--text` 内联文本、YAML 多用例套件（`zeroframe suite`，含 `before_each`、DSL/AI 混合用例、失败重试、断言校验、崩溃/冻帧自动判失败），自动统计 **`TokenUsage`**（文本/视觉/输出 Token 与图像流量），生成单文件 **HTML 可视化时间线报告**与 CI 友好的 **JUnit XML**。
-- **按需无障碍检查（`inspect_ui`）**：提供按需触发的 macOS `AXUIElement` 与 Windows `UIAutomation` 查询（`zeroframe inspect` / MCP `desktop_inspect`），常规游戏抓帧零开销。
-- **流式动作 DSL + 原生实时多模态通道**：大模型边流式输出边逐行执行，配合 `WaitBudget` 抵扣推理耗时，并内置 `zeroframe-realtime` 原生实时 WebSocket/WebRTC 通道（兼容 **OpenAI Realtime**、**Gemini Live**、**豆包 Seed-Realtime**、**阿里 Qwen-Omni-Realtime**）。
-- **免 API Key 即可上手 + 兼容国内外 21+ 主流模型**：支持 MCP 零 Key 直连、个人订阅 CLI 复用（`claude` / `codex` / `gemini`）、本地 Ollama，以及火山方舟豆包、阿里百炼通义千问、智谱、Kimi、DeepSeek、OpenAI、Anthropic、Gemini 等一键切换。
+1. **给你的 AI Agent 装上「高速眼 + 游戏手」（MCP）**：接入 Claude Code / Codex / Cursor / Windsurf / Cline / OpenClaw，**不需要额外 API Key**，直接复用宿主 Agent 自己的大模型看屏操控游戏或桌面。
+2. **自然语言黑盒测试用例直接跑（`zeroframe suite`）**：用普通中文/英文 `.md` / `.txt` 写测试步骤（[examples/game-qa-cases.md](examples/game-qa-cases.md)），无需手写坐标，AI 自动驱动窗口并输出 **HTML 关键帧时间线**、**Token 报表** 与 **JUnit XML**。
+3. **0-Token 确定性回归脚本（`zeroframe exec` / YAML）**：用极简 DSL（支持 `hold w+shift 1500`、`aim` 3D 转视角、`wait_change` / `wait_stable` 判稳）跑高频 CI 冒烟，自动监测**进程崩溃**与**画面冻帧**。
 
 ---
 
-## 本机实测延迟与横向对比
+## 2. 相比直接用 Computer Use 有什么优势？
 
-可随时运行 `zeroframe bench` 复测。以下为 Apple Silicon macOS（Release 5.9 MB 单二进制）实测结果，完整对比（含同机 `cua-driver 0.73.7` Computer Use 与 OpenAI Skydive 分析）见 [docs/comparison.md](docs/comparison.md)：
+同一台 Apple Silicon 机器、同一个原生纯画布 0-AX 游戏窗口（`1000×600`）、同一份 3 条中文黑盒用例（[examples/game-qa-cases.md](examples/game-qa-cases.md)），4 家云端视觉模型分别在 **ZeroFrame** 与 **Computer Use（`cua-driver 0.73.7`）** 上同台实测（完整数据见 [docs/comparison.md](docs/comparison.md)）：
 
-| 指标 | 实测耗时 / 数据 |
-|---|---:|
-| 原生纯画布游戏窗口（1000×600）热流 MCP `desktop_observe` | **1.45 ms** (p50) / **3.35 ms** (p95)（较单次 CUA PNG+AX 快 **51×**） |
-| 全屏 ScreenCaptureKit 热流取帧（1252×938 JPEG + 256×160 亮度网格） | **2.24 ms** (p50) / **2.59 ms** (p95) |
-| 同机 Safari 窗口（1324×940）热流 MCP `desktop_observe` | **3.36 ms** (p50)（同窗口 `cua-driver` 为 73.88 ms，快 **22×**） |
-| 原生纯画布 10 轮连续实测稳定性（点击/加载判稳/疾跑组合键/3D转视角/中文） | **10/10 (100%)** · **`0.0 px`** 点击误差 · **1,128 ms** p50（波动仅 47 ms） |
-| 9 动作 Markdown 黑盒用例 AI 实测 Token 消耗（1000×600） | **4,433 tokens**（3 轮，`42.4 KB` JPEG，较传统 HTTP CUA 省 **7×–11×**；DSL 回放 **0 token**） |
-| 256×160 Luma 脏区变化比对 / 流式 DSL 解析 | **12.40 µs** / 帧 · **0.20 µs** / 条 |
+| 维度 | **ZeroFrame** | **Computer Use (`cua-driver` / 传统 HTTP CUA)** | 差距 |
+|---|---|---|---|
+| **热流抓屏延迟 (p50)** | **`1.45–3.09 ms`**（常驻 ScreenCaptureKit / WGC D3D11） | `72.89 ms`（`cua-driver`）/ `300–500+ ms`（HTTP CUA） | **快 23.6×–51×** |
+| **单帧视觉负载** | **`~180 KB`**（28px 对齐 JPEG，0 AX 树噪音） | `1,030 KB`（PNG + AX JSON） | **小 5.7×** |
+| **工具 Schema 固定开销** | **`~440–880 tokens`**（12 个精简 MCP 工具 / DSL） | `~17,500+ tokens`（`70 KB` 25 工具 Schema） | **省 20×–40×** |
+| **4 家同模型游戏全套通过率** | **4/4 模型 100% 通过**（`0.2–2.0 px` 精度） | **0/4 模型通过**（缺疾跑按住、缺 3D `aim`、坐标错配） | **100% vs 0%** |
+| **3 条用例总耗时 & Token** | **`11.58 s` / `13.4k tokens`**（`qwen3.6-flash`）；DSL 回放 **`0 token`** | `49.6–77.2 s` / `64k–83k tokens`（含完整会话 Schema 达 **8×–13×**） | **快 1.7×–4.6× · 省 4.8×–13×** |
+| **游戏专项输入与 QA 能力** | `hold w+shift 1500`、`aim` 3D 相对视角、Win 硬件 `ScanCode`、macOS 零 250ms 静默期、`wait_change`/`wait_stable`、崩溃/冻帧监测、HTML/JUnit 报表 | 仅通用点按/热键；无持续组合键、无 3D 相对视角、无 ScanCode、无视觉判稳与 QA 报表 | **游戏黑盒原生支持** |
 
----
-
-## 不一定需要 API Key：4 种灵活运行方式
-
-| 使用方式 | 需要 API Key？ | 说明 |
-|---|---|---|
-| **1. MCP Server 接入外部 Agent** | **不需要** | 将 `zeroframe mcp` 接入 Claude Code / Cursor / Codex / Windsurf / OpenClaw，直接复用宿主 Agent 自己的模型与订阅调用 `desktop_observe` / `desktop_act`。 |
-| **2. 个人订阅 CLI 桥接** | **不需要** | 直接调用本机已登录的 `claude`（Claude Pro/Max）、`codex`（ChatGPT Plus/Pro）或 `gemini` CLI（禁用工具只读模式）。ZeroFrame 从不读取或复制你的 OAuth 凭据。 |
-| **3. 本地视觉模型** | **不需要** | 直连本机 **Ollama**（如 `ollama:qwen3-vl:8b`）、**LM Studio** 或自部署 **vLLM**。 |
-| **4. 国内外云端 API（21+）** | 需要 | 一行切换：**火山方舟（豆包 Seed）**、**阿里百炼（Qwen3-VL，自动关闭 thinking + `NORM1000`）**、**智谱 GLM**、**月之暗面 Kimi**、**DeepSeek**、**硅基流动**、**MiniMax**、**OpenAI**、**Anthropic**、**Google Gemini**、**OpenRouter**、**xAI**、**Groq**、**Cerebras** 及任意 OpenAI 兼容网关（`custom`）。 |
+> **怎么选**：测游戏 / GPU 画布 / 跑 `.md` 或 CI 回归 / 追求极速和低 Token → **用 ZeroFrame**；日常办公软件或浏览器 DOM 后台填表（要求不移动用户鼠标）→ **用 AX/CDP 类 Computer Use 或浏览器自动化**。
 
 ---
 
-## 安装与初始化
+## 3. 如何使用 & 接入各种 Agent
 
-### 从源码编译（macOS / Windows）
+### 3.1 30 秒安装
 
-需要 Rust 1.88+ 工具链（`rustup`）。
+**方式一：直接下载预编译单二进制（推荐，无需 Rust）**
+
+前往 [GitHub Releases](https://github.com/fpgames/zeroframe/releases/latest) 下载解压即可用：
+- **Windows x64**：`zeroframe-windows-x64.zip` → `zeroframe.exe`
+- **macOS arm64**：`zeroframe-macos-arm64.tar.gz` → `zeroframe`
+
+**方式二：从源码编译（Rust 1.88+）**
 
 ```bash
-git clone https://github.com/fpgames/zeroframe.git
-cd zeroframe
+git clone https://github.com/fpgames/zeroframe.git && cd zeroframe
 cargo build --release -p zeroframe-cli
-
-# 编译产物路径：
-#   macOS:   ./target/release/zeroframe
-#   Windows: .\target\release\zeroframe.exe
+# 产物：./target/release/zeroframe（Windows 为 .\target\release\zeroframe.exe）
 ```
 
-可选：安装到全局 `PATH`：
+**安装后先跑一次体检（确认权限和窗口可见）：**
 
 ```bash
-cargo install --path crates/zeroframe-cli
+zeroframe doctor    # 检查屏幕录制/辅助功能权限、显示器与已就绪模型
+zeroframe windows   # 列出当前所有可绑定的窗口（含 window_id / pid / title）
+zeroframe bench     # 实测本机抓屏与脏区比对耗时
 ```
-
-### 一键体检与零配置初始化
-
-```bash
-zeroframe doctor      # 检查系统权限、显示器、可见窗口，并自动扫描已就绪的订阅 CLI / API Key
-zeroframe providers   # 查看全部 21 个支持的模型供应商及当前状态
-zeroframe init        # 生成 ~/.config/zeroframe/config.toml（自动预填最佳就绪模型）
-```
-
-> **macOS 权限**：请在「系统设置 → 隐私与安全性」中为终端（或宿主客户端）授予**屏幕录制**与**辅助功能**权限。
-> **Windows 说明**：若被测游戏以管理员权限运行，请同样以管理员权限启动 `zeroframe`，确保 `SendInput` 可正常送达游戏窗口。
 
 ---
 
-## 使用指南
+### 3.2 接入各种 AI Agent（MCP 模式，免 API Key）
 
-### 1. 作为 MCP 工具接入任意 AI Agent（完全不需要 API Key）
+`zeroframe mcp` 通过标准 MCP 暴露 12 个工具。宿主 Agent 直接用它自己的大模型看图发指令，**不需要给 ZeroFrame 配任何 API Key**。
 
-在 Claude Code / Cursor / Codex / Windsurf 等客户端的 MCP 配置中添加（参考 [examples/mcp-clients.json](examples/mcp-clients.json)）：
+#### Claude Code
+```bash
+claude mcp add zeroframe -- /你的绝对路径/zeroframe mcp
+```
 
+#### Codex CLI
+```bash
+codex mcp add zeroframe -- /你的绝对路径/zeroframe mcp
+```
+或在 `~/.codex/config.toml` 中添加：
+```toml
+[mcp_servers.zeroframe]
+command = "/你的绝对路径/zeroframe"
+args = ["mcp"]
+```
+
+#### Cursor / Windsurf / Cline / OpenClaw / 通用 MCP Client
+在客户端的 MCP 配置文件中添加（参考 [examples/mcp-clients.json](examples/mcp-clients.json)）：
 ```json
 {
   "mcpServers": {
@@ -116,171 +106,214 @@ zeroframe init        # 生成 ~/.config/zeroframe/config.toml（自动预填最
   }
 }
 ```
+> **Windows 路径示例**：`"command": "C:\\tools\\zeroframe\\zeroframe.exe"`。
 
-也支持带 Bearer Token 鉴权的本地 Streamable HTTP 模式（`POST /mcp`）：
-
+#### 远程 / 容器 / HTTP Agent（Streamable HTTP + Bearer 鉴权）
 ```bash
-export ZEROFRAME_MCP_TOKEN="$(openssl rand -hex 32)"
+export ZEROFRAME_MCP_TOKEN="replace-with-random-secret"
 zeroframe mcp --http 127.0.0.1:8766
+# 接入端点：POST http://127.0.0.1:8766/mcp  Header: Authorization: Bearer <token>
 ```
-
-#### 暴露的 11 个 MCP 工具
-
-| 工具名 | 作用 |
-|---|---|
-| `desktop_status` | 查看系统权限、热流状态、当前模式/绑定窗口与可用模型（不抓屏）。 |
-| `desktop_windows` | 列出当前所有可见窗口（`window_id`、`pid`、`app_name`、`title`、`bounds`），方便锁定游戏窗口。 |
-| `desktop_observe` | 毫秒级热流取帧，返回 JPEG 图像、`dirty_rect` 脏区与坐标映射。 |
-| `desktop_act` | 单次提交一行或多行 DSL 指令批量零停顿执行（可选 `observe_after` 自动判稳并返回新画面）。 |
-| `desktop_wait_change` | 基于 256×160 Luma 网格等待加载界面变化（`change`）或动画稳定（`stable`）。 |
-| `desktop_checkpoint` | 保存带标签的 QA 关键帧截图到追踪目录。 |
-| `desktop_inspect` | 按需查询辅助功能 / UIA 控件树（常规帧零开销）。 |
-| `desktop_set_mode` | 切换执行模式（`foreground` / `background` / `dry_run` / `guide`）或持久绑定目标游戏窗口。 |
-| `desktop_run_task` | 启动后台自主黑盒测试闭环（返回 `task_id`）。 |
-| `desktop_task_status` | 查询或阻塞等待（`wait_seconds`）自主任务的进度、检查点、异常告警与最终 `TestReport`。 |
-| `desktop_stop` | 紧急停止开关，立即中止正在执行的动作批或自主任务。 |
 
 ---
 
-### 2. 运行确定性游戏黑盒脚本（`exec`）
+### 3.3 接入后在 Agent 里怎么调用？
 
-用极简纯文本编写分辨率无关的冒烟测试脚本（示例见 [examples/game-smoke-test.dsl](examples/game-smoke-test.dsl)）：
+#### 给用户：直接用自然语言下指令
 
-```text
-# 点击游戏窗口中下方「开始游戏」（0-1000 窗口归一化坐标）
-click 500 720
+接入完成后，在 Claude Code / Codex / Cursor 里直接说人话即可：
 
-# 等待 Loading 切屏并自适应判稳（不再写死 sleep）
-wait_change 8000
-wait_stable 3000
-checkpoint "entered_world"
+- **探索试玩**：「用 zeroframe 查一下窗口列表，绑定 `MyGame`，点开始游戏进大厅，按住 W+Shift 跑 1.5 秒并右转视角，截图确认画面正常」
+- **多开精确绑定**：「先用 `desktop_windows` 看所有同名游戏窗口，用 `window_id` 绑定第 2 个窗口后截一帧」
+- **一键跑黑盒测试集**：「调用 `desktop_suite` 对 `MyGame` 运行 `examples/game-qa-cases.md`，告诉我哪些用例失败和 HTML 报告路径」
 
-# 疾跑前进（硬件 ScanCode 组合键按住 1.5 秒）并平滑转动 3D 镜头
-hold w+shift 1500
-aim 240 -20 12
-checkpoint "after_camera_pan"
+#### 给 Agent：标准 4 步 MCP 调用流程（最小 Token 闭环）
 
-press esc
-wait_stable 1000
-checkpoint "pause_menu"
-done "Game smoke test finished"
+Agent 接入 ZeroFrame 后，按以下 4 步即可零失误驱动任何游戏或桌面窗口：
+
+```jsonc
+// 1. 查窗口，优先拿唯一 window_id（避免多开窗口重名撞车）
+desktop_windows({})
+
+// 2. 持久绑定目标窗口（后续所有调用自动锁定该窗口的 0..1000 归一化坐标系）
+desktop_set_mode({ "window_id": 15349, "mode": "foreground" })
+
+// 3. 看一帧（< 5 ms 热流取帧，返回 JPEG + 脏区 + 坐标映射）
+desktop_observe({})
+
+// 4. 一次批量执行多条 DSL 动作，并自动等画面稳定后返回新截图（减少来回轮次）
+desktop_act({
+  "actions": "click 500 633\nwait_change 5000\nwait_stable 2000\nhold w+shift 1500\naim 160 0 10\npress space",
+  "observe_after": true
+})
 ```
 
-对指定游戏窗口执行并自动保存 `trace.jsonl` 与关键帧截图（加 `--dry-run` 或 `--mock` 可无侵入演练）：
+如果用户直接给了 `.md` / `.txt` / `.yaml` 黑盒测试用例，Agent 也可以一次委托跑完并拿结构化报告：
+```jsonc
+desktop_suite({
+  "suite_path": "examples/game-qa-cases.md", // 或直接传 "text_cases": "## 用例1\n1. 点击开始..."
+  "window_title": "MyGame",
+  "trace_dir": "runs/qa"
+})
+```
+
+#### 全部 12 个 MCP 工具速查
+
+| 工具名 | 常用参数 | 作用 |
+|---|---|---|
+| `desktop_windows` | `{}` | 列出所有可见窗口的 `window_id`、`pid`、`app_name`、`title`、`bounds` |
+| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | 持久绑定窗口、设置追踪目录或切换模式（`foreground` / `dry_run` / `guide`） |
+| `desktop_observe` | `window_id` / `window_title` / `inspect_ui` | 毫秒级抓一帧 JPEG（游戏默认 `inspect_ui: false` 保持 0 AX 开销） |
+| `desktop_act` | `actions` / `coord_space` / `observe_after` | **核心工具**：单次批量执行多行 DSL，支持 `observe_after: true` 自动判稳返图 |
+| `desktop_wait_change` | `mode` (`change` \| `stable`), `timeout_ms` | 用 256×160 亮度网格等加载结束或动画稳定，返回最新画面 |
+| `desktop_checkpoint` | `label` | 保存带标签的 QA 关键帧截图到 `trace_dir` |
+| `desktop_inspect` | `x`, `y`（可选） | 按需查询 macOS AX / Windows UIA 控件树（仅测普通桌面 App 时使用） |
+| `desktop_suite` | `suite_path` 或 `text_cases`, `window_title`, `model` | 跑多用例 `.md`/`.txt`/`.yaml` 黑盒套件，生成 HTML 时间线 + JUnit XML + Token 统计 |
+| `desktop_run_task` | `task`, `window_title`, `model`, `max_steps` | 启动后台自主试玩任务，立即返回 `task_id` |
+| `desktop_task_status` | `task_id`, `wait_seconds` | 查询或阻塞等待自主任务结果、异常与报告 |
+| `desktop_status` | `{}` | 查看权限、绑定目标、就绪模型（不抓屏） |
+| `desktop_stop` | `{}` | 紧急停止开关，立即中止当前动作批或后台任务 |
+
+#### 推荐：直接粘进 `CLAUDE.md` / `AGENTS.md` / Cursor Rules 的 Agent 提示片段
+
+<details>
+<summary>点击展开：复制 8 行规则，让你的 Agent 第一次调用就走最优路径</summary>
+
+```markdown
+## 使用 ZeroFrame MCP 操控桌面 / 游戏窗口规则
+1. 操作前先调 `desktop_windows` 确认目标窗口，优先用 `desktop_set_mode({ "window_id": <id> })` 精确绑定。
+2. 坐标默认是目标窗口内的 `0..1000` 归一化坐标（左上 `0 0`，右下 `1000 1000`），禁止换算成屏幕原始像素。
+3. 游戏或纯画布窗口不要开 `inspect_ui`，直接用 `desktop_observe` 看图。
+4. 尽量把连续动作合并在一次 `desktop_act` 的 `actions` 里（换行分隔），加 `wait_change` / `wait_stable` 替代写死等待，并传 `"observe_after": true` 省掉额外的抓屏轮次。
+5. 游戏疾跑/蓄力用 `hold w+shift 1500`，3D 镜头转动用 `aim <dx> <dy> <steps>`，不要用 `drag` 模拟 FPS 视角。
+```
+
+</details>
+
+---
+
+### 3.4 直接用 CLI 跑黑盒测试（不依赖外部 Agent）
+
+#### A. 跑自然语言 Markdown / 纯文本黑盒用例（推荐）
+
+直接用中文/英文写测试用例（完整示例见 [examples/game-qa-cases.md](examples/game-qa-cases.md)）：
+
+```markdown
+# 游戏黑盒测试用例集
+窗口: MyGame
+重试: 1
+
+## 用例1：标题画面进入大厅
+1. 点击「开始游戏 / PLAY」按钮
+2. 等待加载动画完全结束
+预期：成功进入游戏大厅，无黑屏、闪退或报错弹窗
+
+## 用例2：疾跑、转视角与跳跃
+1. 按住 W+Shift 向前疾跑 1.5 秒
+2. 向右转动 3D 镜头并按空格跳跃一次
+预期：角色位移与视角均正常变化，画面无冻帧
+```
+
+一条命令运行并自动生成报告：
 
 ```bash
-zeroframe windows
-zeroframe exec examples/game-smoke-test.dsl --window "MyGame" --trace-dir runs
+# macOS / Linux 风格（Windows PowerShell 用 $env:DASHSCOPE_API_KEY="..." 和 .\zeroframe.exe）
+export DASHSCOPE_API_KEY="你的百炼 Key（普通 sk- 或 Token Plan sk-sp- 均自动支持）"
+zeroframe suite examples/game-qa-cases.md --window "MyGame" --model qwen:qwen3.8-flash --trace-dir runs/qa
 ```
 
----
-
-### 3. 运行 AI 自主黑盒试玩测试（`run`）
-
-给一句自然语言测试目标，ZeroFrame 会自动持续看屏、流式执行动作、检测崩溃与冻帧，并在结束时生成 `report.json`：
+也支持不建文件直接 `--text` 内联运行：
 
 ```bash
-# 零配置自动选择（环境变量 Key -> 已登录订阅 CLI -> 本地 Ollama）
-zeroframe run "进入大厅，打开设置界面调节音量开关，再返回主界面" \
-  --window "MyGame" --trace-dir runs
+zeroframe suite --window "MyGame" --model doubao:doubao-seed-2-2-turbo-261215 --text "
+## 商城冒烟
+1. 点击商城按钮打开弹窗，确认商品价格正常渲染
+2. 按 ESC 返回大厅
+预期：大厅正常渲染，无报错或闪退
+" --trace-dir runs/shop
+```
 
-# 指定免 Key 个人订阅 CLI：
-zeroframe run "打通新手引导战斗" --window "MyGame" --model claude-cli:sonnet
-zeroframe run "打通新手引导战斗" --window "MyGame" --model codex-cli:default
+跑完在 `runs/qa/suite-*/` 下直接打开：
+- **`suite-report.html`**：单文件可视化时间线（内嵌关键帧截图 + Token 消耗面板）
+- **`suite-report.json`** & **`junit.xml`**：CI 流水线直接采集
 
-# 一行切换国内外主流模型或本地模型：
-zeroframe run "验证商店弹窗能正常打开并关闭" --window "MyGame" --model qwen:qwen3-vl-plus
-zeroframe run "验证商店弹窗能正常打开并关闭" --window "MyGame" --model doubao:doubao-seed-2-2-turbo
-zeroframe run "验证商店弹窗能正常打开并关闭" --window "MyGame" --model zhipu:glm-4.5v
-zeroframe run "验证商店弹窗能正常打开并关闭" --window "MyGame" --model openai:gpt-4.1-mini
-zeroframe run "验证商店弹窗能正常打开并关闭" --window "MyGame" --model ollama:qwen3-vl:8b
+#### B. 跑确定性 DSL / YAML 回归（0 Token，适合高频 CI）
+
+```bash
+zeroframe exec examples/game-smoke-test.dsl --window "MyGame" --trace-dir runs/smoke
+zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/ci --junit runs/junit.xml
+```
+
+#### C. 单句自主试玩 / Realtime 实时多模态通道
+
+```bash
+# 自主试玩（支持免 Key 个人订阅 CLI，如 codex-cli:default / claude-cli:sonnet）
+zeroframe run "完成新手引导并打开设置页检查音量开关" --window "MyGame" --model codex-cli:default
+
+# 原生低延迟 Realtime WebSocket 通道（qwen-realtime | doubao-realtime | gemini-live | openai-realtime）
+zeroframe realtime "完成新手战斗并返回主界面" --provider qwen-realtime --window "MyGame"
 ```
 
 ---
 
-### 4. 极简配置方式
+## 4. 动作 DSL 速查表
 
-编辑 `~/.config/zeroframe/config.toml`（或在项目目录放 `zeroframe.toml`，完整模板见 [examples/config.toml](examples/config.toml)）：
-
-```toml
-model = "auto"            # 或 "claude-cli:sonnet" / "qwen:qwen3-vl-plus" / "doubao:doubao-seed-2-2-turbo"
-mode = "foreground"       # foreground | background | dry_run | guide
-cursor_speed = "fast"     # fast | balanced | deliberate
-max_image_width = 1280
-jpeg_quality = 75
-typing_interval_us = 250
-
-# 按需取消注释（或直接导出环境变量 DASHSCOPE_API_KEY / ARK_API_KEY / OPENAI_API_KEY 等）
-# [providers.qwen]
-# api_key = "sk-..."
-# model = "qwen3-vl-plus"
-#
-# [providers.doubao]
-# api_key = "..."
-# model = "doubao-seed-2-2-turbo"
-#
-# [providers.custom]
-# base_url = "http://127.0.0.1:8000/v1"
-# model = "my-vlm"
-```
-
----
-
-## 动作行 DSL 速查表
+所有绝对坐标默认采用目标窗口的 **`0..1000` 归一化坐标**（与窗口分辨率、Retina 2x、Windows DPI 缩放完全无关）：
 
 | 指令 | 示例 | 说明 |
 |---|---|---|
-| `click` / `double` / `right` / `middle` | `click 500 620` | 鼠标点击（默认 `0..1000` 窗口归一化坐标） |
-| `move` | `move 300 400` | 移动光标到目标点 |
+| `click` / `double` / `right` / `middle` | `click 500 620` | 鼠标点击（支持单击/双击/右键/中键） |
+| `move` | `move 300 400` | 平滑移动光标 |
 | `drag` | `drag 200 500 700 500 250` | 在指定毫秒内从起点拖拽到终点 |
-| `aim` / `move_rel` | `aim 180 -20 10` | 3D 游戏镜头相对位移（支持分步平滑） |
-| `scroll` | `scroll down at 500 500` | 滚轮滚动（支持 `up`/`down` 或整数格数） |
-| `type` | `type "测试角色_01"` | 0.25 ms 极速 Unicode / 中文输入 |
-| `press` | `press esc`、`press ctrl+shift+r` | 单键或组合快捷键（Windows 下使用硬件 ScanCode） |
-| `hold` | `hold w+shift 1500` | 按住单键或组合键指定毫秒（跑动 / 蓄力 / 技能） |
-| `key_down` / `key_up` | `key_down w` / `key_up w` | 显式按下 / 抬起按键 |
-| `wait` | `wait 500` / `wait 0.5s` | 等待指定时长（AI 闭环中自动扣除已消耗的模型 RTT） |
-| `wait_change` | `wait_change 8000` | 等待 256×160 亮度网格检测到画面变化（如加载完成） |
-| `wait_stable` | `wait_stable 3000` | 等待连续帧画面稳定（如过场/弹窗动画结束） |
-| `checkpoint` | `checkpoint "boss_room"` | 保存带标签的 QA 关键帧截图并写入 Trace |
-| `assert` / `fail` / `done` | `done "冒烟测试通过"` | 记录黑盒断言或终止测试状态 |
+| `aim` / `move_rel` | `aim 180 -20 10` | **3D 相对视角位移**（dx, dy, 分步数），不按左键 |
+| `scroll` | `scroll down at 500 500` | 滚轮滚动（`up`/`down` 或整数格数） |
+| `type` | `type "测试角色_01"` | 极速 Unicode / 中文输入 |
+| `press` | `press esc`、`press ctrl+shift+r` | 单键或组合快捷键（Windows 走硬件 ScanCode） |
+| `hold` | `hold w+shift 1500` | **持续按住单键或组合键 N 毫秒**（跑动/疾跑/蓄力） |
+| `key_down` / `key_up` | `key_down w` / `key_up w` | 显式按下 / 抬起 |
+| `wait` | `wait 500` / `wait 0.5s` | 等待（AI 闭环内自动扣除本轮模型 RTT） |
+| `wait_change` | `wait_change 8000` | 等待画面变化（如加载条结束/界面切换） |
+| `wait_stable` | `wait_stable 3000` | 等待连续帧稳定（如弹窗/过场动画播完） |
+| `checkpoint` | `checkpoint "boss_room"` | 截取并保存带标签的 QA 关键帧 |
+| `assert` / `fail` / `done` | `done "冒烟通过"` | 断言记录或终止用例（成功/失败） |
 
 ---
 
-### 5. 纯文本 / Markdown & YAML 黑盒测试套件与原生 Realtime 通道
+## 5. 模型速查、边界说明与高频排查
 
-```bash
-# 直接运行中文/英文自然语言编写的 Markdown / 纯文本（.md / .txt）黑盒测试用例，由 AI 驱动指定游戏窗口
-zeroframe suite examples/game-qa-cases.md --window "MyGame" --model qwen:qwen3-vl-plus --trace-dir runs/qa
+### 5.1 常用模型与免 Key 配置速查
 
-# 或直接通过 --text 传入内联纯文本黑盒用例（也支持通过 MCP 的 desktop_suite(text_cases=...) 调用）
-zeroframe suite --window "MyGame" --model doubao:doubao-seed-2-2-turbo --text "
-## 登录与商城冒烟
-1. 点击开始游戏按钮并等待加载进度条完全结束
-2. 打开商城弹窗检查渲染正常后按 ESC 返回大厅
-预期：大厅与商城均正常渲染，无闪退或冻帧
-"
+运行 `zeroframe providers` 可看全部 21+ 供应商；也可执行 `zeroframe init` 生成 `~/.config/zeroframe/config.toml`（模板见 [examples/config.toml](examples/config.toml)）。以下为实测最推荐的 6 种组合：
 
-# 运行确定性 / 混合型 YAML 游戏黑盒 QA 套件，自动产出单文件 HTML 可视化时间线（含 Token KPI）与 JUnit XML
-zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/qa --junit runs/junit.xml
+| 方案 | 环境变量 / 前置 | `--model` 参数示例 | 特点 |
+|---|---|---|---|
+| **阿里百炼（推荐·最快）** | `DASHSCOPE_API_KEY`（支持普通 `sk-` 与 Token Plan `sk-sp-` 自动路由） | `qwen:qwen3.8-flash` / `qwen:qwen3-vl-plus` | 实测 3 用例 `11.6–13.9 s`，自动关闭思考链 |
+| **火山方舟豆包（推荐·最准）** | `ARK_API_KEY` | `doubao:doubao-seed-2-2-turbo-261215` | 实测 `0.2 px` 点击精度，自动关闭思考链 |
+| **Google Gemini** | `GEMINI_API_KEY` | `gemini:gemini-2.5-flash` | 实测 `0.2 px` 精度，原生 `0..1000` 空间 |
+| **Codex / Claude 个人订阅** | 本机已登录 `codex` 或 `claude` CLI | `codex-cli:default` / `claude-cli:sonnet` | **¥0 API 费**，直接复用现有订阅 |
+| **本地 Ollama** | 启动 Ollama 并拉取视觉模型 | `ollama:qwen3-vl:8b` | 完全离线、数据不出内网 |
+| **任意 OpenAI 兼容网关** | `ZEROFRAME_CUSTOM_BASE_URL` + `ZEROFRAME_CUSTOM_API_KEY` | `custom:你的模型名` | 接 vLLM / 企业网关 / 自建代理 |
 
-# 使用原生实时多模态通道驱动极速闭环（支持豆包 / 通义千问 / Gemini Live / OpenAI Realtime）
-zeroframe realtime "完成新手战斗并返回主界面" --provider doubao-realtime --window "MyGame"
-zeroframe realtime "完成新手战斗并返回主界面" --provider qwen-realtime --window "MyGame"
-zeroframe realtime "完成新手战斗并返回主界面" --provider gemini-live --window "MyGame"
-zeroframe realtime "完成新手战斗并返回主界面" --provider openai-realtime --window "MyGame"
+### 5.2 焦点、后台窗口与重名窗口边界（实战必读）
 
-# 按需查询前台或指定窗口的 AX / UIA 控件树（常规游戏帧零开销）
-zeroframe inspect --window "MyApp"
-```
+- **会抢本机鼠标键盘焦点吗？**
+  - **纯看屏/判稳（`observe` / `wait_change` / `wait_stable` / `dry_run`）**：**不抢焦点，不移动鼠标**。
+  - **执行点击/按键/输入（`act` / `exec` / `run` / `suite`）**：**会抢焦点**。ZeroFrame 会把目标游戏窗口置顶，并通过系统硬件级 HID（Windows `SendInput` + ScanCode / macOS `CGEventPost`）注入输入——绝大多数 GPU 游戏引擎在失焦时本身就会暂停或丢弃后台消息。如需边工作边跑回归，请在独立测试机、Windows 虚拟机或远程会话中运行。
+- **目标窗口在后台能测吗？**
+  - **被其他窗口遮挡（未最小化）**：**可以**。抓屏可穿透遮挡，执行输入前会自动将该窗口置顶。
+  - **已最小化或在另一个虚拟桌面**：**不能**。OS 会停止渲染最小化窗口帧且窗口枚举会过滤它，测试前请保持目标窗口处于非最小化状态。
+- **多开窗口重名怎么办？**
+  - CLI 的 `--window "<关键词>"` 为大小写不敏感子串匹配，命中多个窗口时会取列表中第一个。
+  - 多开客户端或标题撞车时，请通过 MCP 先调 `desktop_windows` 查看精确 `window_id`（Windows `HWND` / macOS `CGWindowID`），再用 `desktop_set_mode({ "window_id": 12345 })` 精确锁定。
+
+### 5.3 高频排查
+
+- **macOS 抓屏报权限拒绝或点击没反应**：在「系统设置 → 隐私与安全性」里给终端（或宿主 Agent 应用）同时授予**屏幕录制**和**辅助功能**权限，然后重启应用。
+- **Windows 游戏收不到按键或点击**：若游戏以管理员权限启动（受 UIPI 保护），请用**「以管理员身份运行」**打开 PowerShell 或宿主 Agent 再运行 `zeroframe.exe`。
+- **想先无侵入预演流程**：CLI 加 `--dry-run`（仅规划不发真实键鼠）或 `--mock`（全内存模拟）；MCP 调 `desktop_set_mode({ "mode": "dry_run" })`。
 
 ---
-
-## 平台支持
-
-- **macOS（Apple Silicon / Intel，macOS 14+）**：原生 `ScreenCaptureKit` 常驻热流 + ImageIO 硬件 JPEG + CoreGraphics 零静默期 HID 输入 + 按需 `AXUIElement` 检查。
-- **Windows（Windows 10/11）**：常驻 `Windows.Graphics.Capture` + Direct3D 11 Staging Readback（支持 `WDA_EXCLUDEFROMCAPTURE` 与自动 GDI `BitBlt` 兜底）、`PerMonitorAwareV2`、硬件 ScanCode `SendInput`、3D 相对视角移动、进程存活崩溃监测与按需 `UIAutomation` 检查。
 
 ## 开源许可
 
-采用 **MIT**（[LICENSE-MIT](LICENSE-MIT)）或 **Apache-2.0**（[LICENSE-APACHE](LICENSE-APACHE)）双许可，100% 洁净室 Rust 实现。
+双许可：**MIT**（[LICENSE-MIT](LICENSE-MIT)）或 **Apache-2.0**（[LICENSE-APACHE](LICENSE-APACHE)），100% 洁净室 Rust 实现。

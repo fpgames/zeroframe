@@ -2,294 +2,295 @@
 
 # ZeroFrame
 
-**Ultra-fast, clean-room Rust engine for black-box game testing and AI desktop automation.**
+**Millisecond Black-Box Game QA & AI Desktop Control Engine (Single Rust Binary)**
 
-*Zero SDK integration. Zero Accessibility dependency. Millisecond frame capture. Works with zero API keys via MCP or existing CLI subscriptions.*
+*Zero SDK integration · Zero Accessibility dependency · 2 ms hot-stream capture · Zero-API-key MCP for any AI Agent*
 
+[![Release](https://img.shields.io/github/v/release/fpgames/zeroframe?color=22c55e)](https://github.com/fpgames/zeroframe/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
-[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-informational.svg)](#platform-support)
-[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#1-use-as-an-mcp-tool-for-any-ai-agent-zero-api-key)
+[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-informational.svg)](#5-models-runtime-boundaries--troubleshooting)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#32-connect-to-any-ai-agent-mcp-zero-api-key)
 
-**[简体中文](README.md)** · **English** · [Architecture](docs/architecture.md) · **[Comparison (vs Computer Use & Skydive)](docs/comparison.md)** · [Contributing](CONTRIBUTING.md)
+**[简体中文](README.md)** · **English** · **[Live Benchmarks (vs Computer Use & Skydive)](docs/comparison.md)** · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
 ---
 
-## What is ZeroFrame?
+## 1. What Is ZeroFrame? What Does It Do?
 
-**ZeroFrame** is a lightweight (~5 MB) single-binary Rust engine built by **[fpgames](https://github.com/fpgames)** to give QA engineers, game studios, and AI agents **real-time visual eyes and hardware-level hands** across **macOS** and **Windows**.
+**ZeroFrame** is a ~5 MB clean-room Rust binary for **macOS** and **Windows**, built for **pure GPU canvases** (Unity, Unreal, Godot, Cocos, native games, H5 Canvas) where traditional DOM / Accessibility (AX/UIA) automation tools are blind.
 
-Traditional UI test frameworks and desktop agents rely on DOM or Accessibility trees (`AXUIElement` / `UIAutomation`) and slow per-turn screenshot tools. **Games don't expose Accessibility trees** — Unity, Unreal Engine, Godot, Cocos, and custom engines render pure GPU canvases, require hardware scan codes and timed key holds (`hold w+shift 1500`), use relative mouse deltas for 3D camera aiming (`aim`), and stall if input injection drops or delays events.
+Three core workflows out of the box:
 
-ZeroFrame solves this from the OS layer up:
-
-- **Millisecond Hot-Stream Capture**:
-  - **macOS**: Keeps a persistent native `ScreenCaptureKit` stream warm (`120 Hz`) so grabbing a fresh frame + 256×160 luma dirty-rect diff takes **~2.08 ms** (p50 on Apple Silicon), not 300–500 ms.
-  - **Windows**: Persistent `Windows.Graphics.Capture` (`Direct3D11CaptureFramePool::CreateFreeThreaded`) + D3D11 staging readback (capturing DirectX/Vulkan/borderless games without GDI black frames, plus `WDA_EXCLUDEFROMCAPTURE` overlay exclusion and automatic GDI `BitBlt` fallback).
-- **Game-Ready HID Input**:
-  - **macOS**: Public CoreGraphics HID injection with `localEventsSuppressionInterval = 0.0` (eliminating macOS's default 250 ms post-warp stall), 0.25 ms Unicode typing, critically damped cursor easing, and 3D relative mouse deltas.
-  - **Windows**: `PerMonitorAwareV2` DPI handling, **hardware ScanCode (`KEYEVENTF_SCANCODE`) `SendInput`** compatible with DirectInput/RawInput/Unity/Unreal games, and pure relative `MOUSEEVENTF_MOVE` 3D aiming.
-- **Window-Scoped & Resolution-Independent**: Lock onto any game window by title, `window_id`, or `pid` (even occluded windows on macOS) and operate in normalized `0..1000` window coordinates across Retina / High-DPI displays.
-- **Plain-Text / Markdown & YAML Black-Box QA Suites + Token Reports**: Write natural-language black-box test cases directly in `.md` / `.txt` ([examples/game-qa-cases.md](examples/game-qa-cases.md)), pass inline `--text`, or author multi-case YAML suites (`zeroframe suite`) with `before_each` hooks, mixed DSL & AI cases, retries, declarative assertions, automatic **crash detection** (PID liveness) and **freeze detection**, built-in **`TokenUsage` accounting**, single-file **HTML visual timeline reports** (inline base64 keyframes + token KPIs), and CI-ready **JUnit XML** export.
-- **On-Demand UI Inspection (`inspect_ui`)**: Opt-in macOS `AXUIElement` and Windows `UIAutomation` queries (`zeroframe inspect` / MCP `desktop_inspect`) that incur **0 ms overhead** on regular GPU game frames.
-- **Streaming Plain-Text Action DSL & Native Realtime Channels**: Executes each action line the instant `\n` arrives from a streaming LLM or persistent realtime WebSocket (`zeroframe realtime` supporting **OpenAI Realtime**, **Gemini Live**, **Doubao Seed-Realtime**, and **Qwen-Omni-Realtime**), with RTT-compensated `WaitBudget` and adaptive `wait_change` / `wait_stable` screen settling.
-- **Zero-API-Key Friendly**: Plug directly into external AI agents via MCP, reuse your existing paid CLI subscriptions (`claude`, `codex`, `gemini`), run local vision models (`ollama`, `lmstudio`), or switch across **21+ domestic & overseas API providers** with a single flag.
+1. **Ultra-Fast Visual Eyes & Game-Ready Hands for AI Agents (MCP)**: Plug into Claude Code, Codex CLI, Cursor, Windsurf, Cline, or OpenClaw with **zero extra API keys** — reuse your host agent's own model and subscription.
+2. **Natural-Language Black-Box QA Suites (`zeroframe suite`)**: Write test cases in plain Markdown / text ([examples/game-qa-cases.md](examples/game-qa-cases.md)) with zero coordinates. ZeroFrame drives the game window and generates a standalone **HTML visual timeline**, **TokenUsage breakdown**, and **JUnit XML**.
+3. **Zero-Token Deterministic CI Regression (`zeroframe exec` / YAML)**: Run repeatable plain-text DSL scripts (`hold w+shift 1500`, 3D relative `aim`, adaptive `wait_change` / `wait_stable`) with built-in **process crash** and **frame freeze** detection.
 
 ---
 
-## Measured Local Micro-Benchmarks
+## 2. Why ZeroFrame Over Computer Use?
 
-Run `zeroframe bench` on your own machine to verify live numbers. Measured on Apple Silicon macOS (release build, 5.9 MB single binary) — see [docs/comparison.md](docs/comparison.md) for the full same-machine comparison against Computer Use (`cua-driver 0.73.7`) and OpenAI Skydive:
+Measured live on the **same Apple Silicon machine**, **same pure-Canvas 0-AX game window (`1000×600`)**, and **same 3-case suite** ([examples/game-qa-cases.md](examples/game-qa-cases.md)) across 4 real cloud VLMs on **ZeroFrame** vs **Computer Use (`cua-driver 0.73.7`)** (full data in [docs/comparison.md](docs/comparison.md)):
 
-| Operation | Measured Latency / Metric |
-|---|---:|
-| Pure-Canvas game window (`1000×600`) warm MCP `desktop_observe` | **1.45 ms** p50 / **3.35 ms** p95 (**51×** faster than per-call CUA PNG+AX) |
-| Full display ScreenCaptureKit warm grab (`1252×938` JPEG + 256×160 luma) | **2.24 ms** p50 / **2.59 ms** p95 |
-| Live Safari window (`1324×940`) warm MCP `desktop_observe` | **3.36 ms** p50 (**22×** faster than `cua-driver` 73.88 ms on the same window) |
-| 10-round live pure-Canvas stability (click, loading settle, `hold w+shift`, 3D `aim`, CJK) | **10/10 (100%)** · **`0.0 px`** click error · **1,128 ms** p50 (47 ms spread) |
-| Measured 9-action AI Markdown black-box case token usage (`1000×600`) | **4,433 tokens** (3 turns, `42.4 KB` JPEG, **7×–11× fewer** than classic HTTP CUA; **0 tokens** for DSL replay) |
-| 256×160 luma dirty-rect diff / Streaming DSL parser | **12.40 µs** / frame · **0.20 µs** / action |
+| Dimension | **ZeroFrame** | **Computer Use (`cua-driver` / Classic HTTP CUA)** | Difference |
+|---|---|---|---|
+| **Warm Frame Capture (p50)** | **`1.45–3.09 ms`** (persistent ScreenCaptureKit / WGC D3D11) | `72.89 ms` (`cua-driver`) / `300–500+ ms` (HTTP CUA) | **23.6×–51× faster** |
+| **Per-Frame Payload** | **`~180 KB`** (28px patch-aligned JPEG, 0 AX noise) | `1,030 KB` (PNG + AX JSON) | **5.7× smaller** |
+| **Tool Schema Overhead** | **`~440–880 tokens`** (12 compact MCP tools / DSL) | `~17,500+ tokens` (`70 KB` 25-tool schema) | **20×–40× lower** |
+| **4-Provider Full Game Pass Rate** | **4/4 providers 100% pass** (`0.2–2.0 px` error) | **0/4 providers pass** (no timed `hold`, no 3D `aim`, coord mismatch) | **100% vs 0%** |
+| **3-Case Wall Time & Tokens** | **`11.58 s` / `13.4k tokens`** (`qwen3.6-flash`); DSL replay **`0 tokens`** | `49.6–77.2 s` / `64k–83k tokens` (**8×–13×** with full session schema) | **1.7×–4.6× faster · 4.8×–13× cheaper** |
+| **Game-Native Primitives & QA** | `hold w+shift 1500`, 3D relative `aim`, Windows `KEYEVENTF_SCANCODE`, macOS 0 ms warp suppression, `wait_change`/`wait_stable`, crash/freeze detection, HTML/JUnit reports | Generic click/tap/hotkey only; no timed chords, 3D aiming, ScanCodes, visual settling, or QA reports | **Purpose-built for games** |
 
----
-
-## No API Key Required — 4 Flexible Ways to Run
-
-| Mode | API Key Needed? | How it works |
-|---|---|---|
-| **1. MCP Server** | **No** | Plug `zeroframe mcp` into Claude Code, Cursor, Codex, Windsurf, or OpenClaw. The host agent uses its own model/subscription to call ZeroFrame's fast `desktop_observe` / `desktop_act` tools. |
-| **2. Subscription CLI Bridge** | **No** | Reuse your already signed-in `claude` (Claude Pro/Max), `codex` (ChatGPT Plus/Pro), or `gemini` CLI in locked-down, tool-disabled mode. ZeroFrame never reads or copies your OAuth tokens. |
-| **3. Local Vision Models** | **No** | Connect to local **Ollama** (`ollama:qwen3-vl:8b`), **LM Studio**, or self-hosted **vLLM**. |
-| **4. Cloud API Providers (21+)** | Yes | One-line switching across **Volcengine Ark (Doubao Seed)**, **Alibaba Bailian (Qwen3-VL, auto `enable_thinking=false`)**, **Zhipu GLM**, **Moonshot Kimi**, **DeepSeek**, **SiliconFlow**, **MiniMax**, **OpenAI**, **Anthropic**, **Google Gemini**, **OpenRouter**, **xAI**, **Groq**, **Cerebras**, and any OpenAI-compatible gateway (`custom`). |
+> **When to pick which**: Black-box game QA, GPU canvases, `.md`/CI regression, or speed/token-sensitive visual control → **ZeroFrame**. Background office/browser DOM form-filling without moving the user's cursor → **AX/CDP Computer Use or Playwright**.
 
 ---
 
-## Installation & Setup
+## 3. Quickstart & Agent Integration
 
-### Build from source (macOS / Windows)
+### 3.1 Install in 30 Seconds
 
-Requires Rust 1.88+ (`rustup`).
+**Option A: Prebuilt Single Binary (Recommended — No Rust Required)**
+
+Download from [GitHub Releases](https://github.com/fpgames/zeroframe/releases/latest):
+- **Windows x64**: `zeroframe-windows-x64.zip` → `zeroframe.exe`
+- **macOS arm64**: `zeroframe-macos-arm64.tar.gz` → `zeroframe`
+
+**Option B: Build from Source (Rust 1.88+)**
 
 ```bash
-git clone https://github.com/fpgames/zeroframe.git
-cd zeroframe
+git clone https://github.com/fpgames/zeroframe.git && cd zeroframe
 cargo build --release -p zeroframe-cli
-
-# Single binary produced at:
-#   macOS:   ./target/release/zeroframe
-#   Windows: .\target\release\zeroframe.exe
+# Binary: ./target/release/zeroframe (Windows: .\target\release\zeroframe.exe)
 ```
 
-Optional: install into your `PATH`:
+**Verify permissions & visible windows:**
 
 ```bash
-cargo install --path crates/zeroframe-cli
+zeroframe doctor    # Check OS permissions, displays, and detected models/CLIs
+zeroframe windows   # List visible windows (window_id, pid, app_name, title, bounds)
+zeroframe bench     # Measure live local warm capture & luma diff latency
 ```
-
-### Check permissions & auto-detect ready providers
-
-```bash
-zeroframe doctor      # Checks OS permissions, displays, visible windows & ready CLIs/keys
-zeroframe providers   # Lists all 21 supported providers and readiness status
-zeroframe init        # Generates ~/.config/zeroframe/config.toml with best detected default
-```
-
-> **macOS Permissions**: Grant **Screen Recording** and **Accessibility** to your terminal (or host app) in *System Settings → Privacy & Security*.
-> **Windows Notes**: For games running elevated (as Administrator), launch `zeroframe` from an elevated terminal so `SendInput` reaches the game window.
 
 ---
 
-## How to Use ZeroFrame
+### 3.2 Connect to Any AI Agent (MCP, Zero API Key)
 
-### 1. Use as an MCP Tool for Any AI Agent (Zero API Key)
+`zeroframe mcp` exposes 12 compact MCP tools. Your host agent uses **its own brain & subscription** — no ZeroFrame API key required.
 
-Add ZeroFrame to Claude Code, Cursor, Codex, Windsurf, or any MCP-compatible client ([examples/mcp-clients.json](examples/mcp-clients.json)):
+#### Claude Code
+```bash
+claude mcp add zeroframe -- /abs/path/to/zeroframe mcp
+```
 
+#### Codex CLI
+```bash
+codex mcp add zeroframe -- /abs/path/to/zeroframe mcp
+```
+Or add to `~/.codex/config.toml`:
+```toml
+[mcp_servers.zeroframe]
+command = "/abs/path/to/zeroframe"
+args = ["mcp"]
+```
+
+#### Cursor / Windsurf / Cline / OpenClaw / Generic MCP Client
+Add to your MCP config (see [examples/mcp-clients.json](examples/mcp-clients.json)):
 ```json
 {
   "mcpServers": {
     "zeroframe": {
-      "command": "/absolute/path/to/zeroframe",
+      "command": "/abs/path/to/zeroframe",
       "args": ["mcp"]
     }
   }
 }
 ```
+> **Windows path example**: `"command": "C:\\tools\\zeroframe\\zeroframe.exe"`.
 
-Or expose authenticated loopback Streamable HTTP (`POST /mcp`):
-
+#### Remote / Container / HTTP Agents (Streamable HTTP + Bearer Auth)
 ```bash
-export ZEROFRAME_MCP_TOKEN="$(openssl rand -hex 32)"
+export ZEROFRAME_MCP_TOKEN="replace-with-random-secret"
 zeroframe mcp --http 127.0.0.1:8766
+# Endpoint: POST http://127.0.0.1:8766/mcp  Header: Authorization: Bearer <token>
 ```
-
-#### Exposed MCP Tools (11)
-
-| Tool | Purpose |
-|---|---|
-| `desktop_status` | Inspect permissions, hot-stream status, active mode/target, and ready providers (no capture). |
-| `desktop_windows` | List visible desktop and game windows (`window_id`, `pid`, `app_name`, `title`, `bounds`). |
-| `desktop_observe` | Grab a fresh JPEG frame + `dirty_rect` + coordinate mapping (optionally bound to a game window). |
-| `desktop_act` | Execute one or many plain-text DSL action lines in a single zero-stall batch (optional `observe_after`). |
-| `desktop_wait_change` | Poll 256×160 luma diff until a loading screen changes (`change`) or animation settles (`stable`). |
-| `desktop_checkpoint` | Save a labeled QA screenshot into the active trace directory. |
-| `desktop_inspect` | Opt-in on-demand Accessibility / UIA inspection (zero overhead on regular frames). |
-| `desktop_set_mode` | Switch mode (`foreground` / `background` / `dry_run` / `guide`) or bind a persistent game window. |
-| `desktop_run_task` | Launch an autonomous visual test task in the background (returns `task_id`). |
-| `desktop_task_status` | Poll or wait (`wait_seconds`) for an autonomous task's status, checkpoints, anomalies, and `TestReport`. |
-| `desktop_stop` | Emergency kill-switch to immediately abort any active batch or autonomous run. |
 
 ---
 
-### 2. Run Deterministic Black-Box Game Test Scripts (`exec`)
+### 3.3 How to Call ZeroFrame Inside Your Agent
 
-Write clean, resolution-independent `.dsl` smoke tests ([examples/game-smoke-test.dsl](examples/game-smoke-test.dsl)):
+#### For Humans: Just Prompt Naturally
 
-```text
-# Click "Start Game" near bottom-center (0-1000 window coordinates)
-click 500 720
+Once connected, prompt Claude Code / Codex / Cursor directly:
 
-# Wait for loading screen transition without blind fixed sleeps
-wait_change 8000
-wait_stable 3000
-checkpoint "entered_world"
+- **Interactive QA**: *"Use zeroframe to bind `MyGame`, click PLAY into the lobby, hold W+Shift for 1.5s, pan the 3D camera right, jump, and verify nothing broke."*
+- **Disambiguate duplicate windows**: *"Call `desktop_windows`, bind the second game client by its exact `window_id`, and grab a frame."*
+- **Batch black-box suite**: *"Run `desktop_suite` with `examples/game-qa-cases.md` against `MyGame`, then report any failures and the HTML report path."*
 
-# Sprint forward (hardware ScanCode chord) and pan 3D camera
-hold w+shift 1500
-aim 240 -20 12
-checkpoint "after_camera_pan"
+#### For AI Agents: 4-Step Minimal MCP Loop
 
-press esc
-wait_stable 1000
-checkpoint "pause_menu"
-done "Game smoke test finished"
+```jsonc
+// 1. Discover windows & pick exact window_id (avoids duplicate-title collisions)
+desktop_windows({})
+
+// 2. Bind target persistently (all future actions map to its 0..1000 window space)
+desktop_set_mode({ "window_id": 15349, "mode": "foreground" })
+
+// 3. Grab a warm JPEG frame (< 5 ms)
+desktop_observe({})
+
+// 4. Batch multiple DSL lines in one call + auto-settle & return the updated frame
+desktop_act({
+  "actions": "click 500 633\nwait_change 5000\nwait_stable 2000\nhold w+shift 1500\naim 160 0 10\npress space",
+  "observe_after": true
+})
 ```
 
-Run it against a live game window (or add `--dry-run` / `--mock` to test without real input):
+Or run an entire `.md` / `.txt` / `.yaml` QA suite in a single tool call:
+```jsonc
+desktop_suite({
+  "suite_path": "examples/game-qa-cases.md", // or pass inline "text_cases": "## Case 1\n1. Click PLAY..."
+  "window_title": "MyGame",
+  "trace_dir": "runs/qa"
+})
+```
+
+#### All 12 MCP Tools Reference
+
+| Tool | Key Arguments | Purpose |
+|---|---|---|
+| `desktop_windows` | `{}` | List visible windows (`window_id`, `pid`, `app_name`, `title`, `bounds`) |
+| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | Bind target window persistently, set trace folder, or switch mode (`foreground` / `dry_run` / `guide`) |
+| `desktop_observe` | `window_id` / `window_title` / `inspect_ui` | Grab warm JPEG frame + dirty rect (keep `inspect_ui: false` for GPU games) |
+| `desktop_act` | `actions`, `coord_space`, `observe_after` | **Core tool**: run batched DSL lines with optional `observe_after: true` settled frame |
+| `desktop_wait_change` | `mode` (`change` \| `stable`), `timeout_ms` | Block on 256×160 luma diff until loading finishes or animations settle, returning the fresh frame |
+| `desktop_checkpoint` | `label` | Save a labeled QA screenshot into `trace_dir` |
+| `desktop_inspect` | `x`, `y` (optional) | On-demand macOS AX / Windows UIA tree query (for standard desktop apps only) |
+| `desktop_suite` | `suite_path` or `text_cases`, `window_title`, `model` | Run `.md`/`.txt`/`.yaml` QA suite and emit HTML visual timeline + JUnit XML + TokenUsage |
+| `desktop_run_task` | `task`, `window_title`, `model`, `max_steps` | Launch an autonomous visual test loop in the background; returns `task_id` |
+| `desktop_task_status` | `task_id`, `wait_seconds` | Poll or wait for an autonomous task's status, anomalies, and `TestReport` |
+| `desktop_status` | `{}` | Inspect OS permissions, active binding, and ready models (no capture) |
+| `desktop_stop` | `{}` | Emergency kill-switch to halt active batches or autonomous tasks |
+
+#### Copy-Paste Agent Rules Snippet (`CLAUDE.md` / `AGENTS.md` / Cursor Rules)
+
+<details>
+<summary>Expand: paste these 5 lines so your agent uses ZeroFrame optimally on the first try</summary>
+
+```markdown
+## ZeroFrame MCP Usage Rules
+1. Always call `desktop_windows` first and bind the target via `desktop_set_mode({ "window_id": <id> })`.
+2. Default coordinates are `0..1000` normalized to the bound window (`0 0` top-left, `1000 1000` bottom-right) — never convert to raw screen pixels.
+3. For GPU games / canvases, keep `inspect_ui: false` and rely on `desktop_observe`.
+4. Batch consecutive actions in a single `desktop_act` (`\n`-separated), use `wait_change` / `wait_stable` instead of fixed sleeps, and pass `"observe_after": true` to save round-trips.
+5. Use `hold w+shift 1500` for movement/sprinting and `aim <dx> <dy> <steps>` for 3D camera rotation (never `drag` for FPS look).
+```
+
+</details>
+
+---
+
+### 3.4 Standalone CLI Workflows (Without an External Agent)
+
+#### A. Plain-Text / Markdown Black-Box QA Suites
+
+Write human-readable test cases ([examples/game-qa-cases.md](examples/game-qa-cases.md)) and run them directly:
 
 ```bash
-zeroframe windows
-zeroframe exec examples/game-smoke-test.dsl --window "MyGame" --trace-dir runs
+# macOS / Linux (on Windows PowerShell: $env:DASHSCOPE_API_KEY="..."; .\zeroframe.exe ...)
+export DASHSCOPE_API_KEY="sk-..."   # standard Bailian key or Token Plan sk-sp- auto-routed
+zeroframe suite examples/game-qa-cases.md --window "MyGame" --model qwen:qwen3.8-flash --trace-dir runs/qa
 ```
 
----
-
-### 3. Run Autonomous Vision-Driven Black-Box Testing (`run`)
-
-Let any vision model or signed-in subscription CLI playtest a scenario end-to-end, streaming actions line-by-line and recording `trace.jsonl`, keyframe `.jpg`s, and `report.json`:
+Or pass inline plain-text cases via `--text`:
 
 ```bash
-# Auto-detect (uses env API key -> signed-in claude/codex/gemini CLI -> local Ollama)
-zeroframe run "Enter the lobby, open settings, toggle sound, and return to main menu" \
-  --window "MyGame" --trace-dir runs
+zeroframe suite --window "MyGame" --model gemini:gemini-2.5-flash --text "
+## Shop Smoke Test
+1. Click the Shop button and verify items/prices render cleanly
+2. Press ESC to return to the lobby
+Expected: Lobby renders with no crash or freeze
+" --trace-dir runs/shop
+```
 
-# Explicitly pick a zero-key subscription CLI:
-zeroframe run "Complete the tutorial battle" --window "MyGame" --model claude-cli:sonnet
-zeroframe run "Complete the tutorial battle" --window "MyGame" --model codex-cli:default
+Outputs in `runs/qa/suite-*/`: **`suite-report.html`** (single-file keyframe timeline + Token KPIs), **`suite-report.json`**, and **`junit.xml`**.
 
-# Explicitly pick any domestic, overseas, or local provider:
-zeroframe run "Verify shop purchase dialog opens" --window "MyGame" --model qwen:qwen3-vl-plus
-zeroframe run "Verify shop purchase dialog opens" --window "MyGame" --model doubao:doubao-seed-2-2-turbo
-zeroframe run "Verify shop purchase dialog opens" --window "MyGame" --model openai:gpt-4.1-mini
-zeroframe run "Verify shop purchase dialog opens" --window "MyGame" --model anthropic:claude-sonnet-4-6
-zeroframe run "Verify shop purchase dialog opens" --window "MyGame" --model ollama:qwen3-vl:8b
+#### B. Zero-Token Deterministic DSL / YAML Suites (CI Regression)
+
+```bash
+zeroframe exec examples/game-smoke-test.dsl --window "MyGame" --trace-dir runs/smoke
+zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/ci --junit runs/junit.xml
+```
+
+#### C. Single-Goal Autonomous Run & Realtime Channels
+
+```bash
+# Autonomous run using a zero-API-key subscription CLI (codex-cli:default | claude-cli:sonnet)
+zeroframe run "Complete tutorial and verify audio settings toggle" --window "MyGame" --model codex-cli:default
+
+# Native low-latency realtime WebSocket (openai-realtime | gemini-live | doubao-realtime | qwen-realtime)
+zeroframe realtime "Finish tutorial combat and return to lobby" --provider gemini-live --window "MyGame"
 ```
 
 ---
 
-### 4. Simple Single-File Configuration
+## 4. Action DSL Quick Reference
 
-Create `~/.config/zeroframe/config.toml` (or `./zeroframe.toml` inside your game test repo — see [examples/config.toml](examples/config.toml)):
-
-```toml
-model = "auto"            # or "claude-cli:sonnet", "qwen:qwen3-vl-plus", "doubao:doubao-seed-2-2-turbo", ...
-mode = "foreground"       # foreground | background | dry_run | guide
-cursor_speed = "fast"     # fast | balanced | deliberate
-max_image_width = 1280
-jpeg_quality = 75
-typing_interval_us = 250
-
-# Uncomment only what you need (or export standard env vars like DASHSCOPE_API_KEY / ARK_API_KEY / OPENAI_API_KEY):
-# [providers.qwen]
-# api_key = "sk-..."
-# model = "qwen3-vl-plus"
-#
-# [providers.custom]
-# base_url = "http://127.0.0.1:8000/v1"
-# model = "my-vlm"
-```
-
----
-
-## Action-Line DSL Reference
+All absolute coordinates default to **`0..1000` window-normalized** space (independent of resolution, Retina 2×, or Windows DPI scaling):
 
 | Command | Example | Description |
 |---|---|---|
-| `click` / `double` / `right` / `middle` | `click 500 620` | Mouse click (`0..1000` window-normalized by default) |
-| `move` | `move 300 400` | Move cursor to target coordinates |
-| `drag` | `drag 200 500 700 500 250` | Drag from `(x1,y1)` to `(x2,y2)` over duration ms |
-| `aim` / `move_rel` | `aim 180 -20 10` | Relative mouse delta for 3D FPS/TPS camera look |
-| `scroll` | `scroll down at 500 500` | Scroll vertically/horizontally (`up`, `down`, or integer delta) |
-| `type` | `type "Hero_01"` | High-speed Unicode / CJK typing |
-| `press` | `press esc`, `press ctrl+shift+r` | Tap key or shortcut chord (hardware ScanCode on Windows) |
-| `hold` | `hold w+shift 1500` | Hold a key or chord for `ms` (movement / sprint / charge) |
-| `key_down` / `key_up` | `key_down w` / `key_up w` | Explicit press/release control |
-| `wait` | `wait 500` / `wait 0.5s` | Wait duration (RTT-deducted via `WaitBudget` during model turns) |
-| `wait_change` | `wait_change 8000` | Block until 256×160 luma grid detects a visual change |
+| `click` / `double` / `right` / `middle` | `click 500 620` | Mouse click (left / double / right / middle) |
+| `move` | `move 300 400` | Smooth cursor move |
+| `drag` | `drag 200 500 700 500 250` | Drag over duration (ms) |
+| `aim` / `move_rel` | `aim 180 -20 10` | **Relative 3D mouse delta** (`dx dy steps`, no left-button hold) |
+| `scroll` | `scroll down at 500 500` | Scroll wheel (`up`/`down` or integer delta) |
+| `type` | `type "Hero_01"` | High-speed Unicode / CJK text input |
+| `press` | `press esc`, `press ctrl+shift+r` | Key tap or chord (hardware ScanCode on Windows) |
+| `hold` | `hold w+shift 1500` | **Hold key/chord for `ms`** (sprint / movement / charge) |
+| `key_down` / `key_up` | `key_down w` / `key_up w` | Explicit press / release |
+| `wait` | `wait 500` / `wait 0.5s` | Sleep (automatically deducts model RTT via `WaitBudget`) |
+| `wait_change` | `wait_change 8000` | Block until 256×160 luma grid detects visual change |
 | `wait_stable` | `wait_stable 3000` | Block until consecutive frames settle |
-| `checkpoint` | `checkpoint "boss_room"` | Capture labeled QA screenshot & log trace marker |
-| `assert` / `fail` / `done` | `done "All checks passed"` | Record black-box QA assertion or terminal pass/fail state |
+| `checkpoint` | `checkpoint "boss_room"` | Capture labeled QA screenshot into trace |
+| `assert` / `fail` / `done` | `done "Smoke test passed"` | Record assertion or finish with pass/fail status |
 
 ---
 
-## Workspace Crates
+## 5. Models, Runtime Boundaries & Troubleshooting
 
-```text
-crates/
-├── zeroframe-core       # Coordinates (NORM1000 / 28px-patch), 256×160 Luma FrameGate, WaitBudget, JSONL Trace, HTML Timeline & JUnit XML
-├── zeroframe-dsl        # Fault-tolerant SSE streaming action-line parser (desktop + game primitives)
-├── zeroframe-platform   # macOS ScreenCaptureKit + zero-suppression CGEvent + AXUIElement; Windows WGC D3D11 + ScanCode SendInput + UIA; MockPlatform
-├── zeroframe-providers  # 21+ providers: Subscription CLIs (Claude/Codex/Gemini), Ollama, CN & Global APIs
-├── zeroframe-engine     # Streaming turn executor, YAML QA suite runner, adaptive settling, crash/freeze anomaly detector
-├── zeroframe-realtime   # Native realtime multimodal WebSocket/WebRTC channel (OpenAI Realtime, Gemini Live, Doubao Seed-Realtime, Qwen-Omni-Realtime)
-├── zeroframe-mcp        # MCP Server (stdio + Bearer Streamable HTTP, 12 tools incl. desktop_suite)
-└── zeroframe-cli        # Single `zeroframe` binary (init, doctor, providers, windows, observe, inspect, act, exec, suite, run, realtime, mcp, bench)
-```
+### 5.1 Recommended Models & Zero-Key Options
 
-See [docs/architecture.md](docs/architecture.md) for architecture diagrams and design details.
+Run `zeroframe providers` to inspect all 21+ providers, or `zeroframe init` to scaffold `~/.config/zeroframe/config.toml` ([examples/config.toml](examples/config.toml)):
 
-### Run Plain-Text / Markdown & YAML QA Suites + Realtime Sessions
+| Provider | Env Var / Setup | `--model` Example | Notes |
+|---|---|---|---|
+| **Alibaba Bailian (Fastest)** | `DASHSCOPE_API_KEY` (auto-routes `sk-` & Token Plan `sk-sp-`) | `qwen:qwen3.8-flash` / `qwen:qwen3-vl-plus` | `11.6–13.9 s` for 3 cases; auto-disables thinking |
+| **Volcengine Ark / Doubao** | `ARK_API_KEY` | `doubao:doubao-seed-2-2-turbo-261215` | `0.2 px` click error; auto-disables thinking |
+| **Google Gemini** | `GEMINI_API_KEY` | `gemini:gemini-2.5-flash` | `0.2 px` click error; native `0..1000` grounding |
+| **Codex / Claude CLI Subscriptions** | Signed-in `codex` or `claude` CLI | `codex-cli:default` / `claude-cli:sonnet` | **$0 API spend** using your existing subscription |
+| **Local Ollama** | Running local Ollama with VLM | `ollama:qwen3-vl:8b` | 100% offline / private |
+| **Any OpenAI-Compatible Endpoint** | `ZEROFRAME_CUSTOM_BASE_URL` + `ZEROFRAME_CUSTOM_API_KEY` | `custom:my-vlm` | vLLM, LM Studio, or corporate proxy |
 
-```bash
-# Run natural-language Markdown / plain-text (.md / .txt) black-box QA cases directly against a game window
-zeroframe suite examples/game-qa-cases.md --window "MyGame" --model qwen:qwen3-vl-plus --trace-dir runs/qa
+### 5.2 Focus, Background Windows & Duplicate Window Names
 
-# Or pass inline plain-text black-box test cases without creating a file
-zeroframe suite --window "MyGame" --model doubao:doubao-seed-2-2-turbo --text "
-## Smoke Test
-1. Click PLAY and wait for the lobby to finish loading
-2. Hold W+Shift for 1.5s, aim camera right, and press Space
-Expected: Character moves and jumps with no crash or freeze
-"
+- **Does ZeroFrame take over the mouse/keyboard focus?**
+  - **Capture / settling (`observe`, `wait_change`, `wait_stable`, `dry_run`)**: **No** — zero focus theft, cursor never moves.
+  - **Input actions (`act`, `exec`, `run`, `suite`)**: **Yes**. ZeroFrame brings the target window to the foreground and injects hardware-level HID events (Windows ScanCode `SendInput` / macOS `CGEventPost`), because GPU game engines typically pause or ignore unfocused/background messages. Run automated suites on a dedicated QA machine, VM, or remote desktop session if you don't want local cursor contention.
+- **Can a background target window still be tested?**
+  - **Occluded behind other windows (not minimized)**: **Yes** — ScreenCaptureKit / WGC captures through occlusion, and ZeroFrame raises the window automatically before sending input.
+  - **Minimized or on another virtual desktop/Space**: **No** — the OS halts frame rendering and hides it from window enumeration; restore the window first.
+- **What if multiple windows share the same name?**
+  - CLI `--window "<query>"` performs a case-insensitive substring match and picks the first match in window order.
+  - When running multiple game instances or overlapping window titles, use MCP `desktop_windows` to inspect exact `window_id`s (Windows `HWND` / macOS `CGWindowID`) and bind with `desktop_set_mode({ "window_id": 12345 })`.
 
-# Run a deterministic/hybrid YAML black-box QA suite with HTML visual timeline, Token KPIs & JUnit XML
-zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/qa --junit runs/junit.xml
+### 5.3 Common Troubleshooting
 
-# Run a native low-latency realtime multimodal session
-zeroframe realtime "Complete tutorial combat and verify lobby returns" --provider qwen-realtime --window "MyGame"
-zeroframe realtime "Complete tutorial combat and verify lobby returns" --provider gemini-live --window "MyGame"
-zeroframe realtime "Complete tutorial combat and verify lobby returns" --provider doubao-realtime --window "MyGame"
-zeroframe realtime "Complete tutorial combat and verify lobby returns" --provider openai-realtime --window "MyGame"
+- **macOS capture denied or clicks ignored**: Grant both **Screen Recording** and **Accessibility** to your terminal (or host Agent app) under *System Settings → Privacy & Security*, then restart the app.
+- **Windows game ignores keys/clicks**: If the game runs elevated (Administrator), launch PowerShell or your host Agent **As Administrator** so Windows UIPI allows `SendInput`.
+- **Safe dry-run without touching input**: Pass `--dry-run` or `--mock` on the CLI, or call `desktop_set_mode({ "mode": "dry_run" })` via MCP.
 
-# On-demand Accessibility / UIAutomation inspection (0 ms overhead on regular game runs)
-zeroframe inspect --window "MyApp"
-```
-
-## Platform Support
-
-- **macOS (Apple Silicon / Intel, macOS 14+)**: Native `ScreenCaptureKit` persistent hot stream + ImageIO JPEG + CoreGraphics zero-suppression HID input + on-demand `AXUIElement` inspection.
-- **Windows (Windows 10/11)**: Persistent `Windows.Graphics.Capture` + Direct3D 11 staging readback (with `WDA_EXCLUDEFROMCAPTURE` and automatic GDI `BitBlt` fallback), `PerMonitorAwareV2` DPI, hardware ScanCode `SendInput`, relative 3D mouse deltas, process liveness crash detection, and on-demand `UIAutomation` inspection.
+---
 
 ## License
 
