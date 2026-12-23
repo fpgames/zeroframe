@@ -383,6 +383,12 @@ pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) ->
     };
     let latest_visit = |c: usize| (c..=shot_count).rev().find(|&e| e == c || shots.same_screen(c, e)).unwrap_or(c);
     let list = |cites: &[usize]| cites.iter().map(|c| format!("#{c}")).collect::<Vec<_>>().join(", ");
+    let frames_of = |cites: &[usize]| -> Vec<String> {
+        cites
+            .iter()
+            .map(|&c| format!("#{c} {}", shots.details.get(c - 1).map_or("", String::as_str)).trim().to_string())
+            .collect()
+    };
     let mut cited: Vec<Vec<usize>> = Vec::with_capacity(checks.len());
     let mut out: Vec<ExpectationCheck> = checks
         .iter()
@@ -411,31 +417,32 @@ pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) ->
                         return (unsure("pass without citing a screenshot".into()), Vec::new());
                     }
                     if earliest_in_order(&seen.cites).is_none() {
-                        return (unsure("screenshots cited out of time order".into()), Vec::new());
+                        let mut check = unsure(format!(
+                            "screenshots cited out of time order: {} (reviewer said: {})",
+                            list(&seen.cites),
+                            seen.evidence
+                        ));
+                        check.frames = frames_of(&seen.cites);
+                        return (check, Vec::new());
                     }
                     // Neighbouring screenshots of one picture: nothing visibly happened between
                     // them. (A page left and come back to is fine: something else lies between.)
                     if seen.cites.len() >= 2
                         && seen.cites.windows(2).all(|w| w[1] == w[0] + 1 && shots.same_picture(w[0], w[1]))
                     {
-                        return (
-                            unsure(format!(
-                                "the cited screenshots {} are the same picture: nothing visibly happened between them (reviewer said: {})",
-                                list(&seen.cites),
-                                seen.evidence
-                            )),
-                            Vec::new(),
-                        );
+                        let mut check = unsure(format!(
+                            "the cited screenshots {} are the same picture: nothing visibly happened between them (reviewer said: {})",
+                            list(&seen.cites),
+                            seen.evidence
+                        ));
+                        check.frames = frames_of(&seen.cites);
+                        return (check, Vec::new());
                     }
                 }
                 let check = ExpectationCheck {
                     expectation: item.text.clone(),
                     kind: item.kind.name(),
-                    frames: seen
-                        .cites
-                        .iter()
-                        .map(|&c| format!("#{c} {}", shots.details.get(c - 1).map_or("", String::as_str)).trim().to_string())
-                        .collect(),
+                    frames: frames_of(&seen.cites),
                     verdict: seen.verdict,
                     evidence: seen.evidence,
                 };
@@ -453,11 +460,16 @@ pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) ->
         let latest_possible = cites.iter().map(|&c| latest_visit(c)).max().unwrap_or(done_at);
         match latest {
             Some((prev, prev_at, prev_earliest)) if latest_possible < prev_earliest => {
+                let frames = std::mem::take(&mut check.frames);
                 *check = ExpectationCheck::unsure(
                     &item.text,
-                    format!("shown done (#{done_at}) before step {prev} (#{prev_at}), which comes first"),
+                    format!(
+                        "shown done (#{done_at}) before step {prev} (#{prev_at}), which comes first (reviewer said: {})",
+                        check.evidence
+                    ),
                 )
                 .with_kind(item.kind.name());
+                check.frames = frames;
             }
             _ => latest = Some((n, done_at, earliest_in_order(cites).unwrap_or(done_at))),
         }
@@ -631,7 +643,8 @@ mod tests {
         // Without a revisit the order still counts.
         let img = ReviewImage::described(labels);
         let v = parse_verdicts("pass 1 #3,#2 \"lobby, then the shop\"", &checks[3..], &img);
-        assert!(!v[0].passed() && v[0].evidence.contains("out of time order"), "{v:#?}");
+        assert!(!v[0].passed() && v[0].evidence.contains("out of time order: #3, #2 (reviewer said: lobby, then the shop)"), "{v:#?}");
+        assert_eq!(v[0].frames.len(), 2, "the reviewer's citations are kept: {v:#?}");
         let v = parse_verdicts("pass 1 #1 \"test02 typed\"\npass 2 #4 \"lobby\"\npass 3 #3 \"training\"", &checks[..3], &img);
         assert!(!v[2].passed() && v[2].evidence.contains("before step 1"), "{v:#?}");
     }
