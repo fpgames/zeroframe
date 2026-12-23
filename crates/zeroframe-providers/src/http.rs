@@ -85,11 +85,19 @@ impl VisionProvider for OpenAiCompatProvider {
             ]
         });
 
-        // Verified Bailian/Qwen optimization: disable chain-of-thought thinking tokens for low TTFT.
+        // Verified low-TTFT optimizations: disable hidden chain-of-thought thinking tokens on
+        // Bailian/Qwen (`enable_thinking: false`) and Gemini Flash (`reasoning_effort: "none"`).
         if self.resolved.disable_thinking
             && let Some(obj) = payload.as_object_mut()
         {
-            obj.insert("enable_thinking".into(), Value::Bool(false));
+            if self.resolved.id == "gemini" {
+                let model_lc = self.resolved.model.to_ascii_lowercase();
+                if !model_lc.contains("pro") {
+                    obj.insert("reasoning_effort".into(), Value::String("none".into()));
+                }
+            } else {
+                obj.insert("enable_thinking".into(), Value::Bool(false));
+            }
         }
 
         let mut builder = self.client.post(&url).json(&payload);

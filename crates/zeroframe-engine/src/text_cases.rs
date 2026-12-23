@@ -44,6 +44,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
     }
 
     let mut suite_name = fallback_name.to_string();
+    let mut saw_suite_title = false;
     let mut suite_window: Option<String> = None;
     let mut suite_model: Option<String> = None;
     let mut suite_retries: u32 = 0;
@@ -87,15 +88,18 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
             continue;
         }
 
-        // Top-level `# Title` (only before any case or as suite header)
+        // Top-level `# Title` (only keep the first H1; treat subsequent `# ...` header lines as comments)
         if let Some(h1) = line.strip_prefix("# ")
             && !line.starts_with("##")
             && cases.is_empty()
             && current.is_none()
         {
-            let title = h1.trim();
-            if !title.is_empty() {
-                suite_name = title.to_string();
+            if !saw_suite_title {
+                let title = h1.trim();
+                if !title.is_empty() {
+                    suite_name = title.to_string();
+                    saw_suite_title = true;
+                }
             }
             continue;
         }
@@ -343,7 +347,7 @@ pub fn format_blackbox_case_prompt(
             out.push_str(&format!("- {}\n", exp.trim()));
         }
         out.push_str(
-            "\nEmit `checkpoint \"verified\"` then `done \"<summary>\"` only when all expected outcomes hold; if any expectation fails, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
+            "\nRules: Execute EVERY numbered step in order. Never claim a step happened without emitting its action line first, and never emit `done` in the same turn as an unverified final step — observe the resulting screen first. Emit `checkpoint \"verified\"` then `done \"<summary>\"` only after all steps and expected outcomes are visually confirmed; if any expectation fails, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
         );
     }
     out

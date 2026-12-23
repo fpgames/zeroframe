@@ -249,7 +249,7 @@ pub const SPECS: &[ProviderSpec] = &[
         env_key: "GEMINI_API_KEY",
         default_model: "gemini-2.5-flash",
         coord_space: CoordSpace::Norm1000,
-        disable_thinking: false,
+        disable_thinking: true,
     },
     ProviderSpec {
         id: "openrouter",

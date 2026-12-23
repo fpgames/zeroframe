@@ -216,8 +216,33 @@ int zf_sck_is_hot_active(void) {
 int zf_sck_focus_pid(uint32_t pid) {
     @autoreleasepool {
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
-        if (!app) return 0;
-        return [app activateWithOptions:NSApplicationActivateIgnoringOtherApps] ? 1 : 0;
+        BOOL ok = NO;
+        if (app) {
+            ok = [app activateWithOptions:(NSApplicationActivateIgnoringOtherApps | NSApplicationActivateAllWindows)];
+        }
+        if (AXIsProcessTrusted()) {
+            AXUIElementRef axApp = AXUIElementCreateApplication((pid_t)pid);
+            if (axApp) {
+                AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute, kCFBooleanTrue);
+                CFTypeRef mainWin = NULL;
+                if (AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute, &mainWin) == kAXErrorSuccess && mainWin) {
+                    AXUIElementPerformAction((AXUIElementRef)mainWin, kAXRaiseAction);
+                    CFRelease(mainWin);
+                } else {
+                    CFTypeRef wins = NULL;
+                    if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &wins) == kAXErrorSuccess && wins) {
+                        if (CFGetTypeID(wins) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)wins) > 0) {
+                            AXUIElementRef w0 = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)wins, 0);
+                            AXUIElementPerformAction(w0, kAXRaiseAction);
+                        }
+                        CFRelease(wins);
+                    }
+                }
+                CFRelease(axApp);
+                ok = YES;
+            }
+        }
+        return ok ? 1 : 0;
     }
 }
 
