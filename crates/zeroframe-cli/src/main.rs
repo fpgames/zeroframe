@@ -8,7 +8,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use zeroframe_core::{
     CaptureTarget, CoordSpace, ExecutionMode, FrameGate, LumaGrid, Point, TestReport,
-    TestTraceRecorder, TraceEvent, WaitBudget,
+    TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget,
 };
 use zeroframe_dsl::{StreamingActionParser, parse_script};
 use zeroframe_engine::{
@@ -107,10 +107,13 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Run a multi-case YAML black-box QA test suite with HTML visual timeline & JUnit XML reports
+    /// Run a YAML, Markdown (.md), or plain-text (.txt) black-box QA test suite with HTML timeline & JUnit XML reports
     Suite {
-        /// Path to YAML test suite file (see examples/game-qa-suite.yaml)
-        file: PathBuf,
+        /// Path to YAML (.yaml/.yml) or plain-text/Markdown (.md/.txt) test suite file
+        file: Option<PathBuf>,
+        /// Inline plain-text or Markdown black-box test case specification (alternative to FILE)
+        #[arg(long)]
+        text: Option<String>,
         #[arg(long)]
         window: Option<String>,
         #[arg(long)]
@@ -453,6 +456,7 @@ async fn main() -> Result<()> {
                     anomalies: res.failed_reason.iter().cloned().collect(),
                     summary: summary.clone(),
                     trace_dir: Some(rec.dir().display().to_string()),
+                    token_usage: TokenUsage::default(),
                 };
                 let _ = rec.record(&TraceEvent::SessionEnd {
                     timestamp: TestTraceRecorder::now_iso(),
@@ -469,6 +473,7 @@ async fn main() -> Result<()> {
         }
         Command::Suite {
             file,
+            text,
             window,
             model,
             trace_dir,
@@ -477,11 +482,22 @@ async fn main() -> Result<()> {
             fail_fast,
             dry_run,
         } => {
-            let spec = TestSuiteSpec::from_file(&file)?;
-            let base_dir = file
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
+            let (spec, base_dir) = if let Some(inline) = text {
+                (
+                    TestSuiteSpec::from_text_cases(&inline, "Inline Text QA Suite")?,
+                    PathBuf::from("."),
+                )
+            } else if let Some(path) = file {
+                let s = TestSuiteSpec::from_file_auto(&path)?;
+                let dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                (s, dir)
+            } else {
+                anyhow::bail!("provide a suite file path (.yaml/.md/.txt) or `--text \"...\"`");
+            };
             let output_dir = trace_dir
                 .or_else(|| cfg.trace_dir.clone().map(PathBuf::from))
                 .or_else(|| Some(PathBuf::from("runs")));
@@ -502,7 +518,7 @@ async fn main() -> Result<()> {
                 provider_override: None,
             };
             let stop = Arc::new(AtomicBool::new(false));
-            let report = runner.run(&spec, base_dir, opts, stop).await?;
+            let report = runner.run(&spec, &base_dir, opts, stop).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.passed {
                 anyhow::bail!(

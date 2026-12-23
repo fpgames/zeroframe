@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroframe_core::{
     AnomalyKind, CaptureTarget, CoordSpace, CursorSpeed, ExecutionMode, SuiteCaseReport,
-    SuiteReport, TestReport, TestTraceRecorder, TraceEvent, WaitBudget, render_suite_html,
-    render_suite_junit_xml,
+    SuiteReport, TestReport, TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget,
+    render_suite_html, render_suite_junit_xml,
 };
 use zeroframe_dsl::{Action, parse_script};
 use zeroframe_platform::DesktopPlatform;
@@ -128,6 +128,12 @@ pub struct SuiteCaseSpec {
     pub script_file: Option<PathBuf>,
     #[serde(default)]
     pub task: Option<String>,
+    /// Natural-language black-box steps (alternative to raw `script` or one-line `task`).
+    #[serde(default)]
+    pub steps: Vec<String>,
+    /// Natural-language visual expectations to verify before marking the case passed.
+    #[serde(default)]
+    pub expected: Vec<String>,
     #[serde(default)]
     pub expect: CaseExpectations,
 }
@@ -137,11 +143,42 @@ impl SuiteCaseSpec {
         if let Some(k) = self.kind {
             return k;
         }
-        if self.task.is_some() && self.script.is_none() && self.script_file.is_none() {
+        if (self.task.is_some() || !self.steps.is_empty())
+            && self.script.is_none()
+            && self.script_file.is_none()
+        {
             SuiteCaseKind::Ai
         } else {
             SuiteCaseKind::Dsl
         }
+    }
+
+    /// Build the AI black-box prompt from either `task` or natural-language `steps` + `expected`.
+    pub fn compile_ai_task(&self) -> Result<String> {
+        if let Some(ref task) = self.task
+            && !task.trim().is_empty()
+        {
+            if self.expected.is_empty() {
+                return Ok(task.clone());
+            }
+            let mut full = task.clone();
+            full.push_str("\n\nExpected outcomes to verify visually:\n");
+            for e in &self.expected {
+                full.push_str(&format!("- {}\n", e.trim()));
+            }
+            return Ok(full);
+        }
+        if !self.steps.is_empty() || !self.expected.is_empty() {
+            return Ok(crate::text_cases::format_blackbox_case_prompt(
+                &self.name,
+                &self.steps,
+                &self.expected,
+            ));
+        }
+        bail!(
+            "AI case `{}` requires `task` or natural-language `steps`",
+            self.name
+        )
     }
 }
 
@@ -186,10 +223,37 @@ impl TestSuiteSpec {
     }
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_file_auto(path)
+    }
+
+    /// Parse a plain-text or Markdown black-box QA test document into a `TestSuiteSpec`.
+    pub fn from_text_cases(raw: &str, name: &str) -> Result<Self> {
+        crate::text_cases::parse_text_suite(raw, name)
+    }
+
+    /// Auto-detect and load `.yaml`/`.yml` suites OR `.md`/`.txt` plain-text black-box QA cases.
+    pub fn from_file_auto(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read suite file {}", path.display()))?;
-        Self::from_yaml_str(&raw)
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let fallback_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Text QA Suite");
+
+        if matches!(ext.as_str(), "md" | "markdown" | "txt") {
+            return Self::from_text_cases(&raw, fallback_name);
+        }
+        if matches!(ext.as_str(), "yaml" | "yml") {
+            return Self::from_yaml_str(&raw);
+        }
+        // Unknown extension: try YAML first, fall back to plain-text / Markdown parser.
+        Self::from_yaml_str(&raw).or_else(|_| Self::from_text_cases(&raw, fallback_name))
     }
 }
 
@@ -345,6 +409,7 @@ impl SuiteRunner {
                 anomalies: vec!["Case aborted before execution".into()],
                 summary: "Aborted".into(),
                 trace_dir: None,
+                token_usage: TokenUsage::default(),
             });
             let passed = report.passed;
             case_reports.push(SuiteCaseReport {
@@ -368,6 +433,10 @@ impl SuiteRunner {
         let total_cases = case_reports.len();
         let failed_cases = total_cases.saturating_sub(passed_cases);
         let suite_passed = failed_cases == 0 && total_cases == spec.cases.len();
+        let mut total_tokens = TokenUsage::default();
+        for c in &case_reports {
+            total_tokens.merge(&c.report.token_usage);
+        }
 
         let mut suite_report = SuiteReport {
             suite_id,
@@ -382,6 +451,7 @@ impl SuiteRunner {
             output_dir: output_dir.as_ref().map(|d| d.display().to_string()),
             html_report: None,
             junit_xml: None,
+            token_usage: total_tokens,
         };
 
         // Write HTML visual timeline report & JUnit XML report.
@@ -745,6 +815,7 @@ impl SuiteRunner {
             anomalies,
             summary: summary.clone(),
             trace_dir: trace.as_ref().map(|t| t.dir().display().to_string()),
+            token_usage: TokenUsage::default(),
         };
 
         if let Some(ref mut rec) = trace {
@@ -776,11 +847,7 @@ impl SuiteRunner {
         opts: &SuiteRunOptions,
         stop: &Arc<AtomicBool>,
     ) -> Result<TestReport> {
-        let task = case
-            .task
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("AI case `{}` requires `task`", case.name))?
-            .clone();
+        let task = case.compile_ai_task()?;
 
         // Run before_each hook if present before autonomous agent starts.
         if !before_actions.is_empty() {

@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use zeroframe_core::{
-    AnomalyKind, CaptureTarget, CursorSpeed, ExecutionMode, WaitBudget, TestReport,
-    TestTraceRecorder, TraceEvent,
+    AnomalyKind, CaptureTarget, CursorSpeed, ExecutionMode, TestReport, TestTraceRecorder,
+    TokenUsage, TraceEvent, WaitBudget,
 };
 use zeroframe_dsl::StreamingActionParser;
 use zeroframe_platform::DesktopPlatform;
@@ -87,6 +87,7 @@ impl AgentRunner {
         let mut checkpoints: Vec<String> = Vec::new();
         let mut anomalies: Vec<String> = Vec::new();
         let mut total_actions = 0u32;
+        let mut token_usage = TokenUsage::default();
         let mut bound_pid: Option<u32> = None;
         let mut unchanged_streak = 0u32;
         let mut passed = false;
@@ -188,9 +189,10 @@ impl AgentRunner {
                 mapping: frame.mapping,
             };
 
+            let user_prompt = build_user_prompt(&opts.task, step, &frame, &history);
             let req = VisionRequest {
                 system: system.clone(),
-                user: build_user_prompt(&opts.task, step, &frame, &history),
+                user: user_prompt.clone(),
                 jpeg: Some(frame.jpeg.clone()),
                 max_tokens: 400,
                 temperature: 0.1,
@@ -219,6 +221,7 @@ impl AgentRunner {
             let mut credit = WaitBudget::zero();
             let mut got_first_token = false;
             let mut step_actions = 0u32;
+            let mut step_output = String::new();
             let mut finished_run = false;
 
             while let Some(chunk) = stream.next().await {
@@ -232,6 +235,7 @@ impl AgentRunner {
                         break;
                     }
                 };
+                step_output.push_str(&delta);
                 if !got_first_token {
                     got_first_token = true;
                     credit = WaitBudget::from_since(req_started);
@@ -249,6 +253,7 @@ impl AgentRunner {
                         trace.as_mut(),
                     )
                     .await;
+                    token_usage.wait_saved_ms += outcome.wait_saved_ms;
                     history.push(outcome.dsl.clone());
                     match action {
                         zeroframe_dsl::Action::Checkpoint { label } => checkpoints.push(label),
@@ -287,6 +292,7 @@ impl AgentRunner {
                         trace.as_mut(),
                     )
                     .await;
+                    token_usage.wait_saved_ms += outcome.wait_saved_ms;
                     history.push(outcome.dsl.clone());
                     match action {
                         zeroframe_dsl::Action::Checkpoint { label } => checkpoints.push(label),
@@ -307,6 +313,15 @@ impl AgentRunner {
                     }
                 }
             }
+
+            token_usage.record_turn(
+                &system,
+                &user_prompt,
+                frame.width,
+                frame.height,
+                frame.jpeg.len(),
+                &step_output,
+            );
 
             if finished_run {
                 break;
@@ -343,6 +358,7 @@ impl AgentRunner {
             anomalies,
             summary: summary.clone(),
             trace_dir,
+            token_usage,
         };
 
         if let Some(ref mut rec) = trace {

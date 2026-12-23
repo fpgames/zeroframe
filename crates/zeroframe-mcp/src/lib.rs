@@ -197,13 +197,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_suite",
-            "description": "Run a multi-case YAML black-box QA test suite and generate standalone HTML visual timeline + CI JUnit XML reports.",
+            "description": "Run a multi-case YAML (.yaml), Markdown (.md), or plain-text (.txt / inline `text_cases`) black-box QA test suite on a game/app window and generate standalone HTML visual timeline, JUnit XML, and TokenUsage metrics.",
             "inputSchema": {
                 "type": "object",
-                "required": ["suite_path"],
                 "properties": {
-                    "suite_path": { "type": "string", "description": "Path to a ZeroFrame YAML test suite file." },
-                    "window_title": { "type": "string", "description": "Optional target window title override." },
+                    "suite_path": { "type": "string", "description": "Path to a ZeroFrame YAML (.yaml/.yml), Markdown (.md), or plain-text (.txt) test suite file." },
+                    "text_cases": { "type": "string", "description": "Inline plain-text or Markdown natural-language black-box test cases (alternative to `suite_path`)." },
+                    "window_title": { "type": "string", "description": "Optional target game/app window title override." },
+                    "model": { "type": "string", "description": "Optional vision provider:model override for natural-language AI cases." },
                     "trace_dir": { "type": "string", "description": "Optional output directory for trace, suite-report.html, and junit.xml." },
                     "dry_run": { "type": "boolean", "default": false },
                     "fail_fast": { "type": "boolean", "default": false }
@@ -671,18 +672,32 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             }
         }
         "desktop_suite" => {
-            let suite_path = args
-                .get("suite_path")
-                .and_then(Value::as_str)
-                .ok_or("missing `suite_path`")?;
-            let path = PathBuf::from(suite_path);
-            let spec = TestSuiteSpec::from_file(&path).map_err(|e| e.to_string())?;
-            let base_dir = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
+            let (spec, base_dir) = if let Some(text) = args.get("text_cases").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                (
+                    TestSuiteSpec::from_text_cases(text, "MCP Text QA Suite")
+                        .map_err(|e| e.to_string())?,
+                    PathBuf::from("."),
+                )
+            } else if let Some(suite_path) = args.get("suite_path").and_then(Value::as_str) {
+                let path = PathBuf::from(suite_path);
+                let s = TestSuiteSpec::from_file_auto(&path).map_err(|e| e.to_string())?;
+                let dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                (s, dir)
+            } else {
+                return Err("missing `suite_path` or `text_cases`".into());
+            };
             let window_override = args
                 .get("window_title")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let model_override = args
+                .get("model")
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let dry_run = args
@@ -710,10 +725,10 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             let report = runner
                 .run(
                     &spec,
-                    base_dir,
+                    &base_dir,
                     SuiteRunOptions {
                         window_override,
-                        model_override: None,
+                        model_override,
                         mode_override,
                         fail_fast_override: fail_fast,
                         output_dir: trace_dir,

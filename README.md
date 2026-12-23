@@ -32,7 +32,7 @@ ZeroFrame solves this from the OS layer up:
   - **macOS**: Public CoreGraphics HID injection with `localEventsSuppressionInterval = 0.0` (eliminating macOS's default 250 ms post-warp stall), 0.25 ms Unicode typing, critically damped cursor easing, and 3D relative mouse deltas.
   - **Windows**: `PerMonitorAwareV2` DPI handling, **hardware ScanCode (`KEYEVENTF_SCANCODE`) `SendInput`** compatible with DirectInput/RawInput/Unity/Unreal games, and pure relative `MOUSEEVENTF_MOVE` 3D aiming.
 - **Window-Scoped & Resolution-Independent**: Lock onto any game window by title, `window_id`, or `pid` (even occluded windows on macOS) and operate in normalized `0..1000` window coordinates across Retina / High-DPI displays.
-- **Built-in Black-Box QA Suites & Visual Reports**: Multi-case YAML suites (`zeroframe suite`) with `before_each` hooks, mixed DSL & AI autonomous cases, retries, declarative assertions, automatic **crash detection** (PID liveness) and **freeze detection** (consecutive zero-diff tracking), single-file **HTML visual timeline reports** (inline base64 keyframes), and CI-ready **JUnit XML** export.
+- **Plain-Text / Markdown & YAML Black-Box QA Suites + Token Reports**: Write natural-language black-box test cases directly in `.md` / `.txt` ([examples/game-qa-cases.md](examples/game-qa-cases.md)), pass inline `--text`, or author multi-case YAML suites (`zeroframe suite`) with `before_each` hooks, mixed DSL & AI cases, retries, declarative assertions, automatic **crash detection** (PID liveness) and **freeze detection**, built-in **`TokenUsage` accounting**, single-file **HTML visual timeline reports** (inline base64 keyframes + token KPIs), and CI-ready **JUnit XML** export.
 - **On-Demand UI Inspection (`inspect_ui`)**: Opt-in macOS `AXUIElement` and Windows `UIAutomation` queries (`zeroframe inspect` / MCP `desktop_inspect`) that incur **0 ms overhead** on regular GPU game frames.
 - **Streaming Plain-Text Action DSL & Native Realtime Channels**: Executes each action line the instant `\n` arrives from a streaming LLM or persistent realtime WebSocket (`zeroframe realtime` supporting **OpenAI Realtime**, **Gemini Live**, **Doubao Seed-Realtime**, and **Qwen-Omni-Realtime**), with RTT-compensated `WaitBudget` and adaptive `wait_change` / `wait_stable` screen settling.
 - **Zero-API-Key Friendly**: Plug directly into external AI agents via MCP, reuse your existing paid CLI subscriptions (`claude`, `codex`, `gemini`), run local vision models (`ollama`, `lmstudio`), or switch across **21+ domestic & overseas API providers** with a single flag.
@@ -43,13 +43,14 @@ ZeroFrame solves this from the OS layer up:
 
 Run `zeroframe bench` on your own machine to verify live numbers. Measured on Apple Silicon macOS (release build, 5.9 MB single binary) — see [docs/comparison.md](docs/comparison.md) for the full same-machine comparison against Computer Use (`cua-driver 0.73.7`) and OpenAI Skydive:
 
-| Operation | Measured Latency |
+| Operation | Measured Latency / Metric |
 |---|---:|
 | Pure-Canvas game window (`1000×600`) warm MCP `desktop_observe` | **1.45 ms** p50 / **3.35 ms** p95 (**51×** faster than per-call CUA PNG+AX) |
 | Full display ScreenCaptureKit warm grab (`1252×938` JPEG + 256×160 luma) | **2.24 ms** p50 / **2.59 ms** p95 |
 | Live Safari window (`1324×940`) warm MCP `desktop_observe` | **3.36 ms** p50 (**22×** faster than `cua-driver` 73.88 ms on the same window) |
-| 256×160 luma dirty-rect diff | **12.40 µs** / frame |
-| Streaming DSL parser | **0.20 µs** / action |
+| 10-round live pure-Canvas stability (click, loading settle, `hold w+shift`, 3D `aim`, CJK) | **10/10 (100%)** · **`0.0 px`** click error · **1,128 ms** p50 (47 ms spread) |
+| Measured 9-action AI Markdown black-box case token usage (`1000×600`) | **4,433 tokens** (3 turns, `42.4 KB` JPEG, **7×–11× fewer** than classic HTTP CUA; **0 tokens** for DSL replay) |
+| 256×160 luma dirty-rect diff / Streaming DSL parser | **12.40 µs** / frame · **0.20 µs** / action |
 
 ---
 
@@ -258,10 +259,21 @@ crates/
 
 See [docs/architecture.md](docs/architecture.md) for architecture diagrams and design details.
 
-### Run Multi-Case YAML QA Suites & Realtime Sessions
+### Run Plain-Text / Markdown & YAML QA Suites + Realtime Sessions
 
 ```bash
-# Run a multi-case YAML black-box QA suite with HTML visual timeline & JUnit XML reports
+# Run natural-language Markdown / plain-text (.md / .txt) black-box QA cases directly against a game window
+zeroframe suite examples/game-qa-cases.md --window "MyGame" --model qwen:qwen3-vl-plus --trace-dir runs/qa
+
+# Or pass inline plain-text black-box test cases without creating a file
+zeroframe suite --window "MyGame" --model doubao:doubao-seed-2-2-turbo --text "
+## Smoke Test
+1. Click PLAY and wait for the lobby to finish loading
+2. Hold W+Shift for 1.5s, aim camera right, and press Space
+Expected: Character moves and jumps with no crash or freeze
+"
+
+# Run a deterministic/hybrid YAML black-box QA suite with HTML visual timeline, Token KPIs & JUnit XML
 zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/qa --junit runs/junit.xml
 
 # Run a native low-latency realtime multimodal session

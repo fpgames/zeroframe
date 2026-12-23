@@ -128,6 +128,31 @@ cases:
     assert_eq!(suite_json["passed"], true);
     assert!(std::path::Path::new(suite_json["html_report"].as_str().unwrap()).exists());
     assert!(std::path::Path::new(suite_json["junit_xml"].as_str().unwrap()).exists());
+
+    // Run inline Markdown/plain-text black-box cases via MCP `desktop_suite(text_cases=...)`
+    let md_resp = handle_rpc(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_suite",
+                "arguments": {
+                    "text_cases": "# Inline MD Suite\n窗口: DemoGame\n## 用例1：快捷菜单检查\n```dsl\nclick 500 500\ncheckpoint \"inline_md_ok\"\ndone \"ok\"\n```",
+                    "trace_dir": tmp.join("md-out").to_string_lossy()
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(md_resp["result"].get("isError").is_none());
+    let md_json: Value =
+        serde_json::from_str(md_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(md_json["passed"], true);
+    assert_eq!(md_json["name"], "Inline MD Suite");
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

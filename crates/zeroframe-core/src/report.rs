@@ -8,7 +8,7 @@ use std::path::Path;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::trace::{TestReport, TraceEvent};
+use crate::trace::{TestReport, TokenUsage, TraceEvent};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuiteCaseReport {
@@ -34,6 +34,8 @@ pub struct SuiteReport {
     pub output_dir: Option<String>,
     pub html_report: Option<String>,
     pub junit_xml: Option<String>,
+    #[serde(default)]
+    pub token_usage: TokenUsage,
 }
 
 /// Read all recorded `TraceEvent` entries from `<trace_dir>/trace.jsonl`.
@@ -80,8 +82,9 @@ pub fn render_run_html(
 </header>
 <section class="kpis">
   <div class="kpi"><span class="k">Duration</span><span class="v">{} ms</span></div>
-  <div class="kpi"><span class="k">Steps</span><span class="v">{}</span></div>
+  <div class="kpi"><span class="k">Steps / Turns</span><span class="v">{} / {}</span></div>
   <div class="kpi"><span class="k">Actions</span><span class="v">{}</span></div>
+  <div class="kpi"><span class="k">Tokens (In/Img/Out)</span><span class="v">{}</span><span class="meta">{}/{}/{}</span></div>
   <div class="kpi"><span class="k">Checkpoints</span><span class="v">{}</span></div>
   <div class="kpi"><span class="k">Anomalies</span><span class="v {}">{}</span></div>
 </section>"#,
@@ -90,7 +93,12 @@ pub fn render_run_html(
         html_escape(&report.summary),
         report.total_ms,
         report.total_steps,
+        report.token_usage.llm_turns,
         report.total_actions,
+        report.token_usage.total_tokens,
+        report.token_usage.input_text_tokens,
+        report.token_usage.input_image_tokens,
+        report.token_usage.output_tokens,
         report.checkpoints.len(),
         if report.anomalies.is_empty() { "" } else { "danger" },
         report.anomalies.len(),
@@ -132,6 +140,7 @@ pub fn render_suite_html(suite: &SuiteReport) -> String {
   <div class="kpi"><span class="k">Passed</span><span class="v ok">{}</span></div>
   <div class="kpi"><span class="k">Failed</span><span class="v {}">{}</span></div>
   <div class="kpi"><span class="k">Total Duration</span><span class="v">{} ms</span></div>
+  <div class="kpi"><span class="k">Total Tokens</span><span class="v">{}</span><span class="meta">{} turns · {}/{}/{} · {} KB img</span></div>
 </section>"#,
         html_escape(&suite.name),
         html_escape(&suite.suite_id),
@@ -141,6 +150,12 @@ pub fn render_suite_html(suite: &SuiteReport) -> String {
         if suite.failed_cases > 0 { "danger" } else { "" },
         suite.failed_cases,
         suite.total_ms,
+        suite.token_usage.total_tokens,
+        suite.token_usage.llm_turns,
+        suite.token_usage.input_text_tokens,
+        suite.token_usage.input_image_tokens,
+        suite.token_usage.output_tokens,
+        suite.token_usage.image_bytes_sent / 1024,
     );
 
     body.push_str(r#"<section class="card"><h2>Test Cases</h2><div class="cases">"#);
@@ -588,6 +603,7 @@ mod tests {
             anomalies: vec!["GameFreeze detected".into()],
             summary: "FAIL: frozen on loading".into(),
             trace_dir: None,
+            token_usage: TokenUsage::default(),
         };
         let events = vec![
             TraceEvent::Observe {

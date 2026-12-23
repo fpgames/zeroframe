@@ -12,7 +12,7 @@ pub use report::{
     render_suite_html, render_suite_junit_xml,
 };
 pub use timing::{CursorSpeed, WaitBudget, cursor_ease, plan_cursor_path};
-pub use trace::{AnomalyKind, TestReport, TestTraceRecorder, TraceEvent};
+pub use trace::{AnomalyKind, TestReport, TestTraceRecorder, TokenUsage, TraceEvent};
 pub use types::{
     CaptureTarget, CapturedFrame, DisplayInfo, ExecutionMode, KeyModifier, MouseButton,
     PlatformCapabilities, TargetWindow, UiElement,

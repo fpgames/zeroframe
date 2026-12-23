@@ -32,7 +32,7 @@ ZeroFrame 从操作系统底层重新设计整条「看屏 → 决策 → 操控
   - **macOS**：基于 Apple 公开 CoreGraphics API，设置 `localEventsSuppressionInterval = 0.0` 消除系统默认 250 ms 鼠标跳转静默期，支持 0.25 ms 极速 Unicode/中文键入、临界阻尼平滑移动与 3D 相对鼠标增量。
   - **Windows**：开启 `PerMonitorAwareV2` 高分屏感知，通过 **硬件 ScanCode (`KEYEVENTF_SCANCODE`) `SendInput`** 确保 DirectInput / RawInput / Unity / Unreal 游戏稳定接收按键，并支持纯相对 `MOUSEEVENTF_MOVE` 3D 视角控制。
 - **窗口级隔离与分辨率无关坐标**：按标题 / `window_id` / `pid` 绑定目标游戏窗口，默认采用 `0..1000` 窗口归一化坐标，无惧 Retina 2x、Windows 150% DPI 或窗口尺寸变化。
-- **黑盒 QA 测试套件与可视化报告**：支持 YAML 多用例测试套件（`zeroframe suite`，含 `before_each`、DSL/AI 混合用例、失败重试、断言校验、崩溃/冻帧自动判失败），自动生成单文件 **HTML 可视化时间线报告**（内嵌关键帧截图）和 CI 友好的 **JUnit XML**。
+- **纯文本 / Markdown & YAML 黑盒 QA 套件 + Token 统计报表**：直接用中文/英文自然语言编写 `.md` / `.txt` 黑盒测试用例（[examples/game-qa-cases.md](examples/game-qa-cases.md)），或使用 `--text` 内联文本、YAML 多用例套件（`zeroframe suite`，含 `before_each`、DSL/AI 混合用例、失败重试、断言校验、崩溃/冻帧自动判失败），自动统计 **`TokenUsage`**（文本/视觉/输出 Token 与图像流量），生成单文件 **HTML 可视化时间线报告**与 CI 友好的 **JUnit XML**。
 - **按需无障碍检查（`inspect_ui`）**：提供按需触发的 macOS `AXUIElement` 与 Windows `UIAutomation` 查询（`zeroframe inspect` / MCP `desktop_inspect`），常规游戏抓帧零开销。
 - **流式动作 DSL + 原生实时多模态通道**：大模型边流式输出边逐行执行，配合 `WaitBudget` 抵扣推理耗时，并内置 `zeroframe-realtime` 原生实时 WebSocket/WebRTC 通道（兼容 **OpenAI Realtime**、**Gemini Live**、**豆包 Seed-Realtime**、**阿里 Qwen-Omni-Realtime**）。
 - **免 API Key 即可上手 + 兼容国内外 21+ 主流模型**：支持 MCP 零 Key 直连、个人订阅 CLI 复用（`claude` / `codex` / `gemini`）、本地 Ollama，以及火山方舟豆包、阿里百炼通义千问、智谱、Kimi、DeepSeek、OpenAI、Anthropic、Gemini 等一键切换。
@@ -43,13 +43,14 @@ ZeroFrame 从操作系统底层重新设计整条「看屏 → 决策 → 操控
 
 可随时运行 `zeroframe bench` 复测。以下为 Apple Silicon macOS（Release 5.9 MB 单二进制）实测结果，完整对比（含同机 `cua-driver 0.73.7` Computer Use 与 OpenAI Skydive 分析）见 [docs/comparison.md](docs/comparison.md)：
 
-| 指标 | 实测耗时 |
+| 指标 | 实测耗时 / 数据 |
 |---|---:|
 | 原生纯画布游戏窗口（1000×600）热流 MCP `desktop_observe` | **1.45 ms** (p50) / **3.35 ms** (p95)（较单次 CUA PNG+AX 快 **51×**） |
 | 全屏 ScreenCaptureKit 热流取帧（1252×938 JPEG + 256×160 亮度网格） | **2.24 ms** (p50) / **2.59 ms** (p95) |
 | 同机 Safari 窗口（1324×940）热流 MCP `desktop_observe` | **3.36 ms** (p50)（同窗口 `cua-driver` 为 73.88 ms，快 **22×**） |
-| 256×160 Luma 脏区变化比对 | **12.40 µs** / 帧 |
-| 流式 DSL 动作行解析 | **0.20 µs** / 条 |
+| 原生纯画布 10 轮连续实测稳定性（点击/加载判稳/疾跑组合键/3D转视角/中文） | **10/10 (100%)** · **`0.0 px`** 点击误差 · **1,128 ms** p50（波动仅 47 ms） |
+| 9 动作 Markdown 黑盒用例 AI 实测 Token 消耗（1000×600） | **4,433 tokens**（3 轮，`42.4 KB` JPEG，较传统 HTTP CUA 省 **7×–11×**；DSL 回放 **0 token**） |
+| 256×160 Luma 脏区变化比对 / 流式 DSL 解析 | **12.40 µs** / 帧 · **0.20 µs** / 条 |
 
 ---
 
@@ -246,10 +247,21 @@ typing_interval_us = 250
 
 ---
 
-### 5. YAML 多用例测试套件与原生 Realtime 通道
+### 5. 纯文本 / Markdown & YAML 黑盒测试套件与原生 Realtime 通道
 
 ```bash
-# 运行多用例 YAML 游戏黑盒 QA 套件，自动产出单文件 HTML 可视化时间线与 JUnit XML
+# 直接运行中文/英文自然语言编写的 Markdown / 纯文本（.md / .txt）黑盒测试用例，由 AI 驱动指定游戏窗口
+zeroframe suite examples/game-qa-cases.md --window "MyGame" --model qwen:qwen3-vl-plus --trace-dir runs/qa
+
+# 或直接通过 --text 传入内联纯文本黑盒用例（也支持通过 MCP 的 desktop_suite(text_cases=...) 调用）
+zeroframe suite --window "MyGame" --model doubao:doubao-seed-2-2-turbo --text "
+## 登录与商城冒烟
+1. 点击开始游戏按钮并等待加载进度条完全结束
+2. 打开商城弹窗检查渲染正常后按 ESC 返回大厅
+预期：大厅与商城均正常渲染，无闪退或冻帧
+"
+
+# 运行确定性 / 混合型 YAML 游戏黑盒 QA 套件，自动产出单文件 HTML 可视化时间线（含 Token KPI）与 JUnit XML
 zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/qa --junit runs/junit.xml
 
 # 使用原生实时多模态通道驱动极速闭环（支持豆包 / 通义千问 / Gemini Live / OpenAI Realtime）

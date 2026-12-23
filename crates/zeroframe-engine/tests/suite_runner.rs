@@ -209,3 +209,81 @@ cases:
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn plain_text_markdown_blackbox_cases_drive_ai_and_report_token_usage() {
+    let md = r#"
+# 游戏黑盒纯文本测试用例
+窗口: DemoGame
+最大步数: 5
+
+## 用例1：主界面点击开始并校验大厅
+1. 点击画面中央的「开始游戏」按钮
+2. 等待加载动画结束
+预期：大厅界面成功渲染
+
+## 用例2：疾跑与镜头旋转
+1. 按住 W+Shift 疾跑
+2. 向右旋转视角并跳跃
+预期：画面流畅无卡死
+"#;
+    let spec = TestSuiteSpec::from_text_cases(md, "Fallback").expect("parse markdown cases");
+    assert_eq!(spec.cases.len(), 2);
+
+    struct PromptCheckingProvider;
+    #[async_trait]
+    impl VisionProvider for PromptCheckingProvider {
+        fn id(&self) -> &str { "mock-text-qa" }
+        fn model(&self) -> &str { "mock-vlm" }
+        fn coord_space(&self) -> CoordSpace { CoordSpace::Norm1000 }
+        fn auth_mode(&self) -> AuthMode { AuthMode::Local }
+        async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
+            // Confirm natural-language Chinese steps and expectations reached the model prompt.
+            assert!(
+                req.user.contains("开始游戏") || req.user.contains("W+Shift"),
+                "unexpected prompt: {}",
+                req.user
+            );
+            assert!(req.user.contains("Expected outcomes"));
+            let out = "click 500 500\nhold w+shift 20\ncheckpoint \"verified\"\ndone \"Black-box case verified\"\n";
+            Ok(Box::pin(stream::iter(vec![Ok(out.to_string())])))
+        }
+    }
+
+    let platform = Arc::new(MockPlatform::new());
+    let runner = SuiteRunner::new(platform);
+    let tmp = std::env::temp_dir().join(format!("zf-md-suite-{}", uuid::Uuid::new_v4()));
+
+    let report = runner
+        .run(
+            &spec,
+            Path::new("."),
+            SuiteRunOptions {
+                output_dir: Some(tmp.clone()),
+                provider_override: Some(Arc::new(PromptCheckingProvider)),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("run markdown suite");
+
+    assert!(report.passed, "expected pass: {report:#?}");
+    assert_eq!(report.passed_cases, 2);
+    assert_eq!(report.token_usage.llm_turns, 2);
+    assert!(report.token_usage.input_image_tokens > 0);
+    assert!(report.token_usage.input_text_tokens > 0);
+    assert!(report.token_usage.output_tokens > 0);
+    assert_eq!(
+        report.token_usage.total_tokens,
+        report.token_usage.input_text_tokens
+            + report.token_usage.input_image_tokens
+            + report.token_usage.output_tokens
+    );
+
+    let html = std::fs::read_to_string(report.html_report.as_deref().unwrap()).unwrap();
+    assert!(html.contains("Total Tokens"));
+    assert!(html.contains("游戏黑盒纯文本测试用例"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

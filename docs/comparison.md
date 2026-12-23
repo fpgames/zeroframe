@@ -1,95 +1,194 @@
 # ZeroFrame vs Computer Use vs OpenAI Skydive
 
-This document provides an objective, clean-room architectural and benchmark comparison between:
+This document provides an objective, clean-room engineering comparison focused on the three dimensions that matter most for production **black-box game QA** and **desktop automation** — **Efficiency (效率)**, **Stability (稳定性)**, and **Token Consumption (Token 消耗)** — plus the **Plain-Text / Markdown Black-Box QA Workflow** versus voice-first copilots.
 
-1. **ZeroFrame** (`fpgames/zeroframe`, dual-licensed `MIT OR Apache-2.0`, ~5.9 MB single Rust binary) — an open-source, millisecond-latency engine built specifically for **black-box game QA** and **ultra-fast desktop automation**.
-2. **Computer Use** — covering both the **classic discrete HTTP Computer Use loop** (Anthropic Computer Use / OpenAI CUA tool-call paradigm) and modern **AX/CDP-first local drivers** (benchmarked live on the same machine using `cua-driver 0.73.7`).
+Systems compared:
+1. **ZeroFrame (`v0.1.1`)** (`fpgames/zeroframe`, dual-licensed `MIT OR Apache-2.0`, ~5.9 MB single Rust binary) — an open-source, millisecond-latency engine built for **black-box game QA** (plain-text/Markdown + YAML suites) and **ultra-fast desktop control**.
+2. **Computer Use** — covering both the **classic discrete HTTP Computer Use loop** (Anthropic Computer Use / OpenAI HTTP CUA 1-action-per-turn JSON tool calling) and modern **AX/CDP-first local drivers** (benchmarked live on the same machine using `cua-driver 0.73.7`).
 3. **OpenAI Skydive** (launched publicly on macOS 2026-12-14 and Windows 2026-12-18 inside the ChatGPT desktop app) — OpenAI's closed-source real-time voice + video desktop copilot.
 
-> **Clean-Room Note**: All statements about OpenAI Skydive strictly reflect publicly announced product capabilities and observable product characteristics as of December 2026. Proprietary internal implementation parameters of Skydive are explicitly marked as *closed / undisclosed*.
+> **Clean-Room Note**: All statements about OpenAI Skydive strictly reflect publicly announced product capabilities and observable product characteristics as of December 2026. Proprietary internal parameters of Skydive (internal frame rate, input timing, and internal continuous-video token billing) are explicitly marked as *closed / undisclosed*.
 
 ---
 
 ## 1. Executive Summary Matrix
 
-| Dimension | **ZeroFrame** (`v0.1.0`) | **Computer Use** (Classic HTTP CUA / `cua-driver`) | **OpenAI Skydive** (ChatGPT Desktop) |
+| Dimension | **ZeroFrame (`v0.1.1`)** | **Computer Use** (Classic HTTP CUA / `cua-driver`) | **OpenAI Skydive** (ChatGPT Desktop) |
 |---|---|---|---|
-| **Primary Positioning** | **Black-box Game QA** + ultra-fast desktop control + MCP server + CI regression suites | General office/browser desktop automation (HTTP screenshot loop or AX/CDP driver) | Interactive personal & office desktop copilot (real-time voice + screen) |
-| **License & Footprint** | **Open-source (`MIT OR Apache-2.0`)**, ~5.9 MB single Rust binary | Mixed (cloud APIs closed; drivers vary) | Closed-source proprietary desktop app |
-| **OS Support** | **macOS** (Apple Silicon / Intel) + **Windows 10/11** (`x64`) + `MockPlatform` for headless CI | macOS / Windows / Linux (driver-dependent) | macOS (2026-12-14) & Windows (2026-12-18); no Linux / headless CI |
-| **Capture Architecture** | **Persistent GPU hot stream**: macOS `ScreenCaptureKit` (120 Hz) + Windows `Windows.Graphics.Capture` (D3D11 staging + GDI fallback) + `WDA_EXCLUDEFROMCAPTURE` | Classic CUA: per-turn discrete full-screen screenshot; `cua-driver`: per-call window PNG + AX tree snapshot | Continuous native H.264 real-time video + audio stream (internal parameters closed/undisclosed) |
-| **Warm Frame Capture Latency (Same Machine)** | **1.45 ms** p50 (`1000×600` game canvas MCP E2E)<br>**2.24 ms** p50 (`1252×938` full display)<br>**3.36 ms** p50 (`1324×940` Safari MCP E2E) | `cua-driver 0.73.7` (warm daemon): **73.88 ms** p50 (`1324×940` Safari PNG + AX)<br>Classic HTTP CUA: **300–500+ ms** capture/encode + multi-second HTTP turn | Continuous real-time stream (closed/undisclosed frame latency; publicly reported OSWorld 2.1 ~2 min vs ~11 min discrete polling) |
-| **Visual Change / Motion Sensing** | Built-in **256×160 BT.601 Luma dirty-rect** (**12.4 µs/frame**), `wait_change`, `wait_stable`, cursor-aware `GameFreeze` detector | AX revision tracking (blind on GPU game canvases); classic CUA has no built-in dirty-rect settling | Closed / undisclosed internal pipeline |
-| **Input Injection** | macOS zero-suppression (`localEventsSuppressionInterval = 0.0`) CGEvent + `250 µs` Unicode/CJK; Windows `KEYEVENTF_SCANCODE` (`PerMonitorAwareV2`) | AX actions / `set_value` / browser CDP + standard OS click/type; usually lacks game ScanCode / zero-suppression tuning | Native real-time mouse/keyboard + click-through visual annotations (internal parameters closed/undisclosed) |
-| **Game-Native Input Primitives** | **`hold w+shift 1500`** (modifier-first timed chords), **`aim dx dy steps`** (3D relative camera), **Windows ScanCode**, **`0..1000` window-scoped coords** | Not native (`click`, `double_click`, `drag`, `hotkey`, `press_key` only; no timed chord hold or 3D relative `aim`) | Not exposed as programmable primitives (office/personal UX only) |
-| **Action Protocol & Execution** | **Streaming plain-text DSL** (executes line-by-line on `\n`, **0.20 µs/action**), **`WaitBudget`** RTT deduction, **deterministic replay** (`exec` / `suite`) | Discrete JSON tool calls (waits for full JSON before acting); `cua-driver` adds `run_steps` / `run_script` batching | Closed end-to-end multimodal session; no programmable DSL or deterministic script replay |
-| **Realtime Multimodal Channels** | Open **`zeroframe-realtime`** WebSocket + WebRTC signaling (**OpenAI Realtime, Gemini Live, Doubao Seed-Realtime, Qwen-Omni-Realtime**, custom WS) | Classic HTTP request/response only | Proprietary OpenAI-only real-time channel |
-| **Auth & Model Ecosystem** | **Zero-API-key ready** (12-tool MCP + `claude`/`codex`/`gemini` CLI bridges + local Ollama/LM Studio) + **21+ CN & global APIs** (Doubao, Qwen, Zhipu, Kimi, DeepSeek, OpenAI, Anthropic, Gemini, etc.) | Bound to host/API provider keys (no built-in 21+ CN/global provider switcher or zero-key CLI bridges) | **Strictly bound to ChatGPT desktop + ChatGPT Pro / Business Premium** (limited trial on Plus/Standard); no BYO key, no third-party/CN/local models |
-| **MCP Server Integration** | **Native 12-tool MCP Server** (`stdio` + Bearer `Streamable HTTP`, zero API key for atomic/batch/suite tools) | `cua-driver` provides local MCP; classic cloud CUA APIs require custom wrapper | **None** (cannot be plugged into Claude Code, Cursor, Codex, Windsurf, or CI) |
-| **Game QA Suite & CI Reports** | **YAML multi-case suite** (`before_each`, mixed DSL/AI, retries, assertions), **PID crash & freeze auto-fail**, single-file **HTML visual timeline** + **JUnit XML** | None built-in (recording/replay only; no YAML QA assertions, crash/freeze detection, or JUnit XML) | None (interactive consumer assistant, not a QA/CI tool) |
-| **Accessibility (`AX`/`UIA`) Strategy** | **Strictly opt-in** (`inspect_ui` / `desktop_inspect`): **0 ms overhead** on regular GPU game turns | **AX-first** on every observation (great for office/Electron apps; blind/overhead on pure GPU games) | Closed / undisclosed |
+| **Primary Positioning** | **Black-box Game QA** (plain-text/Markdown & YAML suites) + ultra-fast desktop control + MCP server | General office/browser desktop automation (HTTP screenshot loop or AX/CDP driver) | Interactive personal & office desktop copilot (real-time voice + screen) |
+| **Test Case Input Style** | **Plain-text / Markdown (`.md`/`.txt`/inline `--text`)**, **YAML suites**, **deterministic DSL**, **CLI prompt**, **MCP**, **Realtime WS** | Programmatic API prompts or recorded step scripts (`cua-driver`) | **Voice-first / live chat** interactive control (no batch `.md`/`.txt` QA case runner) |
+| **Warm Frame Capture (Same Machine)** | **1.45 ms** p50 (`1000×600` game canvas MCP)<br>**2.24 ms** p50 (`1252×938` full display)<br>**3.36 ms** p50 (`1324×940` Safari MCP) | `cua-driver 0.73.7` (warm daemon): **73.88 ms** p50 (`1324×940` Safari PNG + AX)<br>Classic HTTP CUA: **300–500+ ms** capture + multi-second HTTP turn | Continuous native H.264 real-time video + audio stream (internal frame latency closed/undisclosed; publicly reported OSWorld 2.1 ~2 min vs ~11 min discrete polling) |
+| **10-Round Live Pure-Canvas Stability** | **10/10 (100%)** pass · **`0.0 px`** click error (all 10 rounds) · **10/10** sprint chord (`294.6 ± 9.9 ms`) · **10/10** exact 3D `aim` · **10/10** CJK · **47 ms** wall-time spread | AX-first drivers are **blind** on pure GPU canvases (0 AX nodes) and lack timed chord `hold` / 3D `aim` / Windows `KEYEVENTF_SCANCODE`; classic CUA suffers per-turn drift & hardcoded sleep flakes | No batch repeatability mode, no programmatic coordinates/ScanCode/3D `aim`, and voice instructions are non-deterministic for QA regression |
+| **Token Cost (9-Action Game Case)** | **0 tokens** (deterministic DSL CI replay)<br>**4,433 tokens** measured (AI Markdown case, 3 turns, `42.4 KB` JPEG)<br>**~3,550 tokens** (`zeroframe-realtime`, 1× system prompt) | **~31,000–48,500 tokens** (classic 1-action-per-turn HTTP CUA, 9–10 turns, **7×–11× higher**)<br>`cua-driver` AX tree adds `~2,800–3,500` text tokens/turn on desktop apps (`10.5 KB` measured on Safari) | **Closed / undisclosed** continuous H.264 + audio token budget; bundled under ChatGPT Pro / Business Premium quota (no per-case token report, no 0-token replay) |
+| **Game-Native Input & Anomaly Detection** | **`hold w+shift 1500`**, **`aim dx dy steps`**, **Windows `KEYEVENTF_SCANCODE`**, **macOS `localEventsSuppressionInterval = 0.0`**, **PID crash (48 ms)** & **cursor-aware `GameFreeze`** | Standard click/type/hotkey only; no timed chord hold, 3D relative `aim`, ScanCode, or built-in crash/freeze detection | Native desktop input + click-through annotations (internals closed/undisclosed); no programmable game input primitives or crash/freeze QA assertions |
+| **CI Reports & Token Visibility** | Built-in `TokenUsage` accounting + single-file **HTML visual timeline** (embedded keyframes + token KPIs) + **JUnit XML** + `trace.jsonl` | No built-in QA suite runner, token KPI timeline, or JUnit XML | None (consumer desktop app; no CLI, no headless CI, no reports) |
+| **Auth, MCP & Model Ecosystem** | **Open-source (`MIT OR Apache-2.0`)**, **Zero-API-key** (12-tool MCP + `claude`/`codex`/`gemini` CLI + Ollama) + **21+ CN & global APIs** + **4 open Realtime endpoints** | Cloud CUA bound to single-vendor API keys; `cua-driver` provides local MCP | **Closed-source**, strictly bound to ChatGPT Desktop + ChatGPT Pro / Business Premium; **no MCP**, no BYO key, no domestic/local models |
 
 ---
 
-## 2. Same-Machine Live Benchmarks (Apple Silicon macOS)
+## 2. Efficiency Comparison (效率对比)
 
-All measurements below were collected live on the **same Apple Silicon macOS machine** (`target/release/zeroframe` 5.9 MB vs `cua-driver 0.73.7` warm daemon), targeting both:
-1. A **real live Safari window** (`1324×940`, `window_id=14811`) for exact apples-to-apples window observation; and
-2. A **native macOS pure-Canvas game test harness** (`1000×600`, borderless `NSWindow` exposing **0 AX child buttons**, matching Unity/Unreal/Godot/Metal game windows) with ground-truth telemetry recorded inside the game process.
+All local measurements below were collected live on the **same Apple Silicon macOS machine** (`target/release/zeroframe` 5.9 MB single binary vs `cua-driver 0.73.7` warm daemon), using:
+1. A **live Safari window (`1324×940`)** for exact apples-to-apples window observation; and
+2. A **native macOS pure-Canvas game harness (`1000×600`, borderless `NSWindow`, 0 AX child buttons)** matching Unity/Unreal/Godot/Metal game windows, with ground-truth telemetry recorded inside the game process.
 
-### 2.1 Apples-to-Apples Window Capture & Payload Comparison (Same Safari `1324×940` Window)
+### 2.1 Same-Machine Per-Observation Latency & Wire Payload
 
-| Metric | **ZeroFrame (Persistent MCP `stdio`)** | **`cua-driver 0.73.7` (Warm Daemon)** | Difference |
-|---|---:|---:|---|
-| Warm visual observation **p50** | **3.36 ms** (min **2.69 ms**) | **73.88 ms** (min **69.73 ms**, max **90.25 ms**) | **22.0× faster** |
-| Encoded payload size | **~86 KB** (28px patch-aligned `1280×908` JPEG + metadata) | **~398 KB** (`1324×940` PNG + 54-node AX tree JSON/markdown) | **4.6× smaller** |
-| Cold first-frame stream init | 216.06 ms (one-time `SCStream` startup) | N/A (per-call capture each time) | Paid once per window session |
-| On-demand AX-only inspect | 59.18 ms (51 elements; **0 ms** when disabled) | **38.76 ms** (54 elements; runs on every `get_window_state`) | `cua-driver` is faster for AX-heavy office apps; ZeroFrame skips AX on games |
+| Metric | **ZeroFrame (Persistent Hot Stream)** | **`cua-driver 0.73.7` (Warm Daemon)** | **Classic HTTP Computer Use** | **Advantage** |
+|---|---:|---:|---:|---|
+| Safari (`1324×940`) warm observe **p50** | **3.36 ms** (min **2.69 ms**) | **73.88 ms** (min 69.73, max 90.25 ms) | 300–500+ ms (per-turn capture + encode) | **22.0× faster** than `cua-driver` |
+| Pure-Canvas Game (`1000×600`) warm MCP `desktop_observe` **p50** | **1.45 ms** (p95 **3.35 ms**, min **1.23 ms**) | 73.88 ms (per-call PNG + empty AX query) | 300–500+ ms | **51.0× faster** than per-call CUA |
+| Full display (`1252×938`) `zeroframe bench` **p50** | **2.24 ms** (p95 **2.59 ms**, cold 145.9 ms) | N/A | 300–500+ ms | Sub-3 ms hot frame grab |
+| Encoded image + metadata payload (Safari `1324×940`) | **~86 KB** (28px-aligned `1280×908` JPEG) | **~398 KB** (`1324×940` PNG + 54-node AX JSON) | ~300–600 KB PNG/Base64 | **4.6× smaller** wire payload |
+| Pure-Canvas Game (`1000×600`) JPEG per turn (measured live) | **14.1 KB / turn** (`42.4 KB` across 3 turns) | ~200–350 KB PNG | ~250–500 KB PNG | **15×–30× smaller** upload |
+| Visual change / dirty-rect diff (`256×160` BT.601 Luma) | **12.40 µs / frame** | Not built-in (AX revision only — blind on games) | Not built-in | Instant adaptive `wait_change` / `wait_stable` |
+| Streaming DSL parser overhead | **0.20 µs / action** (executes on `\n`) | Waits for complete JSON payload | Waits for complete JSON tool call | **Overlaps execution with token generation** |
+| On-demand AX inspect (`inspect_ui`) | **0 ms** during game frames (59.18 ms when opted in) | **38.76 ms** p50 (runs on every observation) | N/A | Zero AX tax on GPU games |
 
-### 2.2 Pure-Canvas Game Window End-to-End Verification (`1000×600`, 0 AX Child Buttons)
+### 2.2 End-to-End 9-Action Gameplay Loop Wall-Clock Breakdown
 
-| Test Metric | Measured Ground-Truth Result |
-|---|---:|
-| Warm persistent MCP `desktop_observe` (includes capture + 256×160 luma + JPEG + base64 + JSON-RPC IPC) | **1.45 ms p50** / **3.35 ms p95** / **1.23 ms min** (**51× faster** than 73.88 ms per-call capture) |
-| Full display micro-benchmark (`zeroframe bench`, `1252×938` JPEG + 256×160 luma) | **2.24 ms p50** / **2.59 ms p95** (cold 145.91 ms) |
-| 256×160 Luma dirty-rect diff (`zeroframe bench`) | **12.40 µs / frame** |
-| Streaming DSL parser (`zeroframe bench`) | **0.20 µs / action** |
-| `0..1000` normalized click accuracy (`click 500 500` on `1000×600` canvas PLAY button) | **`0.0 px` error** (`play_button_hit = true`, `last_click_norm = (500, 500)`) |
-| Adaptive loading settle (`wait_change` + `wait_stable` across 300 ms animated loading bar) | Settled cleanly into `scene = 2` (Arena) without hardcoded sleep |
-| Modifier-first timed sprint chord (`hold w+shift 400`) | **`w_had_shift = true`**, real Cocoa hold duration **`374.4 ms`** |
-| 3D relative camera aiming (`aim 120 -30 8`) | Exact **`8` events**, **`yaw = 120`**, **`pitch = -30`** |
-| Space jump (`press space`) | Exact **`jump_count = 1`** |
-| High-speed Unicode & CJK typing (`type "Hero_测试01"` at `250 µs` interval) | Exact **`"Hero_测试01"`** (0 dropped characters) |
-| Full 11-action real-OS YAML QA suite (incl. cold stream + loading + 400 ms hold + HTML timeline + JUnit XML) | **1,363 ms total** (`224 KB` standalone `suite-report.html` + `661 B` `junit.xml`) |
-| Real OS `GameFreeze` detection (frozen canvas while cursor clicks multiple coordinates) | Detected & auto-failed cleanly (cursor-only footprint `<= 32` cells ignored) |
-| Real OS `ProcessExited` crash detection (`_exit(1)` mid-suite) | Detected & auto-failed in **48 ms** (`Target process pid=... exited unexpectedly`) |
+Consider a standard black-box game test case: *Click PLAY → wait out 250 ms animated loading bar → sprint chord `hold w+shift 300` → 3D camera `aim 120 -30 8` → `press space` jump → `type "Hero_测试01"` → checkpoint & verify*.
+
+| Execution Mode | LLM Turns | Capture + Encode Overhead | Wait / Loading Handling | Typical End-to-End Wall Time |
+|---|---:|---:|---|---|
+| **ZeroFrame Deterministic DSL (`zeroframe suite`)** | **0** | **~15 ms** (after 1× cold stream) | Adaptive `wait_change` + `wait_stable` (0 wasted sleep) | **1.13 s** *(measured 10-round live p50, incl. cold SCStream + HTML/JUnit)* |
+| **ZeroFrame AI Markdown Case (`zeroframe suite cases.md`)** | **3** | **~4.5 ms** warm (`42.4 KB` total JPEG) | Streaming line-by-line + `WaitBudget` RTT deduction + `wait_change`/`wait_stable` | **1.50 s** *(live loopback SSE)* / **~4–9 s** *(with cloud VLM TTFT)* |
+| **ZeroFrame Realtime (`zeroframe realtime`)** | **3** | **~4.5 ms** warm (persistent WS) | Persistent multimodal WebSocket + streaming DSL + `WaitBudget` | **~2.5–5 s** *(realtime cloud endpoint)* |
+| **OpenAI Skydive (ChatGPT Desktop)** | Continuous stream | Native H.264 stream (closed/undisclosed) | Continuous streaming (publicly reported OSWorld 2.1: ~2 min vs ~11 min discrete CUA) | Fast for interactive office tasks; **cannot run automated batch game QA suites** |
+| **Classic Discrete HTTP Computer Use** | **9–11** | **3,000–5,500 ms** (9–11× full screenshots) | Hardcoded `sleep` or extra screenshot poll turns | **~25–60+ s** *(9–11× full HTTP round-trips + full JSON completion)* |
 
 ---
 
-## 3. Architectural Deep Dive: Why Each Tool Excels in Different Scenarios
+## 3. Stability & Repeatability Comparison (稳定性对比)
 
-### Why ZeroFrame Wins for Black-Box Game QA & High-Frequency Visual Control
-1. **Games Have No Accessibility Tree**: Unity, Unreal Engine, Godot, Cocos, and custom Metal/DirectX/Vulkan renderers expose a single opaque canvas. AX-first drivers spend 40–90 ms querying empty trees and taking per-call PNG screenshots, whereas ZeroFrame keeps a native GPU stream (`ScreenCaptureKit` / `Windows.Graphics.Capture`) hot for **1–3 ms** warm frames and uses a **12.4 µs** 256×160 luma grid for motion detection.
-2. **Games Require Hardware-Level Input Primitives**: Standard desktop automation lacks modifier-first timed holds (`hold w+shift 1500`), 3D relative camera deltas (`aim 120 -30 8`), macOS zero-suppression warps (`localEventsSuppressionInterval = 0.0`), and Windows `KEYEVENTF_SCANCODE` injection for DirectInput/RawInput titles.
-3. **CI/CD & Reproducible QA Evidence**: QA teams need deterministic regression suites (`zeroframe suite`), automatic crash/freeze detection, standalone HTML visual timelines with embedded keyframes, and JUnit XML reports — none of which exist in consumer copilots like Skydive or raw CUA APIs.
-4. **Open, Zero-Key & Multi-Model Freedom**: Studios in China and globally often cannot lock CI pipelines to a ChatGPT Pro desktop subscription. ZeroFrame works with **zero API key** (MCP + local Ollama + personal CLI bridges), switches across **21+ domestic & overseas VLM providers**, and supports **4 native realtime multimodal endpoints** (`zeroframe-realtime`).
+For game QA, a tool that works "once in a demo" is useless if CI tests flake on round 4. We ran **10 consecutive live rounds** of the complete gameplay loop against the real native macOS pure-Canvas window (`1000×600`, 0 AX buttons, real `ScreenCaptureKit` + real `CoreGraphics` HID injection), plus a live AI-driven Markdown black-box case run and real OS anomaly injections.
 
-### Where Computer Use (`cua-driver` / AX-First Drivers) Still Shines
-- **Background Office, Browser & Electron Automation**: When automating macOS/Windows productivity apps that expose rich Accessibility trees or browser DOMs, an AX/CDP-first driver (supporting background `set_value`, `invoke_menu`, CDP `browser_click`, virtual `agent_display`, and `USER_INPUT_ACTIVE` pointer-sharing guards) can operate completely in the background without moving the user's cursor.
-- ZeroFrame complements this with opt-in `inspect_ui` (`zeroframe inspect` / MCP `desktop_inspect`) when semantic UI metadata is occasionally helpful, while keeping **0 ms AX/UIA overhead** on the hot visual path.
+### 3.1 10-Round Live Native Pure-Canvas Stability Benchmark (Measured)
 
-### Where OpenAI Skydive Shines
-- **Interactive Consumer Voice + Screen Co-Piloting**: For ChatGPT Pro / Business Premium users who want conversational voice guidance, live click-through drawing annotations on their desktop, and instant human takeover (`Esc`×2) without writing scripts or configuring providers, Skydive offers a turnkey consumer UX.
-- However, because Skydive is closed-source, subscription-locked, and offers no CLI, MCP Server, deterministic DSL, game input primitives, or CI reporting, it cannot serve as an automated game QA engine or pluggable multi-model tool.
+| Verification Metric | Target / Ground Truth | **10-Round Measured Result** | Stability Rate |
+|---|---|---|---:|
+| Suite pass rate (`zeroframe suite`) | `passed == true` | **10 / 10 passed** | **100%** |
+| Normalized click precision (`click 500 500` → PLAY center `(500, 300)`) | `err <= 1.0 px` | **`0.0 px` min / `0.0 px` median / `0.0 px` max** (`(500, 300)` all 10 rounds) | **100%** |
+| Adaptive loading transition (`wait_change` + `wait_stable` across 250 ms animation) | Settle into `scene = 2` (Arena) | **10 / 10 settled cleanly** (zero hardcoded sleep) | **100%** |
+| Modifier-first timed sprint chord (`hold w+shift 300`) | `w_had_shift == true`, duration ≈ `300 ms` | **10 / 10 `w_had_shift = true`**; Cocoa hold **`294.6 ms` mean** (`272.6–307.0 ms`, **stdev `9.9 ms`**, 3.3% CV) | **100%** |
+| 3D relative camera aiming (`aim 120 -30 8`) | Exact cumulative `yaw = 120, pitch = -30` | **10 / 10 exact `yaw = 120, pitch = -30`** *(0 px drift even as macOS AppKit coalesces rapid `mouseMoved` packets from 8 steps into 6–7 callbacks)* | **100%** |
+| Action key tap (`press space`) | `jump_count == 1` | **10 / 10 exact `jump_count = 1`** | **100%** |
+| High-speed Unicode + CJK typing (`type "Hero_测试01"` @ `250 µs`) | Exact `"Hero_测试01"` | **10 / 10 exact `"Hero_测试01"`** (0 dropped characters) | **100%** |
+| End-to-end engine latency stability (incl. cold SCStream + HTML + JUnit) | Tight jitter | **`1,128 ms` p50** (`min 1,115 ms`, `p95 1,145 ms`, `max 1,162 ms` — **47 ms total spread**) | **4.2% spread** |
+| Real OS `GameFreeze` detection (frozen canvas while cursor clicks multiple points) | Auto-fail with `GameFreeze` | **Detected & auto-failed cleanly** (cursor-only footprint `<= 32` cells ignored) | **Verified** |
+| Real OS `ProcessExited` crash detection (`_exit(1)` mid-suite) | Auto-fail with `ProcessExited` | **Detected & auto-failed in `48 ms`** | **Verified** |
+
+### 3.2 Why Stability Diverges Across Architectures (Failure-Mode Matrix)
+
+| Common Black-Box Game QA Failure Mode | **ZeroFrame** | **Classic Computer Use / Generic Drivers** | **OpenAI Skydive** |
+|---|---|---|---|
+| **Coordinate drift on Retina / High-DPI / resized windows** | **Eliminated**: window-scoped `0..1000` normalization + 28px patch-aligned image downscaling (`<= 1568` patches) | Frequent offset drift across Retina 2x / Windows 150% DPI or arbitrary screenshot scaling | Desktop-wide visual grounding (no window-locked `0..1000` contract) |
+| **macOS 250 ms post-warp input drop** | **Eliminated**: `CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0)` around every warp | Generic `CGWarpMouseCursorPosition` triggers macOS's default 250 ms event suppression stall | Internal input pipeline closed/undisclosed |
+| **DirectInput / Unity / Unreal ignoring virtual key codes (Windows)** | **Eliminated**: hardware `KEYEVENTF_SCANCODE` (`MapVirtualKeyW`) + `PerMonitorAwareV2` | Many Python/JS drivers send virtual keycodes (`wVk`) only, silently ignored by raw-input games | Office-oriented desktop input (no programmable ScanCode API) |
+| **Loading screens & variable frame-time animations flaking tests** | **Eliminated**: `256×160` Luma `wait_change` / `wait_stable` adapts automatically to real GPU frame changes | Hardcoded `sleep(3)` flakes under CI load or wastes minutes padding worst-case waits | Interactive human pacing (not designed for deterministic CI retries/assertions) |
+| **Silent game hang / soft-lock or background crash** | **Caught automatically**: PID liveness polling (`48 ms`) + cursor-aware consecutive zero-diff `GameFreeze` detector | Test keeps clicking dead/frozen screen until generic timeout | No process crash monitor or freeze detector |
+| **Ambiguous test specification & non-reproducible voice instructions** | **Eliminated**: version-controlled plain-text/Markdown cases (`.md`/`.txt`) + YAML assertions + deterministic DSL replay | Ad-hoc prompt strings; no built-in Markdown/YAML suite contract | Voice-first interactive sessions cannot be checked into Git or re-run identically in CI |
 
 ---
 
-## 4. Quick Decision Guide
+## 4. Token Consumption & Bandwidth Comparison (Token 与流量消耗对比)
+
+Token consumption directly determines whether AI-driven black-box game QA is affordable at CI scale (e.g., 50 test cases × 10 daily builds = 500 runs/day).
+
+### 4.1 Live Measured Token Usage: Markdown Black-Box Case on Native Pure-Canvas (`1000×600`)
+
+Running a real Chinese natural-language Markdown test case (`live-cases.md`, 4 natural-language steps + expected outcome) via `zeroframe suite` against the **live native macOS pure-Canvas window** produced **100% verified OS ground truth** (`play_err_px = 0.0`, `scene = 2`, `w_had_shift = true`, `w_hold_ms = 304.0 ms`, `aim_yaw = 120`, `aim_pitch = -30`, `jump_count = 1`, `typed_text = "Hero_测试01"`) with the following **exact measured `TokenUsage`**:
+
+| Turn | HTTP Request Bytes | System Prompt | User Prompt + History | 28px-Aligned JPEG | Vision Tokens (`36×22`) | DSL Output Tokens | Actions Executed in Turn |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Turn 1 | 21,314 B | 1,760 chars | 630 chars | 13,755 B | 792 | 13 | `click 500 500` + `wait_change` + `wait_stable` |
+| Turn 2 | 21,114 B | 1,760 chars | 662 chars | 13,578 B | 792 | 16 | `hold w+shift 300` + `aim 120 -30 8` + `press space` + `type "Hero_测试01"` |
+| Turn 3 | 24,480 B | 1,760 chars | 730 chars | 16,044 B | 792 | 17 | `checkpoint "md_arena_ok"` + `done "..."` |
+| **Total** | **66,908 B (~65.3 KB)** | — | **2,011 text tokens** | **43,371 B (42.4 KB)** | **2,376 image tokens** | **46 output tokens** | **9 actions in 3 turns (`4,433` total tokens)** |
+
+### 4.2 Side-by-Side Token Consumption Across Paradigms (Same 9-Action Game QA Case)
+
+| System / Mode | Turns | Input Text Tokens | Input Image Tokens | Output Tokens | **Total Tokens / Case** | Relative Cost vs ZeroFrame AI | Total Image Upload |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **ZeroFrame DSL CI Replay (`suite` `.yaml` / ```` ```dsl ````)** | **0** | **0** | **0** | **0** | **0** | **0× (Free)** | **0 KB** |
+| **ZeroFrame Realtime (`zeroframe realtime`)** *(1000×600)* | 3 | ~1,130 *(system sent 1×)* | 2,376 | 46 | **~3,552** | **0.80×** | ~42 KB |
+| **ZeroFrame AI Markdown Case (`zeroframe suite cases.md`)** *(measured `1000×600`)* | **3** | **2,011** *(0 AX tokens)* | **2,376** | **46** | **4,433** | **1.0× (Baseline)** | **42.4 KB** |
+| **ZeroFrame AI Markdown Case** *(scaled to `1280×720` HD)* | 3 | ~2,011 | 3,588 (`46×26×3`) | 46 | **~5,645** | **1.27×** | ~90–150 KB |
+| **`cua-driver` + LLM (Batched `run_steps`, 3–4 turns)** | 3–4 | ~3,500–12,000 *(+2.8k–3.5k/turn if AX non-empty; measured `10,497 B` on Safari)* | ~4,000–6,400 *(full PNG)* | ~400–800 *(JSON)* | **~8,000–19,000** | **1.8×–4.3×** | ~1.0–1.6 MB |
+| **Classic Discrete HTTP Computer Use (1-action-per-turn JSON)** | **9–10** | **~20,000–30,000** *(tool schemas + growing turn history)* | **~10,000–16,000** *(9–10 full screenshots)* | **~1,200–2,500** *(JSON tool calls + rationale)* | **~31,200–48,500** | **7.0×–10.9×** | **~3.0–5.0 MB** |
+| **Classic HTTP CUA with Chain-of-Thought Thinking Enabled** | 9–10 | ~20,000–30,000 | ~10,000–16,000 | ~6,000–18,000 *(+500–1,500 thinking/turn)* | **~36,000–64,000** | **8.1×–14.4×** | ~3.0–5.0 MB |
+| **OpenAI Skydive** | Continuous stream | *Closed / undisclosed* | *Closed / undisclosed* (H.264 stream) | *Closed / undisclosed* | *Bundled in Pro / Business Premium subscription* | Fixed seat fee; **unsuitable for headless CI** | Continuous video stream |
+
+### 4.3 Six Engineering Choices That Cut ZeroFrame's Token Bill by 7×–11×
+
+1. **Multi-Action Plain-Text DSL Batching**: Instead of burning a full screenshot + HTTP round-trip for every single click or keypress, ZeroFrame outputs 3–6 action lines per turn, collapsing a 9–10 action gameplay flow into **3 turns**.
+2. **Ultra-Compact Plain-Text Output (`46` tokens total vs `1,200–2,500`)**: A line like `hold w+shift 300` costs **~4 tokens** instead of ~80–150 tokens of nested JSON tool-call boilerplate (`{"type":"tool_use","name":"computer","input":{"action":"key_hold",...}}`).
+3. **28 px Patch-Aligned Downscaling (`<= 1568` patches)**: Avoids sending oversized Retina 4K PNGs while matching modern VLM vision patch grids (Qwen-VL / Doubao / Gemini / GPT-4o) with zero coordinate interpolation error.
+4. **Zero AX-Tree Token Bloat on GPU Games**: AX-first drivers serialize massive accessibility trees on every turn (`10,497 bytes` ≈ 2,800–3,500 text tokens/turn measured on Safari). ZeroFrame keeps `inspect_ui` strictly opt-in — **0 AX tokens** on regular game turns.
+5. **Thinking-Token Suppression (`enable_thinking: false`)**: Automatically disables hidden chain-of-thought reasoning tokens on Qwen3-VL / Bailian endpoints, eliminating 500–2,000 hidden output tokens and seconds of TTFT per turn.
+6. **Zero-Token Deterministic Replay + Hybrid Suites**: Once an AI plain-text test case verifies a feature or discovers coordinates, teams can freeze stable smoke paths into fenced ```` ```dsl ```` blocks inside the **same `.md` or `.yaml` suite** to run nightly CI regression at **0 LLM tokens**, reserving AI tokens only for dynamic/exploratory cases.
+
+---
+
+## 5. Plain-Text / Markdown Black-Box QA Workflow vs Voice Copilot
+
+OpenAI Skydive is designed around **live human voice + screen co-piloting** — great when a person sits at their desk talking to ChatGPT, but impractical for real QA engineering where teams maintain dozens or hundreds of **written black-box test cases** in Git, Jira, or TestRail and run them automatically against target game windows.
+
+ZeroFrame directly supports **written plain-text / Markdown black-box test cases** out of the box (no raw coordinates required — AI reads the steps and expected outcomes, looks at the target game window, and drives it automatically):
+
+```markdown
+# 游戏黑盒测试用例集 (examples/game-qa-cases.md)
+窗口: MyGame
+重试: 1
+最大步数: 15
+
+## 用例1：标题画面进入游戏大厅
+1. 在标题界面找到并点击「开始游戏 / PLAY」按钮
+2. 等待加载进度条或过场动画完全结束
+预期：画面成功进入游戏大厅，没有黑屏、闪退或报错弹窗
+
+## 用例2：角色疾跑、3D 镜头旋转与跳跃
+1. 按住 W+Shift 向前疾跑约 1.5 秒
+2. 使用相对鼠标向右转动 3D 镜头观察周围场景
+3. 按下空格键跳跃一次
+预期：角色位置与镜头视角发生明显变化，画面流畅无冻帧
+```
+
+Run it directly from CLI, inline text, YAML (`steps:` / `expected:`), or MCP:
+
+```bash
+# 1) Directly execute a Markdown or plain-text (.md / .txt) black-box test case file
+zeroframe suite examples/game-qa-cases.md --window "MyGame" --model qwen:qwen3-vl-plus --trace-dir runs/qa
+
+# 2) Pass inline plain-text test cases directly on the CLI
+zeroframe suite --window "MyGame" --model doubao:doubao-seed-2-2-turbo --text "
+## 登录冒烟测试
+1. 点击开始游戏按钮并等待加载完成
+2. 打开商城弹窗再按 ESC 返回大厅
+预期：大厅与商城正常渲染，无崩溃与冻帧
+"
+
+# 3) Or invoke via MCP from Claude Code / Cursor / Codex (tool: desktop_suite with text_cases=...)
+```
+
+Every run automatically records **`token_usage`** (`llm_turns`, `input_text_tokens`, `input_image_tokens`, `output_tokens`, `total_tokens`, `image_bytes_sent`, `wait_saved_ms`) into `suite-report.json`, renders it right in the standalone **HTML visual timeline report**, and exports **JUnit XML** for CI.
+
+---
+
+## 6. Architectural Deep Dive & Quick Decision Guide
+
+### Where Each Tool Shines
+- **ZeroFrame**: Built from the OS layer up for **black-box game QA**, **plain-text/Markdown + YAML test suites**, **millisecond visual control**, **zero-API-key MCP integration**, **domestic China + global + local VLM flexibility**, and **7×–11× lower token consumption** (or **0 tokens** for deterministic DSL regression).
+- **AX/CDP-First Computer Use (`cua-driver` / Playwright)**: Ideal for **background office, Electron, and browser DOM form-filling** where apps expose rich Accessibility trees and operating without moving the user's cursor matters most. ZeroFrame complements this with opt-in `inspect_ui` (`zeroframe inspect` / MCP `desktop_inspect`) at **0 ms overhead** on regular GPU turns.
+- **OpenAI Skydive**: Ideal for **interactive personal voice + screen co-piloting** on macOS/Windows for ChatGPT Pro / Business Premium users who want conversational guidance and click-through desktop annotations without writing test cases or scripts.
+
+### Quick Decision Guide
 
 | Use Case | Best Choice |
 |---|---|
-| **Black-box game QA & CI regression** (Unity/Unreal/Godot/native GPU, crash/freeze checks, HTML/JUnit reports) | **ZeroFrame** |
+| **Black-box game QA from written `.md`/`.txt`/`.yaml` test cases** (Unity/Unreal/Godot/native GPU, crash/freeze checks, HTML/JUnit/Token reports) | **ZeroFrame** (`zeroframe suite`) |
+| **High-frequency CI regression with 0 token cost** & repeatable `0.0 px` precision | **ZeroFrame** (deterministic DSL / hybrid suite) |
 | **Ultra-low-latency MCP visual eyes & hands** for Claude Code / Codex / Cursor / custom agents (zero API key) | **ZeroFrame** (`zeroframe mcp`) |
-| **Multi-provider / domestic China VLMs / local Ollama / open Realtime WebSocket** automation | **ZeroFrame** (`run` / `realtime`) |
-| **Background office & browser DOM form-filling** without moving the user's mouse | **AX/CDP-first Computer Use driver** (`cua-driver` / Playwright) |
+| **Multi-provider / domestic China VLMs (Qwen/Doubao/Zhipu/Kimi) / local Ollama / open Realtime WebSocket** | **ZeroFrame** (`run` / `suite` / `realtime`) |
+| **Background office & browser DOM automation** without touching the user's mouse | **AX/CDP-first Computer Use driver** (`cua-driver` / Playwright) |
 | **Conversational personal desktop assistant** with live voice + screen annotations (ChatGPT Pro user) | **OpenAI Skydive** |

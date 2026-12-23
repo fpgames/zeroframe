@@ -2,6 +2,7 @@ pub mod executor;
 pub mod prompt;
 pub mod runner;
 pub mod suite;
+pub mod text_cases;
 
 pub use executor::{
     ActionOutcome, BatchOutcome, ExecutionContext, ensure_target_focused, execute_action,
@@ -13,3 +14,4 @@ pub use suite::{
     BeforeEachScript, CaseExpectations, SuiteCaseKind, SuiteCaseSpec, SuiteRunOptions, SuiteRunner,
     TestSuiteSpec,
 };
+pub use text_cases::{format_blackbox_case_prompt, parse_text_suite};

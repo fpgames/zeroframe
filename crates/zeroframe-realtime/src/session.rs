@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zeroframe_core::{
     AnomalyKind, CaptureTarget, CoordSpace, CursorSpeed, ExecutionMode, TestReport,
-    TestTraceRecorder, TraceEvent, WaitBudget,
+    TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget,
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_engine::{
@@ -161,6 +161,7 @@ impl RealtimeAgentRunner {
         let mut checkpoints: Vec<String> = Vec::new();
         let mut anomalies: Vec<String> = Vec::new();
         let mut total_actions = 0u32;
+        let mut token_usage = TokenUsage::default();
         let mut bound_pid: Option<u32> = None;
         let mut unchanged_streak = 0u32;
         let mut passed = false;
@@ -278,6 +279,7 @@ impl RealtimeAgentRunner {
             let mut credit = WaitBudget::zero();
             let mut first_delta_seen = false;
             let mut step_actions = 0u32;
+            let mut step_output = String::new();
             let mut finished_run = false;
             let turn_deadline = Instant::now() + Duration::from_millis(opts.turn_timeout_ms);
 
@@ -344,6 +346,7 @@ impl RealtimeAgentRunner {
                         break;
                     }
                     RealtimeServerEvent::TextDelta(delta) => {
+                        step_output.push_str(&delta);
                         if !first_delta_seen {
                             first_delta_seen = true;
                             credit = WaitBudget::from_since(req_started);
@@ -361,6 +364,7 @@ impl RealtimeAgentRunner {
                                 trace.as_mut(),
                             )
                             .await;
+                            token_usage.wait_saved_ms += outcome.wait_saved_ms;
                             history.push(outcome.dsl.clone());
                             match action {
                                 Action::Checkpoint { label } => checkpoints.push(label),
@@ -422,6 +426,17 @@ impl RealtimeAgentRunner {
                 }
             }
 
+            // Realtime persistent sessions send system_prompt once on setup (step 1 only).
+            let sys_for_turn = if step == 1 { system_prompt.as_str() } else { "" };
+            token_usage.record_turn(
+                sys_for_turn,
+                &user_prompt,
+                frame.width,
+                frame.height,
+                frame.jpeg.len(),
+                &step_output,
+            );
+
             if finished_run {
                 break;
             }
@@ -458,6 +473,7 @@ impl RealtimeAgentRunner {
             anomalies,
             summary: summary.clone(),
             trace_dir: trace.as_ref().map(|t| t.dir().display().to_string()),
+            token_usage,
         };
 
         if let Some(ref mut rec) = trace {

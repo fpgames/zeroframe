@@ -68,6 +68,85 @@ pub enum TraceEvent {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    /// Number of LLM / realtime model turns executed (0 for pure deterministic DSL replay).
+    pub llm_turns: u32,
+    /// Estimated or provider-reported text prompt tokens (system + user + history).
+    pub input_text_tokens: u64,
+    /// Estimated vision tokens for attached frames using standard 28x28 patch accounting.
+    pub input_image_tokens: u64,
+    /// Estimated or provider-reported output tokens (plain-text action lines).
+    pub output_tokens: u64,
+    /// Total tokens = input_text_tokens + input_image_tokens + output_tokens.
+    pub total_tokens: u64,
+    /// Total JPEG bytes sent across all model turns.
+    pub image_bytes_sent: u64,
+    /// Cumulative milliseconds saved by WaitBudget RTT deduction.
+    pub wait_saved_ms: u64,
+}
+
+impl TokenUsage {
+    /// Estimate token count for mixed ASCII / CJK text (cl100k / o200k / Qwen approximate density).
+    pub fn estimate_text_tokens(text: &str) -> u64 {
+        if text.is_empty() {
+            return 0;
+        }
+        let mut ascii_chars = 0usize;
+        let mut non_ascii_chars = 0usize;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                ascii_chars += 1;
+            } else {
+                non_ascii_chars += 1;
+            }
+        }
+        let ascii_tok = ascii_chars.div_ceil(4) as u64;
+        // CJK / multi-byte scripts typically average ~0.7-1.0 tokens per character.
+        let non_ascii_tok = ((non_ascii_chars * 3).div_ceil(4)) as u64;
+        (ascii_tok + non_ascii_tok).max(1)
+    }
+
+    /// Standard 28x28 vision patch token estimate matching Qwen3-VL / Doubao / patch-aligned encoders.
+    pub fn estimate_image_tokens(width: u32, height: u32) -> u64 {
+        if width == 0 || height == 0 {
+            return 0;
+        }
+        (width.div_ceil(28) as u64) * (height.div_ceil(28) as u64)
+    }
+
+    pub fn record_turn(
+        &mut self,
+        system_prompt: &str,
+        user_prompt: &str,
+        frame_w: u32,
+        frame_h: u32,
+        jpeg_bytes: usize,
+        output_text: &str,
+    ) {
+        self.llm_turns += 1;
+        let txt_in =
+            Self::estimate_text_tokens(system_prompt) + Self::estimate_text_tokens(user_prompt);
+        let img_in = Self::estimate_image_tokens(frame_w, frame_h);
+        let out_tok = Self::estimate_text_tokens(output_text);
+        self.input_text_tokens += txt_in;
+        self.input_image_tokens += img_in;
+        self.output_tokens += out_tok;
+        self.total_tokens = self.input_text_tokens + self.input_image_tokens + self.output_tokens;
+        self.image_bytes_sent += jpeg_bytes as u64;
+    }
+
+    pub fn merge(&mut self, other: &TokenUsage) {
+        self.llm_turns += other.llm_turns;
+        self.input_text_tokens += other.input_text_tokens;
+        self.input_image_tokens += other.input_image_tokens;
+        self.output_tokens += other.output_tokens;
+        self.total_tokens = self.input_text_tokens + self.input_image_tokens + self.output_tokens;
+        self.image_bytes_sent += other.image_bytes_sent;
+        self.wait_saved_ms += other.wait_saved_ms;
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestReport {
     pub run_id: String,
@@ -80,6 +159,8 @@ pub struct TestReport {
     pub anomalies: Vec<String>,
     pub summary: String,
     pub trace_dir: Option<String>,
+    #[serde(default)]
+    pub token_usage: TokenUsage,
 }
 
 /// Writes structured JSONL test traces and keyframe screenshots for black-box game QA replay.
