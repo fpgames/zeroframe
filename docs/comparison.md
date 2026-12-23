@@ -37,7 +37,7 @@ All local measurements below were collected live on the **same Apple Silicon mac
 | Metric | **ZeroFrame (Persistent Hot Stream)** | **`cua-driver 0.73.7` (Warm Daemon)** | **Classic HTTP Computer Use** | **Advantage** |
 |---|---:|---:|---:|---|
 | Safari (`1324×940`) warm observe **p50** | **3.36 ms** (min **2.69 ms**) | **73.88 ms** (min 69.73, max 90.25 ms) | 300–500+ ms (per-turn capture + encode) | **22.0× faster** than `cua-driver` |
-| Pure-Canvas Game (`1000×600`) warm MCP `desktop_observe` **p50** | **1.45 ms** (p95 **3.35 ms**, min **1.23 ms**) | 73.88 ms (per-call PNG + empty AX query) | 300–500+ ms | **51.0× faster** than per-call CUA |
+| Pure-Canvas Game (`1000×600`) warm MCP `desktop_observe` **p50** | **1.45–3.09 ms** *(1.45 ms blank / 3.09 ms rich HUD; `180.6 KB`)* | **72.89 ms** *(min 66.86, max 146.76 ms; **`1,030.3 KB`** PNG+AX on exact same game window)* | 300–500+ ms | **23.6×–51.0× faster**, **5.7× smaller** |
 | Full display (`1252×938`) `zeroframe bench` **p50** | **2.24 ms** (p95 **2.59 ms**, cold 145.9 ms) | N/A | 300–500+ ms | Sub-3 ms hot frame grab |
 | Encoded image + metadata payload (Safari `1324×940`) | **~86 KB** (28px-aligned `1280×908` JPEG) | **~398 KB** (`1324×940` PNG + 54-node AX JSON) | ~300–600 KB PNG/Base64 | **4.6× smaller** wire payload |
 | Pure-Canvas Game (`1000×600`) JPEG per turn (measured live) | **14.1 KB / turn** (`42.4 KB` across 3 turns) | ~200–350 KB PNG | ~250–500 KB PNG | **15×–30× smaller** upload |
@@ -56,6 +56,19 @@ Consider a standard black-box game test case: *Click PLAY → wait out 250 ms an
 | **ZeroFrame Realtime (`zeroframe realtime`)** | **3** | **~4.5 ms** warm (persistent WS) | Persistent multimodal WebSocket + streaming DSL + `WaitBudget` | **~2.5–5 s** *(realtime cloud endpoint)* |
 | **OpenAI Skydive (ChatGPT Desktop)** | Continuous stream | Native H.264 stream (closed/undisclosed) | Continuous streaming (publicly reported OSWorld 2.1: ~2 min vs ~11 min discrete CUA) | Fast for interactive office tasks; **cannot run automated batch game QA suites** |
 | **Classic Discrete HTTP Computer Use** | **9–11** | **3,000–5,500 ms** (9–11× full screenshots) | Hardcoded `sleep` or extra screenshot poll turns | **~25–60+ s** *(9–11× full HTTP round-trips + full JSON completion)* |
+
+### 2.3 Live Head-to-Head on Identical 3-Case Game Suite: ZeroFrame vs AX-First CUA MCP Driver (`cua-driver 0.73.7`)
+
+Running the exact same **3-case pure-Canvas game QA suite (`examples/game-qa-cases.md`, `1000×600`, 0 AX buttons)** directly through an agent session using `cua-driver 0.73.7` MCP tools vs ZeroFrame revealed concrete architectural gaps:
+
+| Dimension | **ZeroFrame (`v0.1.1+`)** | **AX-First CUA MCP Session (`cua-driver 0.73.7`)** |
+|---|---|---|
+| **Same-window warm capture p50 & payload** | **3.09 ms** p50 · **180.6 KB** JPEG | **72.89 ms** p50 (**23.6× slower**) · **1,030.3 KB** PNG+AX (**5.7× larger**) |
+| **Tool schema token overhead** | **~440 tokens** (built-in DSL prompt) / **~880 tokens** (12-tool MCP) | **~17,500+ tokens** (`70,264 B` across 25 MCP tool schemas) — **20×–40× larger** |
+| **Case 1: Title → PLAY → Loading Bar → Lobby** | **100% pass** (`wait_change` + `wait_stable` auto-settles loading bar) | Click hit (`0 px`), but `ui_tree_revision` stayed unchanged (`effect: unverifiable`); no built-in visual loading settle |
+| **Case 2: `hold w+shift 1500` Sprint + 3D `aim` + Jump** | **100% pass** (`sprint_ms = 1,475–1,497 ms`, `yaw = 50°–150°`, `jump = 1`) | **Failed spec**: `press_key(w+shift)` only tapped **`12 ms`** (no timed key-hold tool); **`yaw = 0°`** (no relative 3D `aim` tool; `drag` inside `run_steps` aborted with `USER_INPUT_ACTIVE` right after its own `press_key`) |
+| **Case 3: Open Shop → Verify Prices → ESC Return** | **100% pass** (`3.6–6.9 s` + HTML/JUnit/Token report) | Background `click` + `press_key(escape)` succeeded on native AppKit without moving user cursor (genuine office-app strength), but required extra screenshot read round-trips and had no QA report/freeze check |
+| **Total 3-case token cost (AI session)** | **13.3k–13.5k tokens** (`qwen3.6-flash` `11.58 s` / `gemini-2.5-flash` `22.26 s`) · **0 tokens** (DSL) | **~80k–160k+ cumulative context tokens** (70 KB tool schemas + growing multi-turn history + extra file-read turns for PNGs) — **6×–12× higher** |
 
 ---
 
