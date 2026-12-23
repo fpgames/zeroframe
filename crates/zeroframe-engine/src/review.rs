@@ -16,13 +16,19 @@ use zeroframe_dsl::Action;
 
 use crate::executor::ActionOutcome;
 
-/// Most screenshots one review looks at, the current screen included.
+/// Most screenshots one review usually looks at, the current screen included.
 pub const MAX_REVIEW_FRAMES: usize = 9;
+/// Most when the run went through more distinct screens or states than that fit: then every one is
+/// shown, the screenshots smaller.
+pub const MAX_REVIEW_FRAMES_WIDE: usize = 12;
 /// Cells of the 256x160 grid that must differ, beyond the screen's own animation, for two
 /// screenshots to count as different pictures. Low enough that a few typed characters count.
 pub const SAME_PICTURE_CELLS: usize = 16;
 /// A change over this share of the picture starts a new stage of the run (another page or screen).
 const NEW_STAGE_SHARE: f32 = 0.2;
+/// Within one screen, a change over this share of the picture is a new state of it (a seat filled,
+/// a panel opened): its first screenshot is kept as well as its last.
+const NEW_STATE_SHARE: f32 = 0.1;
 /// Input log lines the reviewer sees, in time order.
 pub const REVIEW_LOG_LINES: usize = 40;
 /// Of those, the first lines of the run (how it began, e.g. the login), kept however long it gets.
@@ -328,19 +334,21 @@ impl KeyframeLog {
         self.frames.is_empty()
     }
 
-    /// At most `MAX_REVIEW_FRAMES - 1` of the first `end` screens, back in time order: the first
-    /// screen; one of every distinct screen of the run (a page left and returned to is one screen),
-    /// those on show longest first; how each stage of the run ended and began; then checkpoints
-    /// and other screens spread over the run.
+    /// Of the first `end` screens, back in time order: the first screen; one of every distinct
+    /// screen of the run (a page left and returned to is one screen), those on show longest first,
+    /// then the latest; the first state of a screen that changed state notably while on show; then
+    /// how each stage of the run ended and began, checkpoints and other screens spread over the
+    /// run. `MAX_REVIEW_FRAMES - 1` of them, or up to `MAX_REVIEW_FRAMES_WIDE - 1` when the
+    /// distinct screens and states need it.
     fn pick(&self, end: usize) -> Vec<usize> {
-        let room = MAX_REVIEW_FRAMES - 1;
-        if end <= room {
+        if end < MAX_REVIEW_FRAMES {
             return (0..end).collect();
         }
-        let other_screen = |a: usize, b: usize| {
+        let differs = |a: usize, b: usize| {
             let (a, b) = (&self.frames[a], &self.frames[b]);
-            share(changed_cells(&a.luma, a.mask.as_ref(), &b.luma, b.mask.as_ref()), &b.luma) >= NEW_STAGE_SHARE
+            share(changed_cells(&a.luma, a.mask.as_ref(), &b.luma, b.mask.as_ref()), &b.luma)
         };
+        let other_screen = |a: usize, b: usize| differs(a, b) >= NEW_STAGE_SHARE;
         let mut stages: Vec<(usize, usize)> = Vec::new();
         let mut start = 0;
         for i in 1..end {
@@ -369,15 +377,27 @@ impl KeyframeLog {
                 })
                 .sum()
         };
-        let rank = spread_rank(screens.len());
         let mut order: Vec<usize> = (0..screens.len()).collect();
-        order.sort_by_key(|&g| (std::cmp::Reverse(on_show(&screens[g])), rank[g]));
+        order.sort_by_key(|&g| (std::cmp::Reverse(on_show(&screens[g])), std::cmp::Reverse(g)));
         let one_each: Vec<usize> = order.into_iter().map(|g| stages[screens[g][0]].1).collect();
+        let states: Vec<usize> = stages
+            .iter()
+            .filter(|&&(a, b)| a != b && differs(a, b) >= NEW_STATE_SHARE)
+            .map(|s| s.0)
+            .collect();
+        let mut needed: Vec<usize> = std::iter::once(0).chain(one_each.iter().copied()).chain(states.iter().copied()).collect();
+        needed.sort_unstable();
+        needed.dedup();
+        let room = needed.len().clamp(MAX_REVIEW_FRAMES - 1, MAX_REVIEW_FRAMES_WIDE - 1);
+        if end <= room {
+            return (0..end).collect();
+        }
         let checkpoints: Vec<usize> = (0..end).filter(|&i| !self.frames[i].checkpoints.is_empty()).collect();
         let all: Vec<usize> = (0..end).collect();
         let mut keep: Vec<usize> = Vec::with_capacity(room);
         for i in std::iter::once(0)
             .chain(one_each)
+            .chain(states)
             .chain(spread(&lasts, room - 1))
             .chain(firsts)
             .chain(spread(&checkpoints, room))
@@ -457,34 +477,6 @@ impl KeyframeLog {
             None => alone(now_label, now_detail),
         }
     }
-}
-
-/// For each of `n` items in time order, its place in an order whose every beginning is spread over
-/// the whole: last, first, middle, then the middles of the halves, and so on.
-fn spread_rank(n: usize) -> Vec<usize> {
-    let mut rank = vec![usize::MAX; n];
-    let mut next = 0;
-    let mut place = |i: usize, rank: &mut Vec<usize>| {
-        if rank[i] == usize::MAX {
-            rank[i] = next;
-            next += 1;
-        }
-    };
-    if n == 0 {
-        return rank;
-    }
-    place(n - 1, &mut rank);
-    place(0, &mut rank);
-    let mut spans = std::collections::VecDeque::from([(0, n - 1)]);
-    while let Some((a, b)) = spans.pop_front() {
-        if b > a + 1 {
-            let m = (a + b) / 2;
-            place(m, &mut rank);
-            spans.push_back((a, m));
-            spans.push_back((m, b));
-        }
-    }
-    rank
 }
 
 /// `k` of `items` spread evenly, the last always included (and the first when `k > 1`).
@@ -828,17 +820,53 @@ mod tests {
             log.observed(i as u32 + 1, &frame(shade), None);
         }
         let img = log.review_image(&frame(240), None);
-        assert_eq!(img.labels.len(), MAX_REVIEW_FRAMES);
+        // Eleven distinct screens: all are shown, on a wider sheet.
+        assert_eq!(img.labels.len(), MAX_REVIEW_FRAMES_WIDE, "{:?}", img.labels);
         assert!(img.labels.iter().any(|l| l == "step 7" || l == "step 11"), "{:?}", img.labels);
         assert_eq!(img.labels[0], "step 1");
         assert!(img.labels.iter().any(|l| l == "step 12"), "{:?}", img.labels);
-        let steps: Vec<u32> = img.labels[..8].iter().map(|l| l.trim_start_matches("step ").parse().unwrap()).collect();
+        let n = img.labels.len() - 1;
+        let steps: Vec<u32> = img.labels[..n].iter().map(|l| l.trim_start_matches("step ").parse().unwrap()).collect();
         assert!(steps.windows(2).all(|w| w[0] < w[1]), "{steps:?}");
+        assert!(img.width <= 1568 && img.height <= 1568, "{}x{}", img.width, img.height);
         // Revisits are known as the same screen.
-        let room: Vec<usize> = (0..8).filter(|&i| img.labels[i] == "step 7" || img.labels[i] == "step 11").collect();
+        let room: Vec<usize> = (0..n).filter(|&i| img.labels[i] == "step 7" || img.labels[i] == "step 11").collect();
         if let [a, b] = room[..] {
             assert!(img.same_screen(a + 1, b + 1));
         }
+    }
+
+    /// `shade` with a bright band over the top `share` of the picture.
+    fn frame_with_band(shade: u8, share: f32) -> CapturedFrame {
+        let mut img = RgbImage::from_pixel(640, 384, Rgb([shade, shade, shade]));
+        for y in 0..(384.0 * share) as u32 {
+            for x in 0..640 {
+                img.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        frame_from(img)
+    }
+
+    #[test]
+    fn a_key_screen_on_show_for_one_step_late_in_the_run_is_kept_with_its_states() {
+        // Lobby; seven other pages; the room for one step, where a seat then fills (15% of the
+        // picture); a dialog; back to the lobby.
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(10), None);
+        log.observed(2, &frame(10), None);
+        for (i, shade) in [30u8, 50, 70, 90, 110, 130, 150].into_iter().enumerate() {
+            log.observed(i as u32 + 3, &frame(shade), None);
+        }
+        log.observed(10, &frame(200), None);
+        log.observed(11, &frame_with_band(200, 0.15), None);
+        log.observed(12, &frame(225), None);
+        log.observed(13, &frame(10), None);
+        let img = log.review_image(&frame(10), None);
+        for step in ["step 10", "step 11", "step 12"] {
+            assert!(img.labels.iter().any(|l| l == step), "{step} missing: {:?}", img.labels);
+        }
+        assert_eq!(img.labels.last().unwrap(), "now (same picture since step 13)");
+        assert!(img.labels.len() > MAX_REVIEW_FRAMES && img.labels.len() <= MAX_REVIEW_FRAMES_WIDE);
     }
 
     #[test]
@@ -850,16 +878,6 @@ mod tests {
         assert_eq!(kept[REVIEW_LOG_HEAD], "... (60 more inputs) ...");
         assert_eq!(kept.last().unwrap(), "step 100: click 1 1 -> ok");
         assert_eq!(review_log(&lines[..40]), lines[..40].to_vec());
-    }
-
-    #[test]
-    fn spread_ranks_put_both_ends_and_the_middle_first() {
-        let rank = spread_rank(5);
-        let mut order: Vec<usize> = (0..5).collect();
-        order.sort_by_key(|&i| rank[i]);
-        assert_eq!(order, vec![4, 0, 2, 1, 3]);
-        assert!(spread_rank(0).is_empty());
-        assert_eq!(spread_rank(1), vec![0]);
     }
 
     #[test]
