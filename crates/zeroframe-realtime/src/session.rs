@@ -16,7 +16,7 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_engine::prompt::{build_verify_system_prompt, build_verify_user_prompt, parse_verdicts};
-use zeroframe_engine::review::{REVIEW_LOG_LINES, checklist, input_log_line};
+use zeroframe_engine::review::{REVIEW_LOG_LINES, ReviewMode, checklist, input_log_line};
 use zeroframe_engine::{
     ExecutionContext, KeyframeLog, ScreenWatch, bind_target, build_system_prompt, build_user_prompt,
     ensure_target_focused, execute_action, executor::wait_for_screen_stable,
@@ -430,6 +430,10 @@ impl RealtimeAgentRunner {
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
                     if action.is_input() {
                         step_inputs += 1;
+                        if step_inputs == 1 {
+                            // What the screen did by itself before this step's first input.
+                            keyframes.learned(watch.ambient().as_ref());
+                        }
                     }
                     history.push(outcome.history_line());
                     input_log.extend(input_log_line(step, &action, &outcome));
@@ -488,6 +492,9 @@ impl RealtimeAgentRunner {
             );
             prev_step_inputs = step_inputs;
 
+            if step_inputs == 0 {
+                keyframes.learned(watch.ambient().as_ref());
+            }
             if let Some(claim) = claimed_done.filter(|_| !finished_run) {
                 let fresh = self
                     .platform
@@ -518,7 +525,7 @@ impl RealtimeAgentRunner {
                 let prompt = format!(
                     "{}\n\n{}",
                     build_verify_system_prompt(),
-                    build_verify_user_prompt(&opts.task, &checks, &shots, inputs, &facts)
+                    build_verify_user_prompt(&opts.task, &checks, &shots, inputs, &facts, ReviewMode::Standard)
                 );
                 let reply = self
                     .realtime_reply(transport, opts.provider, &shots.jpeg, &prompt, opts.turn_timeout_ms)

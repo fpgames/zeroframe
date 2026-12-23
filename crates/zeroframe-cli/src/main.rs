@@ -12,7 +12,8 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::{StreamingActionParser, parse_script};
 use zeroframe_engine::{
-    AgentRunner, ExecutionContext, RunOptions, SuiteRunOptions, SuiteRunner, TestSuiteSpec,
+    AgentRunner, ExecutionContext, ReplayCase, ReviewInput, ReviewMode, RunOptions, SuiteRunOptions, SuiteRunner,
+    TestSuiteSpec, rebuild_review, review as review_run,
     bind_target, ensure_target_focused, execute_batch,
 };
 use zeroframe_mcp::{McpState, serve_http, serve_stdio};
@@ -165,6 +166,9 @@ enum Command {
         junit: Option<PathBuf>,
         #[arg(long)]
         fail_fast: bool,
+        /// How the reviewer checks AI cases: standard | describe | close_look (over the suite file)
+        #[arg(long)]
+        review: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -188,8 +192,40 @@ enum Command {
         max_steps: u32,
         #[arg(long)]
         trace_dir: Option<PathBuf>,
+        /// How the reviewer checks the result: standard | describe | close_look
+        #[arg(long, default_value = "standard")]
+        review: String,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Re-run the review of a saved run from its trace, without the game (compare review modes or
+    /// models on runs already made)
+    Review {
+        /// Run directory holding trace.jsonl and its screenshots (…/<run-id>/)
+        run_dir: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        /// standard | describe | close_look
+        #[arg(long, default_value = "standard")]
+        review: String,
+        /// Suite file the run came from; with --case, checks come from the case
+        #[arg(long)]
+        suite: Option<PathBuf>,
+        /// Case name in --suite
+        #[arg(long)]
+        case: Option<String>,
+        /// Review as at this step instead of the run's last review
+        #[arg(long)]
+        at_step: Option<u32>,
+        /// Ask this many times (the same request can be judged differently)
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        /// Only rebuild and print what the reviewer would get; no model call
+        #[arg(long)]
+        prompt_only: bool,
+        /// Save the review image (and with a model, each transcript) into this directory
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Run a native low-latency realtime multimodal session (OpenAI Realtime, Gemini Live, Doubao Seed-Realtime, Qwen-Omni-Realtime)
     Realtime {
@@ -534,8 +570,10 @@ async fn main() -> Result<()> {
             html,
             junit,
             fail_fast,
+            review,
             dry_run,
         } => {
+            let review_override = review.as_deref().map(parse_review_mode).transpose()?;
             let (spec, base_dir) = if let Some(inline) = text {
                 (
                     TestSuiteSpec::from_text_cases(&inline, "Inline Text QA Suite")?,
@@ -570,6 +608,7 @@ async fn main() -> Result<()> {
                 junit_path: junit,
                 config: cfg,
                 provider_override: None,
+                review_override,
             };
             let stop = Arc::new(AtomicBool::new(false));
             let report = runner.run(&spec, &base_dir, opts, stop).await?;
@@ -598,8 +637,10 @@ async fn main() -> Result<()> {
             model,
             max_steps,
             trace_dir,
+            review,
             dry_run,
         } => {
+            let review_mode = parse_review_mode(&review)?;
             let resolved = cfg.resolve_provider(model.as_deref())?;
             eprintln!(
                 "[ZeroFrame] provider={} ({:?}) model={} coord={:?}",
@@ -621,11 +662,106 @@ async fn main() -> Result<()> {
                 jpeg_quality: cfg.jpeg_quality,
                 max_steps,
                 trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
+                review_mode,
                 ..Default::default()
             };
             let stop = Arc::new(AtomicBool::new(false));
             let report = runner.run(opts, stop).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Review {
+            run_dir,
+            model,
+            review,
+            suite,
+            case,
+            at_step,
+            repeat,
+            prompt_only,
+            out,
+        } => {
+            let mode = parse_review_mode(&review)?;
+            let spec = suite.as_deref().map(TestSuiteSpec::from_file).transpose()?;
+            let case_spec = match (&spec, case.as_deref()) {
+                (Some(spec), Some(name)) => Some(
+                    spec.cases
+                        .iter()
+                        .find(|c| c.name == name)
+                        .ok_or_else(|| anyhow::anyhow!("no case `{name}` in the suite"))?,
+                ),
+                (Some(_), None) => anyhow::bail!("--suite needs --case"),
+                (None, Some(_)) => anyhow::bail!("--case needs --suite"),
+                (None, None) => None,
+            };
+            let replay_case = case_spec.map(|c| ReplayCase {
+                case: c,
+                check_steps: c.check_steps.unwrap_or(spec.as_ref().is_some_and(|s| s.check_steps)),
+            });
+            let rebuilt = rebuild_review(&run_dir, at_step, replay_case)?;
+            if let Some(dir) = out.as_ref() {
+                std::fs::create_dir_all(dir)?;
+                std::fs::write(dir.join(format!("step{:03}_review.jpg", rebuilt.step)), &rebuilt.shots.jpeg)?;
+            }
+            let checks: Vec<serde_json::Value> = rebuilt
+                .checks
+                .iter()
+                .map(|c| serde_json::json!({ "kind": c.kind.name(), "text": c.text }))
+                .collect();
+            let mut result = serde_json::json!({
+                "run_dir": run_dir.display().to_string(),
+                "step": rebuilt.step,
+                "mode": review,
+                "screenshots": rebuilt.shots.shot_lines(),
+                "screenshot_details": rebuilt.shots.details,
+                "checks": checks,
+                "inputs": rebuilt.inputs,
+                "facts": rebuilt.facts,
+            });
+            if prompt_only {
+                result["system"] = serde_json::json!(zeroframe_engine::prompt::build_verify_system_prompt_for(mode));
+                result["user"] = serde_json::json!(zeroframe_engine::prompt::build_verify_user_prompt(
+                    &rebuilt.task,
+                    &rebuilt.checks,
+                    &rebuilt.shots,
+                    &rebuilt.inputs,
+                    &rebuilt.facts,
+                    mode
+                ));
+            } else {
+                let resolved = cfg.resolve_provider(model.as_deref())?;
+                eprintln!("[ZeroFrame Review] provider={} model={} mode={review}", resolved.id, resolved.model);
+                result["model"] = serde_json::json!(format!("{}:{}", resolved.id, resolved.model));
+                let provider = build_provider(resolved)?;
+                let mut usage = TokenUsage::default();
+                let mut runs = Vec::new();
+                for i in 1..=repeat.max(1) {
+                    let outcome = review_run(
+                        provider.as_ref(),
+                        &ReviewInput {
+                            task: &rebuilt.task,
+                            checks: &rebuilt.checks,
+                            shots: &rebuilt.shots,
+                            inputs: &rebuilt.inputs,
+                            facts: &rebuilt.facts,
+                            mode,
+                        },
+                        &mut usage,
+                    )
+                    .await;
+                    if let Some(dir) = out.as_ref() {
+                        std::fs::write(dir.join(format!("step{:03}_review_{i}.txt", rebuilt.step)), &outcome.transcript)?;
+                    }
+                    let passed = !outcome.checks.is_empty() && outcome.checks.iter().all(|c| c.passed());
+                    runs.push(serde_json::json!({
+                        "passed": passed,
+                        "verification": outcome.checks,
+                        "transcript": outcome.transcript,
+                    }));
+                }
+                result["runs"] = serde_json::json!(runs);
+                result["token_usage"] = serde_json::to_value(&usage)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Realtime {
             task,
@@ -753,4 +889,8 @@ async fn run_benchmarks(platform: &Arc<dyn DesktopPlatform>, frames: usize) -> R
         }
     }
     Ok(())
+}
+
+fn parse_review_mode(s: &str) -> Result<ReviewMode> {
+    ReviewMode::parse(s).ok_or_else(|| anyhow::anyhow!("unknown review mode `{s}` (expected standard | describe | close_look)"))
 }

@@ -553,3 +553,110 @@ cases:
     let retry = provider.agent_prompts().last().cloned().unwrap();
     assert!(retry.contains("before step 1"), "{retry}");
 }
+
+#[tokio::test]
+async fn a_closer_look_must_confirm_every_pass() {
+    let dir = std::env::temp_dir().join(format!("zf-close-look-{}", std::process::id()));
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "done \"shop open\"\n", "done \"shop open\"\n"],
+        vec![
+            "#1: lobby\n#2: shop dialog\npass 1 #2 \"shop dialog\"\n",
+            "#2: settings page with a volume slider\nreject \"it is the settings page, not the shop\"\n",
+            "#1: lobby\n#2: shop dialog\npass 1 #2 \"shop dialog with items\"\n",
+            "#2: shop dialog listing items and prices\nconfirm\n",
+        ],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The shop is open".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                trace_dir: Some(dir.clone()),
+                ..opts("open the shop")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    assert_eq!(provider.reviews(), 4);
+    let requests = provider.requests.lock().unwrap().clone();
+    let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
+    assert!(reviews[0].system.contains("First, before judging anything, write one line per screenshot"));
+    assert!(reviews[1].system.contains("closer look"));
+    assert!(reviews[1].user.contains("Evidence named in the first review: \"shop dialog\""), "{}", reviews[1].user);
+    assert!(reviews[1].user.contains("#2 now"), "{}", reviews[1].user);
+    // The rejected closer look sent the tester back to work with the reason.
+    let retry = provider.agent_prompts().last().cloned().unwrap();
+    assert!(retry.contains("did not confirm it: it is the settings page"), "{retry}");
+    // Every review's prompts and replies are kept next to the trace.
+    let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let transcripts: Vec<String> = std::fs::read_dir(&run_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with("_verify.txt"))
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect();
+    assert_eq!(transcripts.len(), 2);
+    assert!(transcripts.iter().any(|t| t.contains("== closer look: The shop is open (#2) ==") && t.contains("reject")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_saved_run_can_be_reviewed_again_offline() {
+    let dir = std::env::temp_dir().join(format!("zf-replay-{}", std::process::id()));
+    let provider = Scripted::new(
+        vec!["click 500 500\ncheckpoint \"shop_open\"\n", "press esc\n", "done \"shop opened and closed\"\n"],
+        vec!["pass 1 #2,#3 \"shop dialog in #2, closed again in #3\"\n"],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The shop opens, and closing it returns to the main screen".into()],
+                trace_dir: Some(dir.clone()),
+                ..opts("open and close the shop")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    let live = provider.requests.lock().unwrap().iter().find(|r| is_review(r)).cloned().unwrap();
+
+    let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let rebuilt = zeroframe_engine::rebuild_review(&run_dir, None, None).unwrap();
+    assert_eq!(rebuilt.step, 3);
+    // The same screenshots, labels and inputs the live review was shown.
+    for line in rebuilt.shots.shot_lines() {
+        let label = line.split(':').next().unwrap();
+        assert!(live.user.contains(label), "`{label}` not in the live review: {}", live.user);
+    }
+    assert_eq!(rebuilt.shots.len(), 3);
+    assert_eq!(rebuilt.shots.details[1], "steps 1-2 (checkpoint \"shop_open\")");
+    assert_eq!(rebuilt.checks.len(), 1);
+    assert_eq!(rebuilt.checks[0].text, "The shop opens, and closing it returns to the main screen");
+    for input in &rebuilt.inputs {
+        assert!(live.user.contains(input.as_str()), "`{input}` not in the live review: {}", live.user);
+    }
+    assert_eq!(rebuilt.inputs.len(), 2);
+
+    // Reviewed again, here with a closer look.
+    let again = Scripted::new(vec![], vec!["#1: lobby\n#2: shop\n#3: lobby\npass 1 #2,#3 \"shop, then lobby\"\n", "#2: shop\n#3: lobby\nconfirm\n"]);
+    let mut usage = zeroframe_core::TokenUsage::default();
+    let out = zeroframe_engine::review(
+        again.as_ref(),
+        &zeroframe_engine::ReviewInput {
+            task: &rebuilt.task,
+            checks: &rebuilt.checks,
+            shots: &rebuilt.shots,
+            inputs: &rebuilt.inputs,
+            facts: &rebuilt.facts,
+            mode: zeroframe_engine::ReviewMode::CloseLook,
+        },
+        &mut usage,
+    )
+    .await;
+    assert!(out.checks[0].passed(), "{:#?}", out.checks);
+    assert_eq!(usage.llm_turns, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

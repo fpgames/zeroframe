@@ -8,6 +8,7 @@
 
 use anyhow::{Result, bail};
 
+use crate::review::ReviewMode;
 use crate::suite::{
     BeforeEachScript, CaseExpectations, SuiteCaseKind, SuiteCaseSpec, TestSuiteSpec,
 };
@@ -25,6 +26,7 @@ struct RawCaseBlock {
     expected: Vec<String>,
     preconditions: Vec<String>,
     check_steps: Option<bool>,
+    review: Option<ReviewMode>,
 }
 
 /// Which list plain lines of a case go to.
@@ -71,6 +73,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
     let mut suite_default_max_steps: Option<u32> = None;
     let mut suite_fail_fast = false;
     let mut suite_check_steps = false;
+    let mut suite_review: Option<ReviewMode> = None;
     let mut before_each_lines: Vec<String> = Vec::new();
 
     let mut cases: Vec<RawCaseBlock> = Vec::new();
@@ -205,6 +208,16 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                             cur.check_steps = Some(on);
                         } else {
                             suite_check_steps = on;
+                        }
+                        continue;
+                    }
+                }
+                "review" | "复核" | "复核方式" => {
+                    if let Some(mode) = ReviewMode::parse(val) {
+                        if let Some(ref mut cur) = current {
+                            cur.review = Some(mode);
+                        } else {
+                            suite_review = Some(mode);
                         }
                         continue;
                     }
@@ -350,6 +363,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                 expected: b.expected,
                 preconditions: b.preconditions,
                 check_steps: b.check_steps,
+                review: b.review,
                 expect,
             }
         })
@@ -369,6 +383,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
         freeze_threshold_steps: 4,
         fail_fast: suite_fail_fast,
         check_steps: suite_check_steps,
+        review: suite_review,
         before_each: if before_each_lines.is_empty() {
             None
         } else {
@@ -557,6 +572,7 @@ done "ESC menu verified"
         let md = r#"
 窗口: DemoGame
 核对步骤: 是
+复核: 细看
 
 ## 用例1：切换账号进入训练场
 前置条件：
@@ -575,6 +591,7 @@ Expected: Menu is shown
 "#;
         let spec = parse_text_suite(md, "fallback").unwrap();
         assert!(spec.check_steps);
+        assert_eq!(spec.review, Some(ReviewMode::CloseLook));
         let a = &spec.cases[0];
         assert_eq!(a.preconditions, vec!["使用账号 test02 登录"]);
         assert_eq!(a.steps, vec!["切换账号为 test02", "从选人页进入训练场"]);

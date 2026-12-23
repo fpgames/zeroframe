@@ -31,6 +31,7 @@ use crate::executor::{
     BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused, execute_action,
     learn_animation,
 };
+use crate::review::ReviewMode;
 use crate::runner::{AgentRunner, RunOptions};
 use crate::screen::ScreenWatch;
 
@@ -151,6 +152,9 @@ pub struct SuiteCaseSpec {
     /// suite's `check_steps`.
     #[serde(default)]
     pub check_steps: Option<bool>,
+    /// How the reviewer looks at the run. Default: the suite's `review`.
+    #[serde(default)]
+    pub review: Option<ReviewMode>,
     #[serde(default)]
     pub expect: CaseExpectations,
 }
@@ -250,6 +254,9 @@ pub struct TestSuiteSpec {
     /// Default for every case's `check_steps`.
     #[serde(default)]
     pub check_steps: bool,
+    /// Default for every case's `review` (`standard`, `describe` or `close_look`).
+    #[serde(default)]
+    pub review: Option<ReviewMode>,
     pub cases: Vec<SuiteCaseSpec>,
 }
 
@@ -309,6 +316,8 @@ pub struct SuiteRunOptions {
     pub config: ZeroFrameConfig,
     /// Optional pre-built vision provider (primarily for deterministic testing of AI suite cases).
     pub provider_override: Option<Arc<dyn VisionProvider>>,
+    /// Review mode for every AI case, over what the suite says.
+    pub review_override: Option<ReviewMode>,
 }
 
 impl Default for SuiteRunOptions {
@@ -323,6 +332,7 @@ impl Default for SuiteRunOptions {
             junit_path: None,
             config: ZeroFrameConfig::default(),
             provider_override: None,
+            review_override: None,
         }
     }
 }
@@ -1013,6 +1023,7 @@ impl SuiteRunner {
             preconditions: case.preconditions.clone(),
             checked_steps: if check_steps { case.steps.clone() } else { Vec::new() },
             review_task: Some(case.review_context(check_steps)),
+            review_mode: opts.review_override.or(case.review).or(spec.review).unwrap_or_default(),
             target: target.clone(),
             mode,
             cursor_speed: spec.cursor_speed.unwrap_or(CursorSpeed::Fast),

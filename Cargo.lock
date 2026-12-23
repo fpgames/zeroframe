@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "zeroframe-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "zeroframe-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2332,7 +2332,7 @@ dependencies = [
 
 [[package]]
 name = "zeroframe-dsl"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "thiserror",
@@ -2341,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "zeroframe-engine"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "zeroframe-mcp"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "zeroframe-platform"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "cc",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "zeroframe-providers"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "zeroframe-realtime"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-trait",

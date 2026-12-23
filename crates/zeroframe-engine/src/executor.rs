@@ -621,6 +621,7 @@ pub async fn execute_action(
             wait_saved_ms: saved_ms,
             ok,
             error: error.clone(),
+            note: note.clone(),
         });
     }
 

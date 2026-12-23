@@ -791,6 +791,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                         junit_path: None,
                         config: state.config.clone(),
                         provider_override: None,
+                        review_override: None,
                     },
                     state.stop_flag.clone(),
                 )

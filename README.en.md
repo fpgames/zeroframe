@@ -235,6 +235,15 @@ Expected:
 
 In YAML use `preconditions:` and `check_steps: true` (suite-wide or per case). The reviewer sees only the screenshots, their step numbers, how much each differs from the previous one as measured by the engine, and the inputs actually sent; never the tester's checkpoint names or summary.
 
+**Review modes** (`review: close_look` in YAML, `review: close_look` / `复核: 细看` in text cases, `--review close_look` on the command line):
+- `standard` (default): one review.
+- `describe`: the reviewer first writes what each screenshot shows (screen, tab, readable text), then judges.
+- `close_look`: as `describe`, then every check it passed is looked at again on its cited screenshots alone, shown larger, and must be confirmed there (one more model call per check).
+
+Each review's full prompts and replies are saved next to the trace as `stepNNN_verify.txt`.
+
+**Review a saved run again, offline**: `zeroframe review <run-dir> --model gemini:gemini-2.5-flash --review close_look [--suite FILE --case NAME] [--repeat 3] [--out DIR]` rebuilds the review from `trace.jsonl` and the saved screenshots (screens, steps, inputs sent), so a run can be judged again with another model or mode without the game; `--prompt-only` prints what was rebuilt without calling a model.
+
 Outputs in `runs/qa/suite-*/`: **`suite-report.html`** (single-file keyframe timeline + Token KPIs), **`suite-report.json`**, and **`junit.xml`**.
 
 #### B. Zero-Token Deterministic DSL / YAML Suites (CI Regression)

@@ -255,6 +255,15 @@ zeroframe suite --window "MyGame" --model doubao:doubao-seed-2-2-turbo-261215 --
 
 YAML 里对应 `preconditions:` 和 `check_steps: true`（可写在套件或单个用例上）。复核员只看到截图、步骤号、引擎测得的"与上一张相比画面变了多少"和实际发出的输入，看不到测试模型自己起的检查点名和总结。
 
+**复核方式**（`复核: 细看` / YAML `review: close_look` / 命令行 `--review close_look`）：
+- `standard`（默认）：一次复核。
+- `describe`：复核员先逐张写出每张截图是什么页面、能读到什么字，再下结论。
+- `close_look`：在 `describe` 基础上，每条判为通过的检查再把它引用的截图单独放大看一遍，确认了才算通过（每条多一次模型调用）。
+
+每次复核的完整提示词和回复都存在 trace 目录的 `stepNNN_verify.txt`。
+
+**离线重判已有的实跑**：`zeroframe review <run目录> --model gemini:gemini-2.5-flash --review close_look [--suite 用例文件 --case 用例名] [--repeat 3] [--out 输出目录]`。它从 `trace.jsonl` 和保存的截图还原当时的复核（截图、步骤、发出的输入），不用游戏就能换模型或复核方式重判；加 `--prompt-only` 只打印还原出的内容，不调模型。
+
 跑完在 `runs/qa/suite-*/` 下直接打开：
 - **`suite-report.html`**：单文件可视化时间线（内嵌关键帧截图 + Token 消耗面板）
 - **`suite-report.json`** & **`junit.xml`**：CI 流水线直接采集

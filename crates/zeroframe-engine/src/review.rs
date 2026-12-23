@@ -10,7 +10,8 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ImageFormat, Rgb, RgbImage};
-use zeroframe_core::{AmbientModel, CapturedFrame, LumaGrid, changed_beyond_animation, changed_share};
+use serde::{Deserialize, Serialize};
+use zeroframe_core::{AmbientModel, CapturedFrame, LumaGrid, MotionMask, change_score};
 use zeroframe_dsl::Action;
 
 use crate::executor::ActionOutcome;
@@ -25,14 +26,62 @@ const NEW_STAGE_SHARE: f32 = 0.2;
 /// Input log lines the reviewer sees, most recent last.
 pub const REVIEW_LOG_LINES: usize = 40;
 
+/// How the reviewer looks at a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    /// One review of the run's screenshots.
+    #[default]
+    Standard,
+    /// The reviewer first writes what each screenshot shows, then judges.
+    Describe,
+    /// As `describe`; then each check it passed is looked at again on its cited screenshots alone,
+    /// shown larger, and has to be confirmed there.
+    CloseLook,
+}
+
+impl ReviewMode {
+    pub fn describes(self) -> bool {
+        self != Self::Standard
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "standard" | "标准" => Some(Self::Standard),
+            "describe" | "描述" | "先描述" => Some(Self::Describe),
+            "close_look" | "closelook" | "细看" | "复看" => Some(Self::CloseLook),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Keyframe {
     first_step: u32,
     last_step: u32,
     jpeg: Vec<u8>,
     luma: LumaGrid,
+    /// The screen's own animation, learned while it was on show.
+    mask: Option<MotionMask>,
     /// Checkpoints taken on this picture. For the human report only: the reviewer never sees them.
     checkpoints: Vec<String>,
+}
+
+fn mask_of(ambient: Option<&AmbientModel>) -> Option<MotionMask> {
+    ambient.filter(|a| a.is_ready()).and_then(|a| a.mask())
+}
+
+/// Cells that differ between two screens, ignoring what either was seen animating.
+fn changed_cells(a: &LumaGrid, a_mask: Option<&MotionMask>, b: &LumaGrid, b_mask: Option<&MotionMask>) -> usize {
+    let mut mask = MotionMask::for_grid(b);
+    for m in [a_mask, b_mask].into_iter().flatten() {
+        mask.union(m);
+    }
+    change_score(a, b, &mask).outside
+}
+
+fn share(cells: usize, grid: &LumaGrid) -> f32 {
+    cells as f32 / grid.samples.len().max(1) as f32
 }
 
 impl Keyframe {
@@ -82,6 +131,10 @@ pub struct ReviewImage {
     pub changed: Vec<Option<f32>>,
     /// `same[a * n + b]`: screenshots `#a+1` and `#b+1` are the same picture.
     same: Vec<bool>,
+    /// Each screenshot on its own, for a closer look.
+    tiles: Vec<Vec<u8>>,
+    tile_aspect: f64,
+    tile_width: u32,
 }
 
 impl ReviewImage {
@@ -95,8 +148,37 @@ impl ReviewImage {
             details: labels.clone(),
             changed: (0..n).map(|i| (i > 0).then_some(1.0)).collect(),
             same: (0..n * n).map(|k| k / n == k % n).collect(),
+            tiles: Vec::new(),
+            tile_aspect: 9.0 / 16.0,
+            tile_width: 1280,
             labels,
         }
+    }
+
+    /// Only the screenshots `shots` (numbered from 1), larger, each badge keeping its number in the
+    /// run: `(jpeg, width, height)`. `None` when a screenshot is not available.
+    pub fn close_sheet(&self, shots: &[usize]) -> Option<(Vec<u8>, u32, u32)> {
+        let tiles: Vec<&[u8]> = shots
+            .iter()
+            .map(|&k| self.tiles.get(k.wrapping_sub(1)).map(Vec::as_slice))
+            .collect::<Option<_>>()?;
+        let numbers: Vec<u32> = shots.iter().map(|&k| k as u32).collect();
+        contact_sheet(&tiles, &numbers, self.tile_aspect, self.tile_width)
+    }
+
+    /// Like [`described`](Self::described), with the given pairs (numbered from 1) known to be
+    /// the same picture.
+    #[doc(hidden)]
+    pub fn described_with_same(labels: Vec<String>, pairs: &[(usize, usize)]) -> Self {
+        let mut img = Self::described(labels);
+        let n = img.len();
+        for &(a, b) in pairs {
+            if a >= 1 && b >= 1 && a <= n && b <= n {
+                img.same[(a - 1) * n + (b - 1)] = true;
+                img.same[(b - 1) * n + (a - 1)] = true;
+            }
+        }
+        img
     }
 
     pub fn len(&self) -> usize {
@@ -133,15 +215,14 @@ impl ReviewImage {
             .collect()
     }
 
-    fn measured(&mut self, lumas: &[&LumaGrid], ambient: Option<&AmbientModel>) {
-        let n = lumas.len();
-        self.changed = (0..n)
-            .map(|i| (i > 0).then(|| changed_share(lumas[i - 1], lumas[i], ambient)))
-            .collect();
+    fn measured(&mut self, shots: &[(&LumaGrid, Option<&MotionMask>)]) {
+        let n = shots.len();
+        let cells = |a: usize, b: usize| changed_cells(shots[a].0, shots[a].1, shots[b].0, shots[b].1);
+        self.changed = (0..n).map(|i| (i > 0).then(|| share(cells(i - 1, i), shots[i].0))).collect();
         self.same = (0..n * n)
             .map(|k| {
                 let (a, b) = (k / n, k % n);
-                a == b || !changed_beyond_animation(lumas[a.min(b)], lumas[a.max(b)], ambient, SAME_PICTURE_CELLS)
+                a == b || cells(a.min(b), a.max(b)) < SAME_PICTURE_CELLS
             })
             .collect();
     }
@@ -158,19 +239,38 @@ impl KeyframeLog {
         self.add(step, frame, Some(name), ambient);
     }
 
+    /// What the screen did by itself while the latest screen was on show (learned before the
+    /// step's first input): ignored when comparing it with other screens.
+    pub fn learned(&mut self, ambient: Option<&AmbientModel>) {
+        if let (Some(last), Some(mask)) = (self.frames.last_mut(), mask_of(ambient)) {
+            match last.mask.as_mut() {
+                Some(m) => m.union(&mask),
+                None => last.mask = Some(mask),
+            }
+        }
+    }
+
     fn add(&mut self, step: u32, frame: &CapturedFrame, name: Option<&str>, ambient: Option<&AmbientModel>) {
-        if let Some(last) = self.frames.last_mut()
-            && !changed_beyond_animation(&last.luma, &frame.luma, ambient, SAME_PICTURE_CELLS)
-        {
-            last.last_step = step;
-            last.checkpoints.extend(name.map(str::to_string));
-            return;
+        let now_mask = mask_of(ambient);
+        if let Some(last) = self.frames.last_mut() {
+            let mut known = last.mask.clone();
+            if let (Some(k), Some(n)) = (known.as_mut(), now_mask.as_ref()) {
+                k.union(n);
+            } else if known.is_none() {
+                known = now_mask.clone();
+            }
+            if changed_cells(&last.luma, known.as_ref(), &frame.luma, None) < SAME_PICTURE_CELLS {
+                last.last_step = step;
+                last.checkpoints.extend(name.map(str::to_string));
+                return;
+            }
         }
         self.frames.push(Keyframe {
             first_step: step,
             last_step: step,
             jpeg: frame.jpeg.clone(),
             luma: frame.luma.clone(),
+            mask: None,
             checkpoints: name.map(str::to_string).into_iter().collect(),
         });
     }
@@ -186,7 +286,7 @@ impl KeyframeLog {
     /// At most `MAX_REVIEW_FRAMES - 1` of the first `end` screens, back in time order: the first
     /// screen, how each stage of the run (a page or screen) ended and began, then checkpoints and
     /// other screens spread over the run.
-    fn pick(&self, end: usize, ambient: Option<&AmbientModel>) -> Vec<usize> {
+    fn pick(&self, end: usize) -> Vec<usize> {
         let room = MAX_REVIEW_FRAMES - 1;
         if end <= room {
             return (0..end).collect();
@@ -194,7 +294,8 @@ impl KeyframeLog {
         let mut stages: Vec<(usize, usize)> = Vec::new();
         let mut start = 0;
         for i in 1..end {
-            if changed_share(&self.frames[start].luma, &self.frames[i].luma, ambient) >= NEW_STAGE_SHARE {
+            let (a, b) = (&self.frames[start], &self.frames[i]);
+            if share(changed_cells(&a.luma, a.mask.as_ref(), &b.luma, b.mask.as_ref()), &b.luma) >= NEW_STAGE_SHARE {
                 stages.push((start, i - 1));
                 start = i;
             }
@@ -226,23 +327,25 @@ impl KeyframeLog {
     /// time order. With no earlier screens, `now` is sent as it is.
     pub fn review_image(&self, now: &CapturedFrame, ambient: Option<&AmbientModel>) -> ReviewImage {
         // The latest screen may still be on show: then it is the current one.
+        let now_mask = mask_of(ambient);
         let mut end = self.frames.len();
         let mut now_label = "now".to_string();
         let mut now_detail = now_label.clone();
         if let Some(last) = self.frames.last()
-            && !changed_beyond_animation(&last.luma, &now.luma, ambient, SAME_PICTURE_CELLS)
+            && changed_cells(&last.luma, last.mask.as_ref(), &now.luma, now_mask.as_ref()) < SAME_PICTURE_CELLS
         {
             end -= 1;
             now_label = format!("now (same picture since step {})", last.first_step);
             now_detail = with_checkpoints(now_label.clone(), &last.checkpoints);
         }
-        let earlier: Vec<&Keyframe> = self.pick(end, ambient).into_iter().map(|i| &self.frames[i]).collect();
+        let earlier: Vec<&Keyframe> = self.pick(end).into_iter().map(|i| &self.frames[i]).collect();
         let mut labels: Vec<String> = earlier.iter().map(|k| k.label()).collect();
         let mut details: Vec<String> = earlier.iter().map(|k| k.detail()).collect();
         labels.push(now_label.clone());
         details.push(now_detail.clone());
-        let mut lumas: Vec<&LumaGrid> = earlier.iter().map(|k| &k.luma).collect();
-        lumas.push(&now.luma);
+        let mut measures: Vec<(&LumaGrid, Option<&MotionMask>)> =
+            earlier.iter().map(|k| (&k.luma, k.mask.as_ref())).collect();
+        measures.push((&now.luma, now_mask.as_ref()));
 
         let alone = |label: String, detail: String| {
             let mut img = ReviewImage::described(vec![label]);
@@ -250,6 +353,9 @@ impl KeyframeLog {
             img.jpeg = now.jpeg.clone();
             img.width = now.width;
             img.height = now.height;
+            img.tiles = vec![now.jpeg.clone()];
+            img.tile_aspect = now.height.max(1) as f64 / now.width.max(1) as f64;
+            img.tile_width = now.width;
             img
         };
         if earlier.is_empty() {
@@ -258,7 +364,8 @@ impl KeyframeLog {
         let mut tiles: Vec<&[u8]> = earlier.iter().map(|k| k.jpeg.as_slice()).collect();
         tiles.push(&now.jpeg);
         let aspect = now.height.max(1) as f64 / now.width.max(1) as f64;
-        match contact_sheet(&tiles, aspect) {
+        let numbers: Vec<u32> = (1..=tiles.len() as u32).collect();
+        match contact_sheet(&tiles, &numbers, aspect, now.width) {
             Some((jpeg, width, height)) => {
                 let mut img = ReviewImage {
                     jpeg,
@@ -268,8 +375,11 @@ impl KeyframeLog {
                     details,
                     changed: Vec::new(),
                     same: Vec::new(),
+                    tiles: tiles.iter().map(|t| t.to_vec()).collect(),
+                    tile_aspect: aspect,
+                    tile_width: now.width,
                 };
-                img.measured(&lumas, ambient);
+                img.measured(&measures);
                 img
             }
             None => alone(now_label, now_detail),
@@ -348,6 +458,11 @@ pub fn checklist(task: &str, preconditions: &[String], steps: &[String], expecta
 /// Actions that only carry the tester's own words (checkpoint names, assert, say, done, fail) and
 /// inspection are left out.
 pub fn input_log_line(step: u32, action: &Action, outcome: &ActionOutcome) -> Option<String> {
+    input_log_text(step, action, &outcome.history_line())
+}
+
+/// [`input_log_line`] from an action and its result line (`click 500 500 -> ok`).
+pub fn input_log_text(step: u32, action: &Action, result_line: &str) -> Option<String> {
     match action {
         Action::Checkpoint { .. }
         | Action::Assert { .. }
@@ -355,21 +470,22 @@ pub fn input_log_line(step: u32, action: &Action, outcome: &ActionOutcome) -> Op
         | Action::Done { .. }
         | Action::Fail { .. }
         | Action::Inspect { .. } => None,
-        _ => Some(format!("step {step}: {}", outcome.history_line())),
+        _ => Some(format!("step {step}: {result_line}")),
     }
 }
 
 const GAP: u32 = 6;
 
-/// Lay out JPEG screenshots in a grid, number each in its top-left corner, and stay within the
-/// vision patch budget (about 1.2 MP, long edge <= 1568 px).
-fn contact_sheet(tiles: &[&[u8]], aspect: f64) -> Option<(Vec<u8>, u32, u32)> {
+/// Lay out JPEG screenshots in a grid, badge each with its number in `numbers`, and stay within
+/// the vision patch budget (about 1.2 MP, long edge <= 1568 px). Tiles are never wider than
+/// `max_tile_w`, the screenshots' own width.
+fn contact_sheet(tiles: &[&[u8]], numbers: &[u32], aspect: f64, max_tile_w: u32) -> Option<(Vec<u8>, u32, u32)> {
     let n = tiles.len() as u32;
     let cols = if n <= 4 { 2 } else { 3 }.min(n.max(1));
     let rows = n.div_ceil(cols);
     let budget = 1568.0 * 784.0;
     let width = ((budget * cols as f64 / (rows as f64 * aspect)).sqrt()).min(1568.0);
-    let tile_w = ((width as u32).saturating_sub(GAP * (cols + 1)) / cols).max(64);
+    let tile_w = ((width as u32).saturating_sub(GAP * (cols + 1)) / cols).clamp(64, max_tile_w.max(64));
     let tile_h = ((tile_w as f64 * aspect).round() as u32).max(36);
     let sheet_w = tile_w * cols + GAP * (cols + 1);
     let sheet_h = tile_h * rows + GAP * (rows + 1);
@@ -390,7 +506,8 @@ fn contact_sheet(tiles: &[&[u8]], aspect: f64) -> Option<(Vec<u8>, u32, u32)> {
             let small = image::imageops::resize(&img, w, h, FilterType::Triangle);
             image::imageops::replace(&mut sheet, &small, x0 as i64, y0 as i64);
         }
-        draw_number(&mut sheet, x0, y0, (tile_w / 70).clamp(3, 8), i as u32 + 1);
+        let number = numbers.get(i).copied().unwrap_or(i as u32 + 1);
+        draw_number(&mut sheet, x0, y0, (tile_w / 70).clamp(3, 8), number);
     }
     let mut out = Vec::with_capacity(256 * 1024);
     JpegEncoder::new_with_quality(&mut out, 80)
@@ -520,6 +637,48 @@ mod tests {
         assert!(lines[1].contains("(almost the same)"), "{lines:?}");
         assert!(img.same_picture(1, 3) && !img.same_picture(1, 2) && !img.same_picture(3, 4));
         assert!(img.same_picture(2, 2));
+    }
+
+    #[test]
+    fn a_pages_own_idle_animation_does_not_make_it_a_new_screenshot() {
+        // A select page whose character idles (the box at the top flickers), then the same page again.
+        let idle = |on: bool| frame_with_box(60, if on { 0.3 } else { 0.0 });
+        let mut ambient = zeroframe_core::AmbientModel::default();
+        for i in 0..4 {
+            ambient.learn(&idle(i % 2 == 0).luma);
+        }
+        let mut log = KeyframeLog::default();
+        log.observed(1, &idle(true), None);
+        log.learned(Some(&ambient));
+        log.observed(2, &idle(false), None);
+        log.checkpoint(2, "still_select", &idle(true), None);
+        assert_eq!(log.len(), 1, "idle animation alone is the same picture");
+        // Without what the page was seen doing, the flicker would look like a change.
+        let mut naive = KeyframeLog::default();
+        naive.observed(1, &idle(true), None);
+        naive.observed(2, &idle(false), None);
+        assert_eq!(naive.len(), 2);
+        // A real change (another page) is still a new screenshot.
+        log.observed(3, &frame(200), None);
+        assert_eq!(log.len(), 2);
+        let img = log.review_image(&frame(200), None);
+        assert_eq!(img.labels, vec!["steps 1-2", "now (same picture since step 3)"]);
+    }
+
+    #[test]
+    fn a_closer_look_keeps_the_screenshots_numbers() {
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(20), None);
+        log.observed(2, &frame(120), None);
+        log.observed(3, &frame(220), None);
+        let img = log.review_image(&frame(60), None);
+        let (jpeg, w, h) = img.close_sheet(&[3]).unwrap();
+        assert!(w <= 640 + 2 * GAP && h <= 1568, "{w}x{h}");
+        let sheet = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!((sheet.width(), sheet.height()), (w, h));
+        let (_, w2, _) = img.close_sheet(&[2, 4]).unwrap();
+        assert!(w2 > w, "two tiles side by side");
+        assert!(img.close_sheet(&[9]).is_none());
     }
 
     #[test]

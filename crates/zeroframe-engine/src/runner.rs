@@ -17,11 +17,9 @@ use crate::executor::{
     ActionOutcome, BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused,
     execute_action, wait_for_screen_stable,
 };
-use crate::prompt::{
-    build_system_prompt, build_user_prompt, build_verify_system_prompt,
-    build_verify_user_prompt, parse_verdicts,
-};
-use crate::review::{CheckItem, KeyframeLog, REVIEW_LOG_LINES, checklist, input_log_line};
+use crate::prompt::{build_system_prompt, build_user_prompt};
+use crate::review::{CheckItem, KeyframeLog, REVIEW_LOG_LINES, ReviewMode, checklist, input_log_line};
+use crate::reviewer::{ReviewInput, review};
 use crate::screen::ScreenWatch;
 
 /// After this many `done` claims the reviewer could not confirm, the run fails.
@@ -44,6 +42,8 @@ pub struct RunOptions {
     pub checked_steps: Vec<String>,
     /// What the reviewer is told the run was about. `None`: the task.
     pub review_task: Option<String>,
+    /// How the reviewer looks at the run.
+    pub review_mode: ReviewMode,
     pub target: CaptureTarget,
     pub mode: ExecutionMode,
     pub cursor_speed: CursorSpeed,
@@ -65,6 +65,7 @@ impl Default for RunOptions {
             preconditions: Vec::new(),
             checked_steps: Vec::new(),
             review_task: None,
+            review_mode: ReviewMode::Standard,
             target: CaptureTarget::PrimaryDisplay,
             mode: ExecutionMode::default(),
             cursor_speed: CursorSpeed::Fast,
@@ -397,6 +398,10 @@ impl AgentRunner {
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
                     if action.is_input() {
                         step_inputs += 1;
+                        if step_inputs == 1 {
+                            // What the screen did by itself before this step's first input.
+                            keyframes.learned(watch.ambient().as_ref());
+                        }
                     }
                     facts.record(&action, &outcome);
                     history.push(outcome.history_line());
@@ -453,6 +458,9 @@ impl AgentRunner {
             );
             prev_step_inputs = step_inputs;
 
+            if step_inputs == 0 {
+                keyframes.learned(watch.ambient().as_ref());
+            }
             if let Some(claim) = claimed_done.filter(|_| !finished_run) {
                 let (fresh, checks) = self
                     .verify(&opts, &checks, &facts, &keyframes, &watch, &anomalies, &input_log, step, &mut trace, &mut token_usage)
@@ -619,39 +627,24 @@ impl AgentRunner {
         }
         let inputs = &input_log[input_log.len().saturating_sub(REVIEW_LOG_LINES)..];
 
-        let system = build_verify_system_prompt();
         let task = opts.review_task.as_deref().unwrap_or(&opts.task);
-        let user = build_verify_user_prompt(task, checks, &shots, inputs, &measured);
-        let req = VisionRequest {
-            system: system.clone(),
-            user: user.clone(),
-            jpeg: Some(shots.jpeg.clone()),
-            max_tokens: 80 + 80 * checks.len() as u32,
-            temperature: 0.0,
-        };
-        let mut reply = String::new();
-        let outcome = match self.provider.stream(req).await {
-            Ok(mut stream) => {
-                let mut err = None;
-                while let Some(chunk) = stream.next().await {
-                    match chunk {
-                        Ok(d) => reply.push_str(&d),
-                        Err(e) => {
-                            err = Some(e.to_string());
-                            break;
-                        }
-                    }
-                }
-                err
-            }
-            Err(e) => Some(e.to_string()),
-        };
-        token_usage.record_turn(&system, &user, shots.width, shots.height, shots.jpeg.len(), &reply);
-
-        let checks = match outcome {
-            Some(e) if reply.trim().is_empty() => unsure(format!("the reviewer request failed: {e}")),
-            _ => parse_verdicts(&reply, checks, &shots),
-        };
+        let outcome = review(
+            self.provider.as_ref(),
+            &ReviewInput {
+                task,
+                checks,
+                shots: &shots,
+                inputs,
+                facts: &measured,
+                mode: opts.review_mode,
+            },
+            token_usage,
+        )
+        .await;
+        let checks = outcome.checks;
+        if let Some(rec) = trace.as_ref() {
+            let _ = rec.save_text(&format!("step{step:03}_verify"), &outcome.transcript);
+        }
         if let Some(rec) = trace.as_mut() {
             for c in &checks {
                 let cited = if c.frames.is_empty() {

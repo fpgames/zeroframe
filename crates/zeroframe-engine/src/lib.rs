@@ -1,6 +1,8 @@
 pub mod executor;
 pub mod prompt;
+pub mod replay;
 pub mod review;
+pub mod reviewer;
 pub mod runner;
 pub mod screen;
 pub mod suite;
@@ -12,7 +14,9 @@ pub use executor::{
     wait_for_screen_stable,
 };
 pub use prompt::{build_system_prompt, build_user_prompt};
-pub use review::{KeyframeLog, ReviewImage};
+pub use review::{CheckItem, CheckKind, KeyframeLog, ReviewImage, ReviewMode, checklist};
+pub use replay::{ReplayCase, ReplayedReview, rebuild_review};
+pub use reviewer::{ReviewInput, ReviewOutput, review};
 pub use runner::{AgentRunner, RunOptions};
 pub use screen::ScreenWatch;
 pub use suite::{

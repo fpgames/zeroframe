@@ -1,6 +1,6 @@
 use zeroframe_core::{CapturedFrame, CoordSpace, ExpectationCheck};
 
-use crate::review::{CheckItem, CheckKind, ReviewImage};
+use crate::review::{CheckItem, CheckKind, ReviewImage, ReviewMode};
 
 /// How many recent action results the model sees.
 pub const HISTORY_LINES: usize = 10;
@@ -95,8 +95,15 @@ pub fn build_user_prompt(
     out
 }
 
+/// One line per screenshot, written before any verdict in the `describe` and `close_look` modes.
+const DESCRIBE_LINE: &str = "#<shot>: <which screen it is (title, tab, layout) and the readable text or selected item that tells it apart>";
+
 pub fn build_verify_system_prompt() -> String {
-    r#"You are a strict QA reviewer. Judge ONLY from the attached screenshots and what the test engine measured. Nobody's description of the run is evidence.
+    build_verify_system_prompt_for(ReviewMode::Standard)
+}
+
+pub fn build_verify_system_prompt_for(mode: ReviewMode) -> String {
+    let base = r#"You are a strict QA reviewer. Judge ONLY from the attached screenshots and what the test engine measured. Nobody's description of the run is evidence.
 The image holds the run's screenshots in time order, each numbered in its top-left corner (left to right, then top to bottom); the last one is the screen right now.
 For every numbered check reply exactly one line:
 pass <n> #<shot>[,#<shot>...] "<what those screenshots show that proves it>"
@@ -108,8 +115,15 @@ Rules:
 - Name what a screenshot shows from what is on it (title, layout, text), not from the step it was taken at.
 - [precondition] and [step] checks must be shown done the way they are written (the stated account, item, menu or route), steps in their order. If the screenshots or the inputs show another way, fail.
 - A check about an earlier moment is judged on the screenshot of that moment. If no screenshot shows it, or it is too small to read, answer unsure.
-- One line per check, no other text."#
-        .to_string()
+- One line per check, no other text."#;
+    if !mode.describes() {
+        return base.to_string();
+    }
+    base.replace(
+        "For every numbered check reply exactly one line:",
+        &format!("First, before judging anything, write one line per screenshot:\n{DESCRIBE_LINE}\nThen for every numbered check exactly one line:"),
+    )
+    .replace("- One line per check, no other text.", "- Nothing but those lines.")
 }
 
 /// The reviewer's question: the task, the measured screenshots and inputs, and the checks. The
@@ -120,6 +134,7 @@ pub fn build_verify_user_prompt(
     shots: &ReviewImage,
     inputs: &[String],
     facts: &[String],
+    mode: ReviewMode,
 ) -> String {
     let mut out = format!("Task given to the tester:\n{}\n\nScreenshots, as measured by the test engine:\n", task.trim());
     for line in shots.shot_lines() {
@@ -145,8 +160,84 @@ pub fn build_verify_user_prompt(
     for (i, c) in checks.iter().enumerate() {
         out.push_str(&format!("{}. [{}] {}\n", i + 1, c.kind.name(), c.text));
     }
-    out.push_str("\nOne verdict line per check:");
+    out.push_str(if mode.describes() {
+        "\nFirst one line per screenshot, then one verdict line per check:"
+    } else {
+        "\nOne verdict line per check:"
+    });
     out
+}
+
+/// `#3: lobby, 总览 tab` lines of a reply: (screenshot, description).
+pub fn parse_descriptions(reply: &str) -> Vec<(usize, String)> {
+    reply
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim().trim_start_matches(['-', '*', ' ']);
+            let rest = line.strip_prefix('#').or_else(|| line.strip_prefix('＃'))?;
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let text = rest[digits.len()..].trim_start().strip_prefix([':', '：'])?;
+            Some((digits.parse().ok()?, text.trim().to_string()))
+        })
+        .collect()
+}
+
+pub fn build_close_look_system_prompt() -> String {
+    format!(
+        r#"You are a strict QA reviewer taking a closer look at the evidence for one check. The image shows only the screenshots cited for it, larger, each with its number in the run in its top-left corner.
+First write one line per screenshot, before judging:
+{DESCRIBE_LINE}
+Then one last line, either
+confirm
+if these screenshots really show what the check needs, or
+reject "<what they show instead>"
+Reject when you cannot read what is needed. Nobody's description of the run is evidence."#
+    )
+}
+
+/// The closer look at one check that passed: the check, the first review's evidence and the
+/// cited screenshots as measured by the engine.
+pub fn build_close_look_user_prompt(
+    check: &CheckItem,
+    first: &ExpectationCheck,
+    cites: &[usize],
+    shots: &ReviewImage,
+    inputs: &[String],
+) -> String {
+    let lines = shots.shot_lines();
+    let mut out = format!("Check: [{}] {}\nEvidence named in the first review: \"{}\"\n\nScreenshots, as measured by the test engine:\n", check.kind.name(), check.text, first.evidence);
+    for &k in cites {
+        if let Some(line) = lines.get(k.wrapping_sub(1)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !inputs.is_empty() && check.kind != CheckKind::Expected {
+        out.push_str("\nInputs the engine sent, with results:\n");
+        for line in inputs {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("\nFirst one line per screenshot, then confirm or reject:");
+    out
+}
+
+/// `Some(Ok(()))` for confirm, `Some(Err(reason))` for reject, `None` when neither was given.
+/// The last such line counts.
+pub fn parse_close_look(reply: &str) -> Option<Result<(), String>> {
+    reply.lines().rev().find_map(|line| {
+        let line = line.trim().trim_start_matches(['-', '*', ' ']).trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("confirm") {
+            Some(Ok(()))
+        } else if lower.starts_with("reject") {
+            let why = line["reject".len()..].trim().trim_start_matches([':', '：']).trim();
+            Some(Err(why.trim_matches(['"', '“', '”']).trim().to_string()))
+        } else {
+            None
+        }
+    })
 }
 
 /// `#2,#5 "text"`, `#5,6,8`, `#5-#8`, `#5、#6` -> (shots, "text"). After a list separator or a
@@ -230,8 +321,8 @@ fn split_citations(rest: &str) -> (Vec<usize>, String) {
 
 /// Read the reviewer's verdict lines against the numbered screenshots. A check that was skipped,
 /// given contradicting verdicts, passed without evidence or without a valid screenshot citation,
-/// passed on screenshots that are all the same picture, or a step shown done before an earlier
-/// step, is `unsure`, never a pass.
+/// passed on neighbouring screenshots that are all the same picture, or a step shown done before an
+/// earlier step, is `unsure`, never a pass.
 pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) -> Vec<ExpectationCheck> {
     struct Seen {
         verdict: String,
@@ -306,7 +397,11 @@ pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) ->
                     if seen.cites.windows(2).any(|w| w[1] < w[0]) {
                         return (unsure("screenshots cited out of time order".into()), Vec::new());
                     }
-                    if seen.cites.len() >= 2 && seen.cites.windows(2).all(|w| shots.same_picture(w[0], w[1])) {
+                    // Neighbouring screenshots of one picture: nothing visibly happened between
+                    // them. (A page left and come back to is fine: something else lies between.)
+                    if seen.cites.len() >= 2
+                        && seen.cites.windows(2).all(|w| w[1] == w[0] + 1 && shots.same_picture(w[0], w[1]))
+                    {
                         return (
                             unsure(format!(
                                 "the cited screenshots {} are the same picture: nothing visibly happened between them (reviewer said: {})",
@@ -493,11 +588,15 @@ mod tests {
         assert_eq!(v[2].kind, "step 2/2");
         assert!(!v[2].passed() && v[2].evidence.contains("before step 1"), "{v:#?}");
 
-        // Screenshots #1 and #3 are one picture (the screen went back): no movement between them.
-        let img = first_and_last_identical();
-        let v = parse_verdicts("pass 1 #1,#3 \"jumped then moved left\"", &checks[3..], &img);
+        // Neighbouring screenshots of one picture show that nothing visibly happened.
+        let img = ReviewImage::described_with_same(vec!["a".into(), "b".into(), "now".into()], &[(1, 2)]);
+        let v = parse_verdicts("pass 1 #1,#2 \"jumped then moved left\"", &checks[3..], &img);
         assert!(!v[0].passed() && v[0].evidence.contains("same picture"), "{v:#?}");
-        let v = parse_verdicts("pass 1 #1,#2 \"moved left\"", &checks[3..], &img);
+        let v = parse_verdicts("pass 1 #2,#3 \"moved left\"", &checks[3..], &img);
+        assert!(v[0].passed(), "{v:#?}");
+        // A page left and come back to (#1 and #3 one picture, #2 in between) is fine for a state.
+        let img = first_and_last_identical();
+        let v = parse_verdicts("pass 1 #1,#3 \"the lobby before and after\"", &checks[3..], &img);
         assert!(v[0].passed(), "{v:#?}");
     }
 

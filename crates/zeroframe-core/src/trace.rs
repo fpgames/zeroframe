@@ -48,6 +48,9 @@ pub enum TraceEvent {
         wait_saved_ms: u64,
         ok: bool,
         error: Option<String>,
+        /// What the engine measured about the result (e.g. `TIMED OUT after 1200 ms`, `sent`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     Checkpoint {
         step: u32,
@@ -268,6 +271,17 @@ impl TestTraceRecorder {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         writeln!(self.writer, "{line}")?;
         self.writer.flush()
+    }
+
+    /// Save a text file (e.g. a reviewer's prompt and reply) next to the trace.
+    pub fn save_text(&self, name: &str, text: &str) -> std::io::Result<PathBuf> {
+        let safe: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let path = self.dir.join(format!("{safe}.txt"));
+        fs::write(&path, text)?;
+        Ok(path)
     }
 
     pub fn save_screenshot(&self, name: &str, jpeg: &[u8]) -> std::io::Result<PathBuf> {

@@ -1,0 +1,177 @@
+//! The review that decides whether a run passed: asks the model, as a strict reviewer, whether
+//! the run's screenshots show each check, in the chosen [`ReviewMode`].
+
+use futures_util::StreamExt;
+use zeroframe_core::{ExpectationCheck, TokenUsage};
+use zeroframe_providers::{VisionProvider, VisionRequest};
+
+use crate::prompt::{
+    build_close_look_system_prompt, build_close_look_user_prompt, build_verify_system_prompt_for,
+    build_verify_user_prompt, parse_close_look, parse_verdicts,
+};
+use crate::review::{CheckItem, ReviewImage, ReviewMode};
+
+/// Most screenshots one closer look shows.
+const CLOSE_LOOK_SHOTS: usize = 4;
+
+/// Everything the reviewer is shown.
+pub struct ReviewInput<'a> {
+    /// What the run was about.
+    pub task: &'a str,
+    pub checks: &'a [CheckItem],
+    pub shots: &'a ReviewImage,
+    /// The engine's input log (see [`crate::review::input_log_line`]).
+    pub inputs: &'a [String],
+    /// Other engine measurements.
+    pub facts: &'a [String],
+    pub mode: ReviewMode,
+}
+
+pub struct ReviewOutput {
+    pub checks: Vec<ExpectationCheck>,
+    /// Every request and reply of this review, for the trace.
+    pub transcript: String,
+}
+
+/// Run the review. Anything not clearly shown is not a pass; a failed request makes every check
+/// `unsure`.
+pub async fn review(provider: &dyn VisionProvider, input: &ReviewInput<'_>, usage: &mut TokenUsage) -> ReviewOutput {
+    let shots = input.shots;
+    let system = build_verify_system_prompt_for(input.mode);
+    let user = build_verify_user_prompt(input.task, input.checks, shots, input.inputs, input.facts, input.mode);
+    let describe_tokens = if input.mode.describes() { 40 * shots.len() as u32 } else { 0 };
+    let max_tokens = 80 + 80 * input.checks.len() as u32 + describe_tokens;
+    let answer = ask(provider, &system, &user, &shots.jpeg, shots.width, shots.height, max_tokens, usage).await;
+    let mut transcript = transcript_entry(&format!("review ({})", mode_name(input.mode)), &system, &user, &answer);
+    let mut checks = match answer {
+        Ok(reply) => parse_verdicts(&reply, input.checks, shots),
+        Err(e) => input
+            .checks
+            .iter()
+            .map(|c| ExpectationCheck::unsure(&c.text, format!("the reviewer request failed: {e}")).with_kind(c.kind.name()))
+            .collect(),
+    };
+
+    // A closer look only matters when the run would otherwise pass.
+    if input.mode == ReviewMode::CloseLook && !checks.is_empty() && checks.iter().all(ExpectationCheck::passed) {
+        let system = build_close_look_system_prompt();
+        for (item, check) in input.checks.iter().zip(checks.iter_mut()) {
+            let cites = spread_cites(&cited_shots(check), CLOSE_LOOK_SHOTS);
+            let Some((jpeg, w, h)) = shots.close_sheet(&cites) else {
+                *check = ExpectationCheck::unsure(&item.text, "the cited screenshots could not be shown for a closer look")
+                    .with_kind(item.kind.name());
+                continue;
+            };
+            let user = build_close_look_user_prompt(item, check, &cites, shots, input.inputs);
+            let max_tokens = 80 + 60 * cites.len() as u32;
+            let answer = ask(provider, &system, &user, &jpeg, w, h, max_tokens, usage).await;
+            let list = cites.iter().map(|c| format!("#{c}")).collect::<Vec<_>>().join(", ");
+            transcript.push_str(&transcript_entry(&format!("closer look: {} ({list})", item.text), &system, &user, &answer));
+            let why = match answer {
+                Ok(reply) => match parse_close_look(&reply) {
+                    Some(Ok(())) => continue,
+                    Some(Err(why)) => format!("a closer look at {list} did not confirm it: {why}"),
+                    None => format!("the closer look at {list} gave no answer"),
+                },
+                Err(e) => format!("the closer look request failed: {e}"),
+            };
+            *check = ExpectationCheck::unsure(&item.text, format!("{why} (first review said: {})", check.evidence))
+                .with_kind(item.kind.name());
+        }
+    }
+    ReviewOutput { checks, transcript }
+}
+
+fn mode_name(mode: ReviewMode) -> &'static str {
+    match mode {
+        ReviewMode::Standard => "standard",
+        ReviewMode::Describe => "describe",
+        ReviewMode::CloseLook => "close_look",
+    }
+}
+
+/// The screenshot numbers of a check's `#k ...` citations.
+fn cited_shots(check: &ExpectationCheck) -> Vec<usize> {
+    check
+        .frames
+        .iter()
+        .filter_map(|f| {
+            let digits: String = f.trim_start_matches('#').chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// At most `k` citations, the first and last kept.
+fn spread_cites(cites: &[usize], k: usize) -> Vec<usize> {
+    if cites.len() <= k || k < 2 {
+        return cites.iter().copied().take(k.max(1)).collect();
+    }
+    (0..k).map(|j| cites[j * (cites.len() - 1) / (k - 1)]).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ask(
+    provider: &dyn VisionProvider,
+    system: &str,
+    user: &str,
+    jpeg: &[u8],
+    width: u32,
+    height: u32,
+    max_tokens: u32,
+    usage: &mut TokenUsage,
+) -> Result<String, String> {
+    let req = VisionRequest {
+        system: system.to_string(),
+        user: user.to_string(),
+        jpeg: Some(jpeg.to_vec()),
+        max_tokens,
+        temperature: 0.0,
+    };
+    let mut reply = String::new();
+    let error = match provider.stream(req).await {
+        Ok(mut stream) => {
+            let mut err = None;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(d) => reply.push_str(&d),
+                    Err(e) => {
+                        err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            err
+        }
+        Err(e) => Some(e.to_string()),
+    };
+    usage.record_turn(system, user, width, height, jpeg.len(), &reply);
+    match error {
+        Some(e) if reply.trim().is_empty() => Err(e),
+        _ => Ok(reply),
+    }
+}
+
+fn transcript_entry(title: &str, system: &str, user: &str, answer: &Result<String, String>) -> String {
+    let reply = match answer {
+        Ok(r) => r.clone(),
+        Err(e) => format!("(request failed: {e})"),
+    };
+    format!("== {title} ==\n-- system --\n{system}\n-- user --\n{user}\n-- reply --\n{reply}\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn citations_are_read_back_and_thinned_keeping_both_ends() {
+        let c = ExpectationCheck {
+            frames: vec!["#2 step 3".into(), "#5 now".into()],
+            ..ExpectationCheck::unsure("x", "y")
+        };
+        assert_eq!(cited_shots(&c), vec![2, 5]);
+        assert_eq!(spread_cites(&[1, 2, 3, 4, 5, 6, 7], 4), vec![1, 3, 5, 7]);
+        assert_eq!(spread_cites(&[3, 4], 4), vec![3, 4]);
+    }
+}

@@ -294,6 +294,7 @@ fn render_timeline_html(out: &mut String, events: &[TraceEvent], trace_dir: Opti
                 wait_saved_ms,
                 ok,
                 error,
+                ..
             } => {
                 let status_cls = if *ok { "act-ok" } else { "act-fail" };
                 let saved_pill = if *wait_saved_ms > 0 {
@@ -683,6 +684,7 @@ mod tests {
                 wait_saved_ms: 0,
                 ok: true,
                 error: None,
+                note: None,
             },
             TraceEvent::Anomaly {
                 step: 2,
