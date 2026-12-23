@@ -1,0 +1,983 @@
+//! Multi-case YAML black-box game QA test suite runner.
+//!
+//! Supports:
+//! - `before_each` DSL hooks executed before every case attempt
+//! - Mixed scripted (`dsl`) and autonomous vision (`ai`) test cases
+//! - Declarative expectation assertions (`no_crash`, `no_freeze`, `require_change`, `checkpoints`, `max_duration_ms`, `min_actions`)
+//! - Automatic retries on failure & `fail_fast` control
+//! - Automatic crash (`ProcessExited`) and freeze (`GameFreeze`) failure detection
+//! - Single-file HTML visual timeline report (`suite-report.html`) and CI JUnit XML (`junit.xml`)
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroframe_core::{
+    AnomalyKind, CaptureTarget, CoordSpace, CursorSpeed, ExecutionMode, SuiteCaseReport,
+    SuiteReport, TestReport, TestTraceRecorder, TraceEvent, WaitBudget, render_suite_html,
+    render_suite_junit_xml,
+};
+use zeroframe_dsl::{Action, parse_script};
+use zeroframe_platform::DesktopPlatform;
+use zeroframe_providers::{VisionProvider, ZeroFrameConfig, build_provider};
+
+use crate::executor::{ExecutionContext, execute_action};
+use crate::runner::{AgentRunner, RunOptions};
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_width() -> u32 {
+    1280
+}
+
+fn default_jpeg_quality() -> u8 {
+    75
+}
+
+fn default_freeze_threshold() -> u32 {
+    4
+}
+
+fn default_typing_interval_us() -> u64 {
+    250
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum BeforeEachScript {
+    Block(String),
+    Lines(Vec<String>),
+}
+
+impl BeforeEachScript {
+    pub fn to_script(&self) -> String {
+        match self {
+            BeforeEachScript::Block(s) => s.clone(),
+            BeforeEachScript::Lines(lines) => lines.join("\n"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuiteCaseKind {
+    Dsl,
+    Ai,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CaseExpectations {
+    /// Fail automatically if the bound game process PID exits unexpectedly (default: true).
+    #[serde(default = "default_true")]
+    pub no_crash: bool,
+    /// Fail automatically if consecutive unchanged frames hit `freeze_threshold_steps` (default: true).
+    #[serde(default = "default_true")]
+    pub no_freeze: bool,
+    /// Require at least one detected visual change (`dirty_rect.is_some()`) during the case.
+    #[serde(default)]
+    pub require_change: bool,
+    /// Every checkpoint label listed here must be reached during the case.
+    #[serde(default)]
+    pub checkpoints: Vec<String>,
+    /// Optional performance SLA ceiling in milliseconds.
+    #[serde(default)]
+    pub max_duration_ms: Option<u64>,
+    /// Minimum number of executed actions required.
+    #[serde(default)]
+    pub min_actions: Option<u32>,
+}
+
+impl Default for CaseExpectations {
+    fn default() -> Self {
+        Self {
+            no_crash: true,
+            no_freeze: true,
+            require_change: false,
+            checkpoints: Vec::new(),
+            max_duration_ms: None,
+            min_actions: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SuiteCaseSpec {
+    pub name: String,
+    #[serde(default)]
+    pub kind: Option<SuiteCaseKind>,
+    #[serde(default)]
+    pub window: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub coord: Option<CoordSpace>,
+    #[serde(default)]
+    pub retries: Option<u32>,
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub script_file: Option<PathBuf>,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub expect: CaseExpectations,
+}
+
+impl SuiteCaseSpec {
+    pub fn resolved_kind(&self) -> SuiteCaseKind {
+        if let Some(k) = self.kind {
+            return k;
+        }
+        if self.task.is_some() && self.script.is_none() && self.script_file.is_none() {
+            SuiteCaseKind::Ai
+        } else {
+            SuiteCaseKind::Dsl
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TestSuiteSpec {
+    pub name: String,
+    #[serde(default)]
+    pub window: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mode: Option<ExecutionMode>,
+    #[serde(default)]
+    pub coord: Option<CoordSpace>,
+    #[serde(default)]
+    pub cursor_speed: Option<CursorSpeed>,
+    #[serde(default = "default_typing_interval_us")]
+    pub typing_interval_us: u64,
+    #[serde(default = "default_max_width")]
+    pub max_image_width: u32,
+    #[serde(default = "default_jpeg_quality")]
+    pub jpeg_quality: u8,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default = "default_freeze_threshold")]
+    pub freeze_threshold_steps: u32,
+    #[serde(default)]
+    pub fail_fast: bool,
+    #[serde(default)]
+    pub before_each: Option<BeforeEachScript>,
+    pub cases: Vec<SuiteCaseSpec>,
+}
+
+impl TestSuiteSpec {
+    pub fn from_yaml_str(raw: &str) -> Result<Self> {
+        let spec: Self =
+            serde_yaml_ng::from_str(raw).context("failed to parse ZeroFrame YAML test suite")?;
+        if spec.cases.is_empty() {
+            bail!("test suite `{}` defines zero cases", spec.name);
+        }
+        Ok(spec)
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read suite file {}", path.display()))?;
+        Self::from_yaml_str(&raw)
+    }
+}
+
+pub struct SuiteRunOptions {
+    pub window_override: Option<String>,
+    pub model_override: Option<String>,
+    pub mode_override: Option<ExecutionMode>,
+    pub fail_fast_override: bool,
+    pub output_dir: Option<PathBuf>,
+    pub html_path: Option<PathBuf>,
+    pub junit_path: Option<PathBuf>,
+    pub config: ZeroFrameConfig,
+    /// Optional pre-built vision provider (primarily for deterministic testing of AI suite cases).
+    pub provider_override: Option<Arc<dyn VisionProvider>>,
+}
+
+impl Default for SuiteRunOptions {
+    fn default() -> Self {
+        Self {
+            window_override: None,
+            model_override: None,
+            mode_override: None,
+            fail_fast_override: false,
+            output_dir: None,
+            html_path: None,
+            junit_path: None,
+            config: ZeroFrameConfig::default(),
+            provider_override: None,
+        }
+    }
+}
+
+pub struct SuiteRunner {
+    platform: Arc<dyn DesktopPlatform>,
+}
+
+impl SuiteRunner {
+    pub fn new(platform: Arc<dyn DesktopPlatform>) -> Self {
+        Self { platform }
+    }
+
+    pub async fn run(
+        &self,
+        spec: &TestSuiteSpec,
+        suite_base_dir: &Path,
+        opts: SuiteRunOptions,
+        stop: Arc<AtomicBool>,
+    ) -> Result<SuiteReport> {
+        let suite_id = format!("suite-{}", &Uuid::new_v4().to_string()[..8]);
+        let started = Instant::now();
+        let timestamp = TestTraceRecorder::now_iso();
+
+        let output_dir = opts.output_dir.as_ref().map(|d| d.join(&suite_id));
+        if let Some(ref dir) = output_dir {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create suite dir {}", dir.display()))?;
+        }
+
+        let before_actions: Vec<Action> = match &spec.before_each {
+            Some(hook) => parse_script(&hook.to_script())
+                .map_err(|(line, err)| anyhow::anyhow!("before_each DSL error line {line}: {err}"))?,
+            None => Vec::new(),
+        };
+
+        let effective_mode = opts
+            .mode_override
+            .or(spec.mode)
+            .unwrap_or(opts.config.mode);
+        let fail_fast = opts.fail_fast_override || spec.fail_fast;
+
+        let mut case_reports = Vec::with_capacity(spec.cases.len());
+
+        for (case_idx, case) in spec.cases.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let max_retries = case.retries.unwrap_or(spec.retries);
+            let kind = case.resolved_kind();
+            let target = match case
+                .window
+                .as_ref()
+                .or(opts.window_override.as_ref())
+                .or(spec.window.as_ref())
+            {
+                Some(w) if !w.trim().is_empty() => CaptureTarget::WindowTitle(w.clone()),
+                _ => CaptureTarget::PrimaryDisplay,
+            };
+
+            let case_started = Instant::now();
+            let mut attempts = 0u32;
+            let mut final_report: Option<TestReport> = None;
+
+            for attempt in 1..=(max_retries + 1) {
+                attempts = attempt;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let slug = format!(
+                    "{:02}-{}-a{}",
+                    case_idx + 1,
+                    sanitize_slug(&case.name),
+                    attempt
+                );
+
+                let attempt_report = match kind {
+                    SuiteCaseKind::Dsl => {
+                        self.run_dsl_case(
+                            spec,
+                            case,
+                            suite_base_dir,
+                            &before_actions,
+                            &target,
+                            effective_mode,
+                            output_dir.as_deref(),
+                            &slug,
+                            &stop,
+                        )
+                        .await?
+                    }
+                    SuiteCaseKind::Ai => {
+                        self.run_ai_case(
+                            spec,
+                            case,
+                            &before_actions,
+                            &target,
+                            effective_mode,
+                            output_dir.as_deref(),
+                            &slug,
+                            &opts,
+                            &stop,
+                        )
+                        .await?
+                    }
+                };
+
+                let passed = attempt_report.passed;
+                final_report = Some(attempt_report);
+                if passed {
+                    break;
+                }
+            }
+
+            let report = final_report.unwrap_or_else(|| TestReport {
+                run_id: format!("aborted-{}", case_idx + 1),
+                task: case.name.clone(),
+                passed: false,
+                total_steps: 0,
+                total_actions: 0,
+                total_ms: 0,
+                checkpoints: Vec::new(),
+                anomalies: vec!["Case aborted before execution".into()],
+                summary: "Aborted".into(),
+                trace_dir: None,
+            });
+            let passed = report.passed;
+            case_reports.push(SuiteCaseReport {
+                name: case.name.clone(),
+                kind: match kind {
+                    SuiteCaseKind::Dsl => "dsl".into(),
+                    SuiteCaseKind::Ai => "ai".into(),
+                },
+                passed,
+                attempts,
+                total_ms: case_started.elapsed().as_millis() as u64,
+                report,
+            });
+
+            if !passed && fail_fast {
+                break;
+            }
+        }
+
+        let passed_cases = case_reports.iter().filter(|c| c.passed).count();
+        let total_cases = case_reports.len();
+        let failed_cases = total_cases.saturating_sub(passed_cases);
+        let suite_passed = failed_cases == 0 && total_cases == spec.cases.len();
+
+        let mut suite_report = SuiteReport {
+            suite_id,
+            name: spec.name.clone(),
+            timestamp,
+            passed: suite_passed,
+            total_cases,
+            passed_cases,
+            failed_cases,
+            total_ms: started.elapsed().as_millis() as u64,
+            cases: case_reports,
+            output_dir: output_dir.as_ref().map(|d| d.display().to_string()),
+            html_report: None,
+            junit_xml: None,
+        };
+
+        // Write HTML visual timeline report & JUnit XML report.
+        let html_target = opts
+            .html_path
+            .clone()
+            .or_else(|| output_dir.as_ref().map(|d| d.join("suite-report.html")));
+        if let Some(html_path) = html_target {
+            if let Some(parent) = html_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let html = render_suite_html(&suite_report);
+            fs::write(&html_path, html)
+                .with_context(|| format!("failed to write HTML report {}", html_path.display()))?;
+            suite_report.html_report = Some(html_path.display().to_string());
+        }
+
+        let junit_target = opts
+            .junit_path
+            .clone()
+            .or_else(|| output_dir.as_ref().map(|d| d.join("junit.xml")));
+        if let Some(junit_path) = junit_target {
+            if let Some(parent) = junit_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let xml = render_suite_junit_xml(&suite_report);
+            fs::write(&junit_path, xml)
+                .with_context(|| format!("failed to write JUnit XML {}", junit_path.display()))?;
+            suite_report.junit_xml = Some(junit_path.display().to_string());
+        }
+
+        if let Some(ref dir) = output_dir {
+            let json_path = dir.join("suite-report.json");
+            let json = serde_json::to_string_pretty(&suite_report)?;
+            let _ = fs::write(json_path, json);
+        }
+
+        Ok(suite_report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_dsl_case(
+        &self,
+        spec: &TestSuiteSpec,
+        case: &SuiteCaseSpec,
+        suite_base_dir: &Path,
+        before_actions: &[Action],
+        target: &CaptureTarget,
+        mode: ExecutionMode,
+        output_dir: Option<&Path>,
+        slug: &str,
+        stop: &AtomicBool,
+    ) -> Result<TestReport> {
+        let started = Instant::now();
+        let script_text = if let Some(ref s) = case.script {
+            s.clone()
+        } else if let Some(ref rel) = case.script_file {
+            let full = if rel.is_absolute() {
+                rel.clone()
+            } else {
+                suite_base_dir.join(rel)
+            };
+            fs::read_to_string(&full)
+                .with_context(|| format!("failed to read script_file {}", full.display()))?
+        } else {
+            bail!("DSL case `{}` requires `script` or `script_file`", case.name);
+        };
+
+        let case_actions = parse_script(&script_text).map_err(|(line, err)| {
+            anyhow::anyhow!("DSL error in case `{}` line {line}: {err}", case.name)
+        })?;
+
+        let mut trace = output_dir
+            .map(|d| TestTraceRecorder::create(d, slug))
+            .transpose()?;
+
+        if let Some(ref mut rec) = trace {
+            let _ = rec.record(&TraceEvent::SessionStart {
+                run_id: slug.to_string(),
+                timestamp: TestTraceRecorder::now_iso(),
+                target: format!("{target:?}"),
+                task: case.name.clone(),
+            });
+        }
+
+        let mut checkpoints = Vec::new();
+        let mut anomalies = Vec::new();
+        let mut total_actions = 0u32;
+        let mut saw_change = false;
+        let mut unchanged_streak = 0u32;
+        let mut crashed = false;
+        let mut frozen = false;
+        let mut explicit_fail: Option<String> = None;
+        let mut explicit_done: Option<String> = None;
+
+        // Baseline observation & target PID binding.
+        let cap_t0 = Instant::now();
+        let baseline = self
+            .platform
+            .capture(target, spec.max_image_width, spec.jpeg_quality)
+            .await?;
+        let bound_pid = baseline.window.as_ref().map(|w| w.pid);
+        let mut last_luma = baseline.luma.clone();
+
+        if let Some(ref mut rec) = trace {
+            let shot = rec
+                .save_screenshot("step_0_baseline", &baseline.jpeg)
+                .ok()
+                .map(|p| p.display().to_string());
+            let _ = rec.record(&TraceEvent::Observe {
+                step: 0,
+                frame_seq: baseline.seq,
+                capture_ms: cap_t0.elapsed().as_millis() as u64,
+                width: baseline.width,
+                height: baseline.height,
+                dirty_rect: baseline.dirty_rect,
+                screenshot_path: shot,
+            });
+        }
+
+        let ctx = ExecutionContext {
+            mode,
+            coord_space: case
+                .coord
+                .or(spec.coord)
+                .unwrap_or(CoordSpace::Norm1000),
+            cursor_speed: spec.cursor_speed.unwrap_or(CursorSpeed::Fast),
+            typing_interval_us: spec.typing_interval_us,
+            target: target.clone(),
+            max_image_width: spec.max_image_width,
+            jpeg_quality: spec.jpeg_quality,
+            mapping: baseline.mapping,
+        };
+
+        let mut credit = WaitBudget::zero();
+        let mut step = 0u32;
+
+        // Run before_each hook first (does not count toward case `min_actions`).
+        for action in before_actions {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(pid) = bound_pid
+                && !self.platform.is_pid_alive(pid)
+            {
+                crashed = true;
+                let msg = format!("Target process pid={pid} exited during before_each hook");
+                anomalies.push(msg.clone());
+                if let Some(ref mut rec) = trace {
+                    let _ = rec.record(&TraceEvent::Anomaly {
+                        step,
+                        kind: AnomalyKind::ProcessExited,
+                        detail: msg,
+                    });
+                }
+                break;
+            }
+            let outcome = execute_action(
+                &self.platform,
+                &ctx,
+                action,
+                &mut credit,
+                stop,
+                step,
+                trace.as_mut(),
+            )
+            .await;
+            if let Action::Checkpoint { label } = action {
+                checkpoints.push(label.clone());
+            }
+            if !outcome.ok {
+                explicit_fail = outcome.error.or(Some("before_each action failed".into()));
+                break;
+            }
+        }
+
+        // Run case actions with live crash & freeze monitoring.
+        if !crashed && explicit_fail.is_none() {
+            for action in &case_actions {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                step += 1;
+
+                if let Some(pid) = bound_pid
+                    && !self.platform.is_pid_alive(pid)
+                {
+                    crashed = true;
+                    let msg = format!(
+                        "Target process pid={pid} exited unexpectedly before step {step} (possible game crash)"
+                    );
+                    anomalies.push(msg.clone());
+                    if let Some(ref mut rec) = trace {
+                        let _ = rec.record(&TraceEvent::Anomaly {
+                            step,
+                            kind: AnomalyKind::ProcessExited,
+                            detail: msg,
+                        });
+                    }
+                    break;
+                }
+
+                total_actions += 1;
+                let outcome = execute_action(
+                    &self.platform,
+                    &ctx,
+                    action,
+                    &mut credit,
+                    stop,
+                    step,
+                    trace.as_mut(),
+                )
+                .await;
+
+                match action {
+                    Action::Checkpoint { label } => checkpoints.push(label.clone()),
+                    Action::Done { summary } => {
+                        explicit_done = Some(summary.clone());
+                        break;
+                    }
+                    Action::Fail { reason } => {
+                        explicit_fail = Some(reason.clone());
+                        anomalies.push(format!("FAIL: {reason}"));
+                        break;
+                    }
+                    _ => {}
+                }
+
+                if !outcome.ok {
+                    let err = outcome
+                        .error
+                        .unwrap_or_else(|| format!("action `{}` failed", outcome.dsl));
+                    explicit_fail = Some(err.clone());
+                    anomalies.push(err);
+                    break;
+                }
+
+                // Observe post-action visual delta for freeze & change tracking on input actions.
+                if is_interactive_action(action) {
+                    let obs_t0 = Instant::now();
+                    if let Ok(frame) = self
+                        .platform
+                        .capture(target, spec.max_image_width, spec.jpeg_quality)
+                        .await
+                    {
+                        let delta = last_luma.diff(&frame.luma, frame.width, frame.height, 6, 3);
+                        last_luma = frame.luma.clone();
+                        if delta.is_some() {
+                            saw_change = true;
+                            unchanged_streak = 0;
+                        } else {
+                            unchanged_streak += 1;
+                        }
+                        if let Some(ref mut rec) = trace {
+                            let shot = if delta.is_some() || unchanged_streak == 1 {
+                                rec.save_screenshot(&format!("step_{step}"), &frame.jpeg)
+                                    .ok()
+                                    .map(|p| p.display().to_string())
+                            } else {
+                                None
+                            };
+                            let _ = rec.record(&TraceEvent::Observe {
+                                step,
+                                frame_seq: frame.seq,
+                                capture_ms: obs_t0.elapsed().as_millis() as u64,
+                                width: frame.width,
+                                height: frame.height,
+                                dirty_rect: delta,
+                                screenshot_path: shot,
+                            });
+                        }
+
+                        if spec.freeze_threshold_steps > 0
+                            && unchanged_streak >= spec.freeze_threshold_steps
+                        {
+                            frozen = true;
+                            let msg = format!(
+                                "Possible game freeze: {unchanged_streak} consecutive interactive steps produced zero visual change"
+                            );
+                            anomalies.push(msg.clone());
+                            if let Some(ref mut rec) = trace {
+                                let _ = rec.record(&TraceEvent::Anomaly {
+                                    step,
+                                    kind: AnomalyKind::GameFreeze,
+                                    detail: msg,
+                                });
+                            }
+                            if case.expect.no_freeze {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Final PID liveness check after case completion.
+            if !crashed
+                && let Some(pid) = bound_pid
+                && !self.platform.is_pid_alive(pid)
+            {
+                crashed = true;
+                let msg = format!(
+                    "Target process pid={pid} exited after final action (possible game crash)"
+                );
+                anomalies.push(msg.clone());
+                if let Some(ref mut rec) = trace {
+                    let _ = rec.record(&TraceEvent::Anomaly {
+                        step: step + 1,
+                        kind: AnomalyKind::ProcessExited,
+                        detail: msg,
+                    });
+                }
+            }
+        }
+
+        let total_ms = started.elapsed().as_millis() as u64;
+        let mut passed = explicit_fail.is_none();
+        if crashed && case.expect.no_crash {
+            passed = false;
+        }
+        if frozen && case.expect.no_freeze {
+            passed = false;
+        }
+
+        evaluate_expectations(
+            &case.expect,
+            &mut passed,
+            &mut anomalies,
+            saw_change,
+            total_actions,
+            total_ms,
+            &checkpoints,
+            step,
+            trace.as_mut(),
+        );
+
+        let summary = if let Some(fail) = explicit_fail {
+            format!("FAIL: {fail}")
+        } else if !passed {
+            anomalies
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Case expectations failed".into())
+        } else if let Some(done) = explicit_done {
+            done
+        } else {
+            format!("Passed ({total_actions} actions in {total_ms} ms)")
+        };
+
+        let report = TestReport {
+            run_id: slug.to_string(),
+            task: case.name.clone(),
+            passed,
+            total_steps: step,
+            total_actions,
+            total_ms,
+            checkpoints,
+            anomalies,
+            summary: summary.clone(),
+            trace_dir: trace.as_ref().map(|t| t.dir().display().to_string()),
+        };
+
+        if let Some(ref mut rec) = trace {
+            let _ = rec.record(&TraceEvent::SessionEnd {
+                timestamp: TestTraceRecorder::now_iso(),
+                passed,
+                total_steps: step,
+                total_ms,
+                summary,
+            });
+            let _ = rec.save_report(&report);
+            let _ = rec.save_html_report(&report);
+            let _ = rec.save_junit_xml(&report);
+        }
+
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_ai_case(
+        &self,
+        spec: &TestSuiteSpec,
+        case: &SuiteCaseSpec,
+        before_actions: &[Action],
+        target: &CaptureTarget,
+        mode: ExecutionMode,
+        output_dir: Option<&Path>,
+        _slug: &str,
+        opts: &SuiteRunOptions,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<TestReport> {
+        let task = case
+            .task
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("AI case `{}` requires `task`", case.name))?
+            .clone();
+
+        // Run before_each hook if present before autonomous agent starts.
+        if !before_actions.is_empty() {
+            let frame = self
+                .platform
+                .capture(target, spec.max_image_width, spec.jpeg_quality)
+                .await?;
+            let ctx = ExecutionContext {
+                mode,
+                coord_space: case.coord.or(spec.coord).unwrap_or(CoordSpace::Norm1000),
+                cursor_speed: spec.cursor_speed.unwrap_or(CursorSpeed::Fast),
+                typing_interval_us: spec.typing_interval_us,
+                target: target.clone(),
+                max_image_width: spec.max_image_width,
+                jpeg_quality: spec.jpeg_quality,
+                mapping: frame.mapping,
+            };
+            let mut credit = WaitBudget::zero();
+            for act in before_actions {
+                let _ = execute_action(&self.platform, &ctx, act, &mut credit, stop, 0, None).await;
+            }
+        }
+
+        let provider: Arc<dyn VisionProvider> = if let Some(ref p) = opts.provider_override {
+            Arc::clone(p)
+        } else {
+            let model_spec = case
+                .model
+                .as_deref()
+                .or(opts.model_override.as_deref())
+                .or(spec.model.as_deref());
+            let resolved = opts.config.resolve_provider(model_spec)?;
+            build_provider(resolved)?
+        };
+
+        let runner = AgentRunner::new(Arc::clone(&self.platform), provider);
+        let run_opts = RunOptions {
+            task,
+            target: target.clone(),
+            mode,
+            cursor_speed: spec.cursor_speed.unwrap_or(CursorSpeed::Fast),
+            typing_interval_us: spec.typing_interval_us,
+            max_image_width: spec.max_image_width,
+            jpeg_quality: spec.jpeg_quality,
+            max_steps: case.max_steps.unwrap_or(20),
+            freeze_threshold_steps: spec.freeze_threshold_steps,
+            game_testing: true,
+            trace_dir: output_dir.map(Path::to_path_buf),
+            ..Default::default()
+        };
+
+        let mut report = runner.run(run_opts, Arc::clone(stop)).await?;
+
+        // Check suite-level declarative expectations on top of AgentRunner outcome.
+        let saw_change = report.total_actions > 0;
+        let has_crash = report
+            .anomalies
+            .iter()
+            .any(|a| a.contains("exited unexpectedly"));
+        let has_freeze = report
+            .anomalies
+            .iter()
+            .any(|a| a.contains("freeze") || a.contains("Freeze"));
+        if has_crash && case.expect.no_crash {
+            report.passed = false;
+        }
+        if has_freeze && case.expect.no_freeze {
+            report.passed = false;
+        }
+        evaluate_expectations(
+            &case.expect,
+            &mut report.passed,
+            &mut report.anomalies,
+            saw_change,
+            report.total_actions,
+            report.total_ms,
+            &report.checkpoints,
+            report.total_steps,
+            None,
+        );
+
+        Ok(report)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_expectations(
+    expect: &CaseExpectations,
+    passed: &mut bool,
+    anomalies: &mut Vec<String>,
+    saw_change: bool,
+    total_actions: u32,
+    total_ms: u64,
+    checkpoints: &[String],
+    step: u32,
+    mut trace: Option<&mut TestTraceRecorder>,
+) {
+    if expect.require_change && !saw_change {
+        *passed = false;
+        let detail = "Expected visual screen change, but zero dirty-rect changes were detected";
+        anomalies.push(detail.to_string());
+        if let Some(ref mut rec) = trace {
+            let _ = rec.record(&TraceEvent::Assertion {
+                step,
+                expectation: "require_change".into(),
+                passed: false,
+                detail: detail.into(),
+            });
+        }
+    }
+
+    for required_cp in &expect.checkpoints {
+        let found = checkpoints.iter().any(|c| c == required_cp);
+        if !found {
+            *passed = false;
+            let detail = format!("Required checkpoint `{required_cp}` was not reached");
+            anomalies.push(detail.clone());
+            if let Some(ref mut rec) = trace {
+                let _ = rec.record(&TraceEvent::Assertion {
+                    step,
+                    expectation: format!("checkpoint:{required_cp}"),
+                    passed: false,
+                    detail,
+                });
+            }
+        } else if let Some(ref mut rec) = trace {
+            let _ = rec.record(&TraceEvent::Assertion {
+                step,
+                expectation: format!("checkpoint:{required_cp}"),
+                passed: true,
+                detail: "Checkpoint reached".into(),
+            });
+        }
+    }
+
+    if let Some(max_ms) = expect.max_duration_ms {
+        let ok = total_ms <= max_ms;
+        if !ok {
+            *passed = false;
+            let detail = format!("Duration {total_ms} ms exceeded SLA limit {max_ms} ms");
+            anomalies.push(detail.clone());
+            if let Some(ref mut rec) = trace {
+                let _ = rec.record(&TraceEvent::Assertion {
+                    step,
+                    expectation: format!("max_duration_ms<={max_ms}"),
+                    passed: false,
+                    detail,
+                });
+            }
+        }
+    }
+
+    if let Some(min_act) = expect.min_actions
+        && total_actions < min_act
+    {
+        *passed = false;
+        let detail = format!("Executed {total_actions} actions, expected at least {min_act}");
+        anomalies.push(detail.clone());
+        if let Some(ref mut rec) = trace {
+            let _ = rec.record(&TraceEvent::Assertion {
+                step,
+                expectation: format!("min_actions>={min_act}"),
+                passed: false,
+                detail,
+            });
+        }
+    }
+}
+
+fn is_interactive_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Click { .. }
+            | Action::MoveRel { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. }
+            | Action::Type { .. }
+            | Action::Press { .. }
+            | Action::Hold { .. }
+    )
+}
+
+fn sanitize_slug(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() {
+        "case".to_string()
+    } else {
+        trimmed.chars().take(36).collect()
+    }
+}

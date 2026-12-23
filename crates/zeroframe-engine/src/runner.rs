@@ -350,6 +350,8 @@ impl AgentRunner {
                 summary,
             });
             let _ = rec.save_report(&report);
+            let _ = rec.save_html_report(&report);
+            let _ = rec.save_junit_xml(&report);
         }
 
         Ok(report)

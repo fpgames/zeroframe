@@ -1,0 +1,211 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use async_trait::async_trait;
+use futures_util::stream;
+use zeroframe_core::CoordSpace;
+use zeroframe_engine::{SuiteRunOptions, SuiteRunner, TestSuiteSpec};
+use zeroframe_platform::mock::MockPlatform;
+use zeroframe_providers::{AuthMode, TextStream, VisionProvider, VisionRequest};
+
+struct FlakyAiProvider {
+    calls: AtomicU32,
+}
+
+#[async_trait]
+impl VisionProvider for FlakyAiProvider {
+    fn id(&self) -> &str {
+        "flaky-mock"
+    }
+    fn model(&self) -> &str {
+        "flaky-v1"
+    }
+    fn coord_space(&self) -> CoordSpace {
+        CoordSpace::Norm1000
+    }
+    fn auth_mode(&self) -> AuthMode {
+        AuthMode::Local
+    }
+    async fn stream(&self, _req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let text = if n == 0 {
+            "fail \"transient loading glitch\"\n"
+        } else {
+            "click 500 400\ncheckpoint \"ai_shop_open\"\ndone \"Shop dialog opened\"\n"
+        };
+        Ok(Box::pin(stream::iter(vec![Ok(text.to_string())])))
+    }
+}
+
+#[tokio::test]
+async fn yaml_suite_runs_before_each_dsl_ai_retries_and_exports_html_and_junit() {
+    let yaml = r#"
+name: "Phase3B Black-Box QA Suite"
+window: "DemoGame"
+retries: 1
+freeze_threshold_steps: 4
+before_each:
+  - checkpoint "before_case"
+cases:
+  - name: "DSL smoke flow"
+    kind: dsl
+    script: |
+      click 500 620
+      hold w+shift 20
+      aim 60 -10 2
+      checkpoint "lobby_ok"
+      done "DSL smoke passed"
+    expect:
+      require_change: true
+      no_crash: true
+      no_freeze: true
+      checkpoints:
+        - before_case
+        - lobby_ok
+      min_actions: 3
+  - name: "AI autonomous shop test with retry"
+    kind: ai
+    task: "Open the shop and verify items"
+    max_steps: 4
+    expect:
+      checkpoints:
+        - ai_shop_open
+"#;
+
+    let spec = TestSuiteSpec::from_yaml_str(yaml).expect("parse suite yaml");
+    let platform = Arc::new(MockPlatform::new());
+    let runner = SuiteRunner::new(platform.clone());
+    let tmp = std::env::temp_dir().join(format!("zf-suite-ok-{}", uuid::Uuid::new_v4()));
+    let provider = Arc::new(FlakyAiProvider {
+        calls: AtomicU32::new(0),
+    });
+
+    let report = runner
+        .run(
+            &spec,
+            Path::new("."),
+            SuiteRunOptions {
+                output_dir: Some(tmp.clone()),
+                provider_override: Some(provider),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("suite run");
+
+    assert!(report.passed, "expected suite pass: {report:#?}");
+    assert_eq!(report.total_cases, 2);
+    assert_eq!(report.passed_cases, 2);
+    assert_eq!(report.failed_cases, 0);
+    assert_eq!(report.cases[0].attempts, 1);
+    assert_eq!(report.cases[1].attempts, 2, "flaky AI case should pass on retry 2");
+
+    let html_path = report.html_report.as_deref().expect("html report path");
+    let html = std::fs::read_to_string(html_path).expect("read html");
+    assert!(html.contains("Phase3B Black-Box QA Suite"));
+    assert!(html.contains("data:image/jpeg;base64,"));
+    assert!(html.contains("lobby_ok"));
+    assert!(html.contains("ai_shop_open"));
+
+    let junit_path = report.junit_xml.as_deref().expect("junit xml path");
+    let junit = std::fs::read_to_string(junit_path).expect("read junit");
+    assert!(junit.contains(r#"tests="2" failures="0""#));
+    assert!(junit.contains("DSL smoke flow"));
+    assert!(junit.contains("AI autonomous shop test with retry"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn yaml_suite_auto_fails_on_game_freeze_and_process_crash() {
+    let yaml_freeze = r#"
+name: "Anomaly Detection Suite"
+window: "DemoGame"
+retries: 0
+freeze_threshold_steps: 2
+cases:
+  - name: "Frozen frame case"
+    kind: dsl
+    script: |
+      click 500 500
+      click 520 500
+      click 540 500
+    expect:
+      no_freeze: true
+"#;
+
+    let spec = TestSuiteSpec::from_yaml_str(yaml_freeze).unwrap();
+    let platform = Arc::new(MockPlatform::new());
+    platform.set_frozen(true);
+    let runner = SuiteRunner::new(platform.clone());
+    let tmp = std::env::temp_dir().join(format!("zf-suite-anom-{}", uuid::Uuid::new_v4()));
+
+    let freeze_report = runner
+        .run(
+            &spec,
+            Path::new("."),
+            SuiteRunOptions {
+                output_dir: Some(tmp.clone()),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert!(!freeze_report.passed);
+    assert!(
+        freeze_report.cases[0]
+            .report
+            .anomalies
+            .iter()
+            .any(|a| a.contains("freeze"))
+    );
+
+    // Now test process crash auto-fail.
+    let yaml_crash = r#"
+name: "Crash Detection Suite"
+window: "DemoGame"
+retries: 0
+cases:
+  - name: "Crashed process case"
+    kind: dsl
+    script: |
+      click 500 500
+      done "Should never pass if process crashed"
+    expect:
+      no_crash: true
+"#;
+    let crash_spec = TestSuiteSpec::from_yaml_str(yaml_crash).unwrap();
+    let crash_plat = Arc::new(MockPlatform::new());
+    crash_plat.set_alive(false);
+    let crash_runner = SuiteRunner::new(crash_plat);
+    let crash_report = crash_runner
+        .run(
+            &crash_spec,
+            Path::new("."),
+            SuiteRunOptions {
+                output_dir: Some(tmp.clone()),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+
+    assert!(!crash_report.passed);
+    assert!(
+        crash_report.cases[0]
+            .report
+            .anomalies
+            .iter()
+            .any(|a| a.contains("exited unexpectedly"))
+    );
+    let junit = std::fs::read_to_string(crash_report.junit_xml.unwrap()).unwrap();
+    assert!(junit.contains(r#"failures="1""#));
+    assert!(junit.contains("<failure"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

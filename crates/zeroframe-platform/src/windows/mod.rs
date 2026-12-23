@@ -5,6 +5,7 @@
 //! - Overlay capture exclusion (`WDA_EXCLUDEFROMCAPTURE`)
 //! - Process liveness (`GetExitCodeProcess`) for automated game crash detection
 
+pub mod uia;
 pub mod wgc;
 
 use std::mem::size_of;
@@ -568,10 +569,19 @@ impl DesktopPlatform for WindowsPlatform {
 
     async fn inspect_ui(
         &self,
-        _target: &CaptureTarget,
-        _at: Option<Point>,
+        target: &CaptureTarget,
+        at: Option<Point>,
     ) -> Result<Vec<UiElement>> {
-        Ok(Vec::new())
+        ensure_dpi_aware();
+        let hwnd_raw = match target {
+            CaptureTarget::PrimaryDisplay | CaptureTarget::Display(_) => None,
+            CaptureTarget::WindowId(id) => Some(*id as usize as isize),
+            _ => resolve_target_window(self, target)?
+                .map(|w| w.window_id as usize as isize),
+        };
+        tokio::task::spawn_blocking(move || uia::inspect_window_or_point(hwnd_raw, at, 120))
+            .await
+            .map_err(|e| PlatformError::CaptureFailed(e.to_string()))?
     }
 }
 

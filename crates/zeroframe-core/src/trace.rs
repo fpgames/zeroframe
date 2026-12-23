@@ -144,6 +144,24 @@ impl TestTraceRecorder {
         Ok(path)
     }
 
+    /// Generate and save a standalone HTML visual timeline report (`report.html`) alongside `trace.jsonl`.
+    pub fn save_html_report(&mut self, report: &TestReport) -> std::io::Result<PathBuf> {
+        self.writer.flush()?;
+        let events = crate::report::load_trace_events(&self.dir)?;
+        let html = crate::report::render_run_html(report, &events, Some(&self.dir));
+        let path = self.dir.join("report.html");
+        fs::write(&path, html)?;
+        Ok(path)
+    }
+
+    /// Generate and save a CI-compatible JUnit XML report (`junit.xml`) alongside `report.json`.
+    pub fn save_junit_xml(&self, report: &TestReport) -> std::io::Result<PathBuf> {
+        let xml = crate::report::render_run_junit_xml(report);
+        let path = self.dir.join("junit.xml");
+        fs::write(&path, xml)?;
+        Ok(path)
+    }
+
     pub fn now_iso() -> String {
         Utc::now().to_rfc3339()
     }

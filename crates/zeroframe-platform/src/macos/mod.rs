@@ -1,6 +1,6 @@
 pub mod input;
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -35,6 +35,13 @@ unsafe extern "C" {
     fn zf_sck_is_hot_active() -> i32;
     fn zf_sck_focus_pid(pid: u32) -> i32;
     fn zf_sck_list_windows_json() -> *mut c_char;
+    fn zf_ax_inspect_json(
+        pid: u32,
+        has_point: i32,
+        px: f64,
+        py: f64,
+        max_elements: u32,
+    ) -> *mut c_char;
     fn zf_sck_free_string(ptr: *mut c_char);
     fn zf_sck_free_frame(out: *mut ZeroFrameOut);
     fn zf_sck_grab_frame(
@@ -375,12 +382,67 @@ impl DesktopPlatform for MacPlatform {
 
     async fn inspect_ui(
         &self,
-        _target: &CaptureTarget,
-        _at: Option<Point>,
+        target: &CaptureTarget,
+        at: Option<Point>,
     ) -> Result<Vec<UiElement>> {
-        // On-demand lightweight inspection: games typically render pure GPU canvas without AX trees;
-        // AX tree inspection is intentionally kept opt-in so regular turns incur 0 ms AX overhead.
-        let _unused: *const c_void = std::ptr::null();
-        Ok(Vec::new())
+        // On-demand AXUIElement inspection: strictly opt-in so regular GPU game frames incur 0 ms AX overhead.
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(PlatformError::PermissionDenied(
+                "Accessibility permission required for macOS inspect_ui (System Settings -> Privacy & Security -> Accessibility)".into(),
+            ));
+        }
+
+        let target_pid = match target {
+            CaptureTarget::Pid(pid) => *pid,
+            CaptureTarget::PrimaryDisplay | CaptureTarget::Display(_) => 0,
+            _ => resolve_target_window(self, target)?
+                .map(|w| w.pid)
+                .unwrap_or(0),
+        };
+
+        #[derive(Deserialize)]
+        struct RawAxElement {
+            id: usize,
+            role: String,
+            label: String,
+            value: Option<String>,
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+            enabled: bool,
+            focused: bool,
+        }
+
+        let raw_json = tokio::task::spawn_blocking(move || {
+            let (has_pt, px, py) = match at {
+                Some(p) => (1, p.x, p.y),
+                None => (0, 0.0, 0.0),
+            };
+            let ptr = unsafe { zf_ax_inspect_json(target_pid, has_pt, px, py, 120) };
+            if ptr.is_null() {
+                return "[]".to_string();
+            }
+            let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+            unsafe { zf_sck_free_string(ptr) };
+            s
+        })
+        .await
+        .map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
+
+        let parsed: Vec<RawAxElement> = serde_json::from_str(&raw_json)
+            .map_err(|e| PlatformError::CaptureFailed(format!("AX JSON parse failed: {e}")))?;
+        Ok(parsed
+            .into_iter()
+            .map(|r| UiElement {
+                id: r.id,
+                role: r.role,
+                label: r.label,
+                value: r.value,
+                bounds: Rect::new(r.x, r.y, r.width, r.height),
+                enabled: r.enabled,
+                focused: r.focused,
+            })
+            .collect())
     }
 }

@@ -7,10 +7,14 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use zeroframe_core::{
-    CaptureTarget, CoordSpace, ExecutionMode, FrameGate, LumaGrid, WaitBudget, TestTraceRecorder,
+    CaptureTarget, CoordSpace, ExecutionMode, FrameGate, LumaGrid, Point, TestReport,
+    TestTraceRecorder, TraceEvent, WaitBudget,
 };
 use zeroframe_dsl::{StreamingActionParser, parse_script};
-use zeroframe_engine::{AgentRunner, ExecutionContext, RunOptions, execute_batch};
+use zeroframe_engine::{
+    AgentRunner, ExecutionContext, RunOptions, SuiteRunOptions, SuiteRunner, TestSuiteSpec,
+    execute_batch,
+};
 use zeroframe_mcp::{McpState, serve_http, serve_stdio};
 use zeroframe_platform::{DesktopPlatform, mock::MockPlatform, native_platform};
 use zeroframe_providers::{
@@ -99,6 +103,36 @@ enum Command {
         trace_dir: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Run a multi-case YAML black-box QA test suite with HTML visual timeline & JUnit XML reports
+    Suite {
+        /// Path to YAML test suite file (see examples/game-qa-suite.yaml)
+        file: PathBuf,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        trace_dir: Option<PathBuf>,
+        /// Optional explicit output path for the standalone HTML visual timeline report
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Optional explicit output path for the CI-friendly JUnit XML report
+        #[arg(long)]
+        junit: Option<PathBuf>,
+        #[arg(long)]
+        fail_fast: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// On-demand OS Accessibility / UI Automation inspection (opt-in; 0 ms overhead on normal runs)
+    Inspect {
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
+        x: Option<f64>,
+        #[arg(long)]
+        y: Option<f64>,
     },
     /// Run an autonomous vision-driven black-box game test or desktop task
     Run {
@@ -328,12 +362,121 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .map(|d| TestTraceRecorder::create(d, "exec-script"))
                 .transpose()?;
+            if let Some(ref mut rec) = trace {
+                let _ = rec.record(&TraceEvent::SessionStart {
+                    run_id: rec.run_id().to_string(),
+                    timestamp: TestTraceRecorder::now_iso(),
+                    target: format!("{:?}", ctx.target),
+                    task: script.display().to_string(),
+                });
+                let shot = rec
+                    .save_screenshot("baseline", &frame.jpeg)
+                    .ok()
+                    .map(|p| p.display().to_string());
+                let _ = rec.record(&TraceEvent::Observe {
+                    step: 0,
+                    frame_seq: frame.seq,
+                    capture_ms: 0,
+                    width: frame.width,
+                    height: frame.height,
+                    dirty_rect: frame.dirty_rect,
+                    screenshot_path: shot,
+                });
+            }
             let mut credit = WaitBudget::zero();
             let stop = AtomicBool::new(false);
             let res =
                 execute_batch(&platform, &ctx, &parsed, &mut credit, &stop, 1, trace.as_mut())
                     .await;
+            if let Some(ref mut rec) = trace {
+                let passed =
+                    res.failed_reason.is_none() && res.outcomes.iter().all(|o| o.ok) && !res.stopped;
+                let summary = res
+                    .terminal
+                    .clone()
+                    .unwrap_or_else(|| format!("Executed {} actions", res.outcomes.len()));
+                let report = TestReport {
+                    run_id: rec.run_id().to_string(),
+                    task: script.display().to_string(),
+                    passed,
+                    total_steps: 1,
+                    total_actions: res.outcomes.len() as u32,
+                    total_ms: res.total_ms,
+                    checkpoints: res.checkpoints.clone(),
+                    anomalies: res.failed_reason.iter().cloned().collect(),
+                    summary: summary.clone(),
+                    trace_dir: Some(rec.dir().display().to_string()),
+                };
+                let _ = rec.record(&TraceEvent::SessionEnd {
+                    timestamp: TestTraceRecorder::now_iso(),
+                    passed,
+                    total_steps: 1,
+                    total_ms: res.total_ms,
+                    summary,
+                });
+                let _ = rec.save_report(&report);
+                let _ = rec.save_html_report(&report);
+                let _ = rec.save_junit_xml(&report);
+            }
             println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Command::Suite {
+            file,
+            window,
+            model,
+            trace_dir,
+            html,
+            junit,
+            fail_fast,
+            dry_run,
+        } => {
+            let spec = TestSuiteSpec::from_file(&file)?;
+            let base_dir = file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let output_dir = trace_dir
+                .or_else(|| cfg.trace_dir.clone().map(PathBuf::from))
+                .or_else(|| Some(PathBuf::from("runs")));
+            let runner = SuiteRunner::new(platform);
+            let opts = SuiteRunOptions {
+                window_override: window,
+                model_override: model,
+                mode_override: if dry_run {
+                    Some(ExecutionMode::DryRun)
+                } else {
+                    None
+                },
+                fail_fast_override: fail_fast,
+                output_dir,
+                html_path: html,
+                junit_path: junit,
+                config: cfg,
+                provider_override: None,
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let report = runner.run(&spec, base_dir, opts, stop).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                anyhow::bail!(
+                    "Test suite `{}` failed: {}/{} cases passed",
+                    report.name,
+                    report.passed_cases,
+                    report.total_cases
+                );
+            }
+        }
+        Command::Inspect { window, x, y } => {
+            let target = match window {
+                Some(t) => CaptureTarget::WindowTitle(t),
+                None => CaptureTarget::PrimaryDisplay,
+            };
+            let pt = match (x, y) {
+                (Some(px), Some(py)) => Some(Point::new(px, py)),
+                _ => None,
+            };
+            let elements = platform.inspect_ui(&target, pt).await?;
+            println!("{}", serde_json::to_string_pretty(&elements)?);
         }
         Command::Run {
             task,

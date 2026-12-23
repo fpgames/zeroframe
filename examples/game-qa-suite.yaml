@@ -1,0 +1,53 @@
+# ZeroFrame Black-Box Game QA Test Suite Example
+# Run offline with MockPlatform:
+#   zeroframe --mock suite examples/game-qa-suite.yaml --trace-dir runs/suite-demo
+# Run against a live game window:
+#   zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/qa
+
+name: "Game Smoke & Gameplay QA"
+# window: "MyGame"
+mode: foreground
+coord: norm1000
+max_image_width: 1280
+jpeg_quality: 75
+retries: 1
+freeze_threshold_steps: 4
+fail_fast: false
+
+before_each:
+  - wait_stable 400
+  - checkpoint "before_case"
+
+cases:
+  - name: "Title screen to lobby transition"
+    kind: dsl
+    script: |
+      click 500 620
+      wait 100
+      checkpoint "lobby_loaded"
+      assert "Lobby rendered cleanly"
+      done "Entered lobby successfully"
+    expect:
+      require_change: true
+      no_crash: true
+      no_freeze: true
+      checkpoints:
+        - before_case
+        - lobby_loaded
+      max_duration_ms: 15000
+
+  - name: "3D movement, sprint chord, and camera aim"
+    kind: dsl
+    script: |
+      hold w+shift 300
+      aim 160 -20 6
+      press space
+      checkpoint "movement_verified"
+      done "Movement and 3D aim verified"
+    expect:
+      require_change: true
+      no_crash: true
+      no_freeze: true
+      checkpoints:
+        - movement_verified
+      min_actions: 3

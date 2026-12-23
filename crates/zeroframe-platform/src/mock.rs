@@ -23,6 +23,7 @@ struct MockState {
     gate: FrameGate,
     pub events: Vec<String>,
     pub alive_pid: bool,
+    pub frozen: bool,
 }
 
 impl Default for MockPlatform {
@@ -41,6 +42,7 @@ impl MockPlatform {
                 gate: FrameGate::default(),
                 events: Vec::new(),
                 alive_pid: true,
+                frozen: false,
             }),
         }
     }
@@ -51,6 +53,10 @@ impl MockPlatform {
 
     pub fn set_alive(&self, alive: bool) {
         self.state.lock().unwrap().alive_pid = alive;
+    }
+
+    pub fn set_frozen(&self, frozen: bool) {
+        self.state.lock().unwrap().frozen = frozen;
     }
 
     pub fn bump_scene(&self, luma: u8) {
@@ -171,7 +177,9 @@ impl DesktopPlatform for MockPlatform {
         let mut st = self.state.lock().unwrap();
         st.cursor.x += dx;
         st.cursor.y += dy;
-        st.screen_luma = st.screen_luma.wrapping_add(17);
+        if !st.frozen {
+            st.screen_luma = st.screen_luma.wrapping_add(17);
+        }
         st.events
             .push(format!("move_rel {:.0} {:.0} steps={steps}", dx, dy));
         Ok(())
@@ -186,7 +194,9 @@ impl DesktopPlatform for MockPlatform {
     ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         st.cursor = at;
-        st.screen_luma = st.screen_luma.wrapping_add(23);
+        if !st.frozen {
+            st.screen_luma = st.screen_luma.wrapping_add(23);
+        }
         st.events
             .push(format!("click {:?}x{} {:.0} {:.0}", button, count, at.x, at.y));
         Ok(())
@@ -201,7 +211,9 @@ impl DesktopPlatform for MockPlatform {
     ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         st.cursor = to;
-        st.screen_luma = st.screen_luma.wrapping_add(19);
+        if !st.frozen {
+            st.screen_luma = st.screen_luma.wrapping_add(19);
+        }
         st.events.push(format!(
             "drag {:.0},{:.0}->{:.0},{:.0} {}ms",
             from.x, from.y, to.x, to.y, duration_ms
@@ -214,14 +226,18 @@ impl DesktopPlatform for MockPlatform {
         if let Some(p) = at {
             st.cursor = p;
         }
-        st.screen_luma = st.screen_luma.wrapping_add(11);
+        if !st.frozen {
+            st.screen_luma = st.screen_luma.wrapping_add(11);
+        }
         st.events.push(format!("scroll dx={dx} dy={dy}"));
         Ok(())
     }
 
     async fn type_text(&self, text: &str, _interval_us: u64) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.screen_luma = st.screen_luma.wrapping_add(29);
+        if !st.frozen {
+            st.screen_luma = st.screen_luma.wrapping_add(29);
+        }
         st.events.push(format!("type {:?}", text));
         Ok(())
     }
@@ -240,7 +256,9 @@ impl DesktopPlatform for MockPlatform {
 
     async fn press_keys(&self, keys: &[String], hold_ms: u64) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.screen_luma = st.screen_luma.wrapping_add(31);
+        if !st.frozen {
+            st.screen_luma = st.screen_luma.wrapping_add(31);
+        }
         st.events
             .push(format!("press {} hold={}ms", keys.join("+"), hold_ms));
         Ok(())

@@ -5,6 +5,7 @@
 // - Hardware-accelerated ImageIO JPEG encoding directly from CVPixelBuffer
 
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -485,5 +486,210 @@ int zf_sck_grab_frame(uint32_t targetKind, uint64_t targetId, uint32_t maxWidth,
         out->target_h = holder.targetRect.size.height;
         out->scale_factor = holder.scaleFactor;
         return 0;
+    }
+}
+
+// --- On-demand macOS Accessibility (AXUIElement) inspection ---
+// Strictly opt-in (never invoked on the hot capture/input path so GPU games incur 0 ms overhead).
+
+static NSString *zf_ax_copy_string(AXUIElementRef el, CFStringRef attr) {
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+        return nil;
+    }
+    NSString *result = nil;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        result = [(__bridge NSString *)val copy];
+    } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        result = [(__bridge NSNumber *)val stringValue];
+    }
+    CFRelease(val);
+    return result;
+}
+
+static BOOL zf_ax_copy_bool(AXUIElementRef el, CFStringRef attr, BOOL fallback) {
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+        return fallback;
+    }
+    BOOL out = fallback;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        out = CFBooleanGetValue((CFBooleanRef)val) ? YES : NO;
+    }
+    CFRelease(val);
+    return out;
+}
+
+static BOOL zf_ax_copy_rect(AXUIElementRef el, CGRect *outRect) {
+    CFTypeRef posRef = NULL;
+    CFTypeRef sizeRef = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posRef) != kAXErrorSuccess || !posRef) {
+        return NO;
+    }
+    if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeRef) != kAXErrorSuccess || !sizeRef) {
+        CFRelease(posRef);
+        return NO;
+    }
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    BOOL ok = NO;
+    if (CFGetTypeID(posRef) == AXValueGetTypeID() && CFGetTypeID(sizeRef) == AXValueGetTypeID()) {
+        ok = AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pt) &&
+             AXValueGetValue((AXValueRef)sizeRef, kAXValueCGSizeType, &sz);
+    }
+    CFRelease(posRef);
+    CFRelease(sizeRef);
+    if (!ok) return NO;
+    *outRect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    return YES;
+}
+
+typedef struct {
+    AXUIElementRef el;
+    uint32_t depth;
+} ZeroFrameAxNode;
+
+char *zf_ax_inspect_json(uint32_t pid, int hasPoint, double px, double py, uint32_t maxElements) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            return strdup("[]");
+        }
+        if (maxElements == 0 || maxElements > 256) {
+            maxElements = 120;
+        }
+
+        AXUIElementRef root = NULL;
+        if (hasPoint) {
+            AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+            if (sysWide) {
+                AXUIElementRef hit = NULL;
+                if (AXUIElementCopyElementAtPosition(sysWide, (float)px, (float)py, &hit) == kAXErrorSuccess && hit) {
+                    root = hit;
+                }
+                CFRelease(sysWide);
+            }
+        } else {
+            pid_t targetPid = (pid_t)pid;
+            if (targetPid <= 0) {
+                NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+                if (front) {
+                    targetPid = front.processIdentifier;
+                }
+            }
+            if (targetPid > 0) {
+                AXUIElementRef app = AXUIElementCreateApplication(targetPid);
+                if (app) {
+                    CFTypeRef focusedWin = NULL;
+                    if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &focusedWin) == kAXErrorSuccess &&
+                        focusedWin && CFGetTypeID(focusedWin) == AXUIElementGetTypeID()) {
+                        root = (AXUIElementRef)focusedWin;
+                    } else {
+                        if (focusedWin) CFRelease(focusedWin);
+                        CFTypeRef wins = NULL;
+                        if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &wins) == kAXErrorSuccess &&
+                            wins && CFGetTypeID(wins) == CFArrayGetTypeID()) {
+                            CFArrayRef arr = (CFArrayRef)wins;
+                            if (CFArrayGetCount(arr) > 0) {
+                                root = (AXUIElementRef)CFRetain(CFArrayGetValueAtIndex(arr, 0));
+                            }
+                        }
+                        if (wins) CFRelease(wins);
+                    }
+                    CFRelease(app);
+                }
+            }
+        }
+
+        if (!root) {
+            return strdup("[]");
+        }
+
+        const size_t queueCap = 512;
+        const uint32_t maxDepth = hasPoint ? 3 : 6;
+        ZeroFrameAxNode *queue = (ZeroFrameAxNode *)calloc(queueCap, sizeof(ZeroFrameAxNode));
+        if (!queue) {
+            CFRelease(root);
+            return strdup("[]");
+        }
+
+        size_t head = 0, tail = 0;
+        queue[tail++] = (ZeroFrameAxNode){ root, 0 };
+
+        NSMutableArray *outArr = [NSMutableArray arrayWithCapacity:64];
+        while (head < tail && (uint32_t)outArr.count < maxElements) {
+            ZeroFrameAxNode cur = queue[head++];
+            AXUIElementRef el = cur.el;
+
+            NSString *role = zf_ax_copy_string(el, kAXRoleAttribute) ?: @"AXUnknown";
+            NSString *title = zf_ax_copy_string(el, kAXTitleAttribute);
+            if (title.length == 0) {
+                title = zf_ax_copy_string(el, kAXDescriptionAttribute);
+            }
+            if (title.length == 0) {
+                title = zf_ax_copy_string(el, kAXIdentifierAttribute);
+            }
+            NSString *value = zf_ax_copy_string(el, kAXValueAttribute);
+            if (value.length > 200) {
+                value = [value substringToIndex:200];
+            }
+            BOOL enabled = zf_ax_copy_bool(el, kAXEnabledAttribute, YES);
+            BOOL focused = zf_ax_copy_bool(el, kAXFocusedAttribute, NO);
+
+            CGRect rect = CGRectZero;
+            BOOL hasRect = zf_ax_copy_rect(el, &rect);
+
+            // Keep visible elements with non-trivial bounds or meaningful semantic labels.
+            if (hasRect && rect.size.width >= 2.0 && rect.size.height >= 2.0) {
+                NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"id": @(outArr.count + 1),
+                    @"role": role,
+                    @"label": title ?: @"",
+                    @"x": @(rect.origin.x),
+                    @"y": @(rect.origin.y),
+                    @"width": @(rect.size.width),
+                    @"height": @(rect.size.height),
+                    @"enabled": @(enabled),
+                    @"focused": @(focused),
+                }];
+                if (value.length > 0) {
+                    d[@"value"] = value;
+                }
+                [outArr addObject:d];
+            }
+
+            if (cur.depth < maxDepth && tail < queueCap) {
+                CFTypeRef childrenRef = NULL;
+                if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &childrenRef) == kAXErrorSuccess &&
+                    childrenRef && CFGetTypeID(childrenRef) == CFArrayGetTypeID()) {
+                    CFArrayRef children = (CFArrayRef)childrenRef;
+                    CFIndex n = CFArrayGetCount(children);
+                    for (CFIndex i = 0; i < n && tail < queueCap; i++) {
+                        CFTypeRef child = CFArrayGetValueAtIndex(children, i);
+                        if (child && CFGetTypeID(child) == AXUIElementGetTypeID()) {
+                            queue[tail++] = (ZeroFrameAxNode){
+                                (AXUIElementRef)CFRetain(child),
+                                cur.depth + 1
+                            };
+                        }
+                    }
+                }
+                if (childrenRef) {
+                    CFRelease(childrenRef);
+                }
+            }
+
+            CFRelease(el);
+        }
+
+        // Release any remaining elements still in queue.
+        while (head < tail) {
+            CFRelease(queue[head++].el);
+        }
+        free(queue);
+
+        NSData *data = [NSJSONSerialization dataWithJSONObject:outArr options:0 error:nil];
+        if (!data) return strdup("[]");
+        NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        return strdup(json ? json.UTF8String : "[]");
     }
 }
