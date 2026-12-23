@@ -18,6 +18,7 @@ use crate::executor::{
     execute_action, wait_for_screen_stable,
 };
 use crate::prompt::{build_system_prompt, build_user_prompt};
+use crate::click_guard::{ClickCheck, ClickGuard};
 use crate::review::{CheckItem, KeyframeLog, ReviewMode, checklist, input_log_line, review_log};
 use crate::reviewer::{ReviewInput, review};
 use crate::screen::ScreenWatch;
@@ -55,6 +56,9 @@ pub struct RunOptions {
     pub freeze_threshold_steps: u32,
     pub game_testing: bool,
     pub trace_dir: Option<PathBuf>,
+    /// Check each click before sending it and hold back blind repeats (see
+    /// [`crate::click_guard`]). Off: the same checks are only recorded.
+    pub click_guard: bool,
 }
 
 impl Default for RunOptions {
@@ -76,6 +80,7 @@ impl Default for RunOptions {
             settle_timeout_ms: 900,
             freeze_threshold_steps: 4,
             game_testing: true,
+            click_guard: false,
             trace_dir: None,
         }
     }
@@ -159,6 +164,7 @@ impl AgentRunner {
         let mut prev_step_inputs = 0u32;
         let mut keyframes = KeyframeLog::default();
         let mut screen_reactions = 0u32;
+        let mut clicks = ClickGuard::new(opts.click_guard);
 
         for step in 1..=opts.max_steps {
             last_step = step;
@@ -216,6 +222,8 @@ impl AgentRunner {
             if reacted.is_some() {
                 facts.last_reacted = reacted;
             }
+            // What the last reply's clicks did, as far as this screen shows.
+            history.extend(clicks.observed(&frame, step, trace.as_mut()));
             // From here until the next input, frames teach what the screen does by itself.
             watch.begin(&frame.luma);
             keyframes.observed(step, &frame, watch.ambient().as_ref());
@@ -383,11 +391,37 @@ impl AgentRunner {
                         end_reply = true;
                         break;
                     }
+                    // Clicks are checked against the screen right now before they are sent.
+                    let mut planned = None;
+                    let mut moved_ctx = None;
+                    if action.is_input() {
+                        match clicks.check(&self.platform, &ctx, &frame, &action, step).await {
+                            ClickCheck::NotAClick => clicks.before_input(&self.platform, &ctx).await,
+                            ClickCheck::Send(p) => {
+                                if let Some(m) = p.mapping {
+                                    let mut c = ctx.clone();
+                                    c.mapping = m;
+                                    moved_ctx = Some(c);
+                                }
+                                planned = Some(p);
+                            }
+                            ClickCheck::Hold(p) => {
+                                history.push(format!(
+                                    "{} -> NOT SENT: {}. Look at the new screenshot before deciding again.",
+                                    action.to_dsl(),
+                                    p.reason()
+                                ));
+                                clicks.held(p, trace.as_mut());
+                                end_reply = true;
+                                break;
+                            }
+                        }
+                    }
                     step_actions += 1;
                     total_actions += 1;
                     let mut outcome = execute_action(
                         &self.platform,
-                        &ctx,
+                        moved_ctx.as_ref().unwrap_or(&ctx),
                         &action,
                         &mut credit,
                         &stop,
@@ -395,6 +429,9 @@ impl AgentRunner {
                         trace.as_mut(),
                     )
                     .await;
+                    if let Some(p) = planned {
+                        clicks.sent(p, &self.platform, &ctx, &outcome, trace.as_mut());
+                    }
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
                     if action.is_input() {
                         step_inputs += 1;
@@ -528,6 +565,7 @@ impl AgentRunner {
             );
         }
 
+        clicks.finish(last_step, trace.as_mut());
         let total_ms = started.elapsed().as_millis() as u64;
         let trace_dir = trace.as_ref().map(|t| t.dir().display().to_string());
         let report = TestReport {

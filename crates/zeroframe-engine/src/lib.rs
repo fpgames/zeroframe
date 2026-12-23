@@ -1,3 +1,4 @@
+pub mod click_guard;
 pub mod executor;
 pub mod prompt;
 pub mod replay;

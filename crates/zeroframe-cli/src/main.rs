@@ -169,6 +169,13 @@ enum Command {
         /// How the reviewer checks AI cases: standard | describe | close_look (over the suite file)
         #[arg(long)]
         review: Option<String>,
+        /// Check each click against the screen right before sending it and hold back blind repeats
+        /// (over the suite file; also ZEROFRAME_CLICK_GUARD=1)
+        #[arg(long, conflicts_with = "no_click_guard")]
+        click_guard: bool,
+        /// Only record the click checks, whatever the suite file says
+        #[arg(long)]
+        no_click_guard: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -195,6 +202,10 @@ enum Command {
         /// How the reviewer checks the result: standard | describe | close_look
         #[arg(long, default_value = "standard")]
         review: String,
+        /// Check each click against the screen right before sending it and hold back blind repeats
+        /// (also ZEROFRAME_CLICK_GUARD=1)
+        #[arg(long)]
+        click_guard: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -571,9 +582,18 @@ async fn main() -> Result<()> {
             junit,
             fail_fast,
             review,
+            click_guard,
+            no_click_guard,
             dry_run,
         } => {
             let review_override = review.as_deref().map(parse_review_mode).transpose()?;
+            let click_guard_override = if no_click_guard {
+                Some(false)
+            } else if click_guard || click_guard_from_env() {
+                Some(true)
+            } else {
+                None
+            };
             let (spec, base_dir) = if let Some(inline) = text {
                 (
                     TestSuiteSpec::from_text_cases(&inline, "Inline Text QA Suite")?,
@@ -609,6 +629,7 @@ async fn main() -> Result<()> {
                 config: cfg,
                 provider_override: None,
                 review_override,
+                click_guard_override,
             };
             let stop = Arc::new(AtomicBool::new(false));
             let report = runner.run(&spec, &base_dir, opts, stop).await?;
@@ -638,9 +659,11 @@ async fn main() -> Result<()> {
             max_steps,
             trace_dir,
             review,
+            click_guard,
             dry_run,
         } => {
             let review_mode = parse_review_mode(&review)?;
+            let click_guard = click_guard || click_guard_from_env();
             let resolved = cfg.resolve_provider(model.as_deref())?;
             eprintln!(
                 "[ZeroFrame] provider={} ({:?}) model={} coord={:?}",
@@ -663,6 +686,7 @@ async fn main() -> Result<()> {
                 max_steps,
                 trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
                 review_mode,
+                click_guard,
                 ..Default::default()
             };
             let stop = Arc::new(AtomicBool::new(false));
@@ -889,6 +913,13 @@ async fn run_benchmarks(platform: &Arc<dyn DesktopPlatform>, frames: usize) -> R
         }
     }
     Ok(())
+}
+
+/// `ZEROFRAME_CLICK_GUARD=1` (or `true`, `on`) turns the click guard on.
+fn click_guard_from_env() -> bool {
+    std::env::var("ZEROFRAME_CLICK_GUARD")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
 }
 
 fn parse_review_mode(s: &str) -> Result<ReviewMode> {

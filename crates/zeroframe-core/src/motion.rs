@@ -70,6 +70,17 @@ impl MotionMask {
         self.cells.get(i).copied().unwrap_or(false)
     }
 
+    /// Mark the cells within `radius` cells of (`col`, `row`).
+    pub fn mark_disc(&mut self, col: isize, row: isize, radius: isize) {
+        for r in row - radius..=row + radius {
+            for c in col - radius..=col + radius {
+                if r >= 0 && c >= 0 && (r as usize) < self.rows && (c as usize) < self.cols {
+                    self.cells[r as usize * self.cols + c as usize] = true;
+                }
+            }
+        }
+    }
+
     /// Grow marked cells to whole blocks of `block`x`block` cells. An animation seen for a moment
     /// (a scrolling band, particles, a waving flag) soon moves over the rest of its area, so the
     /// whole area is treated as animated. Blocks with fewer than `min_marked` marked cells are

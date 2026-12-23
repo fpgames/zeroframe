@@ -27,6 +27,7 @@ struct RawCaseBlock {
     preconditions: Vec<String>,
     check_steps: Option<bool>,
     review: Option<ReviewMode>,
+    click_guard: Option<bool>,
 }
 
 /// Which list plain lines of a case go to.
@@ -74,6 +75,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
     let mut suite_fail_fast = false;
     let mut suite_check_steps = false;
     let mut suite_review: Option<ReviewMode> = None;
+    let mut suite_click_guard: Option<bool> = None;
     let mut before_each_lines: Vec<String> = Vec::new();
 
     let mut cases: Vec<RawCaseBlock> = Vec::new();
@@ -208,6 +210,16 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                             cur.check_steps = Some(on);
                         } else {
                             suite_check_steps = on;
+                        }
+                        continue;
+                    }
+                }
+                "click_guard" | "点击确认" | "点击防护" => {
+                    if let Some(on) = parse_switch(val) {
+                        if let Some(ref mut cur) = current {
+                            cur.click_guard = Some(on);
+                        } else {
+                            suite_click_guard = Some(on);
                         }
                         continue;
                     }
@@ -364,6 +376,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                 preconditions: b.preconditions,
                 check_steps: b.check_steps,
                 review: b.review,
+                click_guard: b.click_guard,
                 expect,
             }
         })
@@ -384,6 +397,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
         fail_fast: suite_fail_fast,
         check_steps: suite_check_steps,
         review: suite_review,
+        click_guard: suite_click_guard,
         before_each: if before_each_lines.is_empty() {
             None
         } else {
@@ -518,6 +532,15 @@ fn strip_list_prefix(line: &str) -> &str {
     s
 }
 
+/// `on` / `off` and their usual spellings.
+fn parse_switch(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" | "开" | "开启" | "是" | "打开" => Some(true),
+        "off" | "false" | "no" | "0" | "关" | "关闭" | "否" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +596,7 @@ done "ESC menu verified"
 窗口: DemoGame
 核对步骤: 是
 复核: 细看
+点击确认: 开
 
 ## 用例1：切换账号进入训练场
 前置条件：
@@ -585,6 +609,7 @@ done "ESC menu verified"
 
 ## Case 2: menu
 check_steps: no
+click_guard: off
 Preconditions: Logged in as guest
 1. Open the menu
 Expected: Menu is shown
@@ -592,6 +617,9 @@ Expected: Menu is shown
         let spec = parse_text_suite(md, "fallback").unwrap();
         assert!(spec.check_steps);
         assert_eq!(spec.review, Some(ReviewMode::CloseLook));
+        assert_eq!(spec.click_guard, Some(true));
+        assert_eq!(spec.cases[0].click_guard, None);
+        assert_eq!(spec.cases[1].click_guard, Some(false));
         let a = &spec.cases[0];
         assert_eq!(a.preconditions, vec!["使用账号 test02 登录"]);
         assert_eq!(a.steps, vec!["切换账号为 test02", "从选人页进入训练场"]);

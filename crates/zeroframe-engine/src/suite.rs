@@ -155,6 +155,9 @@ pub struct SuiteCaseSpec {
     /// How the reviewer looks at the run. Default: the suite's `review`.
     #[serde(default)]
     pub review: Option<ReviewMode>,
+    /// Check clicks before sending them and hold back blind repeats. Default: the suite's.
+    #[serde(default)]
+    pub click_guard: Option<bool>,
     #[serde(default)]
     pub expect: CaseExpectations,
 }
@@ -257,6 +260,9 @@ pub struct TestSuiteSpec {
     /// Default for every case's `review` (`standard`, `describe` or `close_look`).
     #[serde(default)]
     pub review: Option<ReviewMode>,
+    /// Default for every case's `click_guard` (off).
+    #[serde(default)]
+    pub click_guard: Option<bool>,
     pub cases: Vec<SuiteCaseSpec>,
 }
 
@@ -318,6 +324,8 @@ pub struct SuiteRunOptions {
     pub provider_override: Option<Arc<dyn VisionProvider>>,
     /// Review mode for every AI case, over what the suite says.
     pub review_override: Option<ReviewMode>,
+    /// Click guard for every AI case, over what the suite says.
+    pub click_guard_override: Option<bool>,
 }
 
 impl Default for SuiteRunOptions {
@@ -333,6 +341,7 @@ impl Default for SuiteRunOptions {
             config: ZeroFrameConfig::default(),
             provider_override: None,
             review_override: None,
+            click_guard_override: None,
         }
     }
 }
@@ -1034,6 +1043,7 @@ impl SuiteRunner {
             freeze_threshold_steps: spec.freeze_threshold_steps,
             game_testing: true,
             trace_dir: output_dir.map(Path::to_path_buf),
+            click_guard: opts.click_guard_override.or(case.click_guard).or(spec.click_guard).unwrap_or(false),
             ..Default::default()
         };
 

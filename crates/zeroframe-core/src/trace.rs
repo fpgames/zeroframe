@@ -71,6 +71,53 @@ pub enum TraceEvent {
         kind: AnomalyKind,
         detail: String,
     },
+    /// A click the agent asked for: where it aimed, the frames the decision rests on, whether it
+    /// was sent (and if not, why) and when. Its effect follows as a `click_effect` with the same
+    /// `id`.
+    Click {
+        step: u32,
+        id: u32,
+        dsl: String,
+        /// Target as a share (0..1) of the captured window or display.
+        at_x: f64,
+        at_y: f64,
+        /// The screenshot the agent planned the click on.
+        observed_seq: u64,
+        observed_ms: u64,
+        /// The frame checked just before sending (guard on or off; absent if none was captured).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preclick_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preclick_ms: Option<u64>,
+        /// Share of the area around the target that differs from the planned-on screenshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_change: Option<f32>,
+        /// Which click this is on the same target in the same state (1 = the first).
+        attempt: u32,
+        /// Of the earlier ones, how many showed no effect.
+        earlier_no_effect: u32,
+        sent: bool,
+        /// Why it was not sent, or what was adjusted before sending.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Whether the click guard could hold clicks back (off: recorded only).
+        guard: bool,
+        /// Unix ms when the click was decided and, if sent, when the OS took it.
+        decided_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_ms: Option<u64>,
+    },
+    /// What a sent click did: `seen` (the screen changed beyond its own animation, `after_ms`
+    /// after sending), `none` (nothing within the effect window or by the next look) or `unknown`
+    /// (another input followed before anything changed, or the run ended).
+    ClickEffect {
+        step: u32,
+        id: u32,
+        effect: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_ms: Option<u64>,
+        how: String,
+    },
     SessionEnd {
         timestamp: String,
         passed: bool,

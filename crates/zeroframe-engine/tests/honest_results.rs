@@ -692,3 +692,133 @@ async fn a_saved_run_can_be_reviewed_again_offline() {
     assert_eq!(usage.llm_turns, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The `click` and `click_effect` events of the run saved under `dir`.
+fn click_events(dir: &std::path::Path) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let run_dir = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    let text = std::fs::read_to_string(run_dir.join("trace.jsonl")).unwrap();
+    let events: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let of = |kind: &str| events.iter().filter(|e| e["event"] == kind).cloned().collect::<Vec<_>>();
+    (of("click"), of("click_effect"))
+}
+
+fn delivered_clicks(mock: &MockPlatform) -> usize {
+    mock.recorded_events().iter().filter(|e| e.contains("Click {")).count()
+}
+
+fn guarded(task: &str, dir: &std::path::Path, on: bool) -> RunOptions {
+    RunOptions { click_guard: on, trace_dir: Some(dir.to_path_buf()), ..opts(task) }
+}
+
+#[tokio::test]
+async fn a_click_planned_on_a_screen_that_changed_since_is_held_back() {
+    let dir = std::env::temp_dir().join(format!("zf-click-stale-{}", std::process::id()));
+    let mock = Arc::new(MockPlatform::new());
+    // `press enter` changes the whole screen; the click after it was planned on the old screenshot.
+    let provider = Scripted::new(vec!["press enter\nclick 500 500\n", "click 500 500\n", "fail \"end\"\n"], vec![]);
+    let _ = AgentRunner::new(mock.clone(), provider.clone())
+        .run(guarded("open the map", &dir, true), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert_eq!(delivered_clicks(&mock), 1, "{:?}", mock.recorded_events());
+    let second = &provider.agent_prompts()[1];
+    assert!(second.contains("click 500 500 -> NOT SENT: the area around the target changed"), "{second}");
+    let (clicks, _) = click_events(&dir);
+    assert_eq!(clicks.len(), 2, "{clicks:#?}");
+    assert_eq!(clicks[0]["sent"], false);
+    assert!(clicks[0]["target_change"].as_f64().unwrap() > 0.9);
+    assert_eq!(clicks[1]["sent"], true);
+    assert!(clicks[1]["preclick_seq"].as_u64().unwrap() > clicks[1]["observed_seq"].as_u64().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn with_the_guard_off_every_click_is_sent_and_the_checks_are_recorded() {
+    let dir = std::env::temp_dir().join(format!("zf-click-off-{}", std::process::id()));
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_frozen(true);
+    let provider = Scripted::new(
+        vec!["click 500 500\nwait 2200\nclick 500 500\n", "click 500 500\nwait 2200\n", "click 500 500\n", "fail \"end\"\n"],
+        vec![],
+    );
+    let _ = AgentRunner::new(mock.clone(), provider.clone())
+        .run(guarded("open the map", &dir, false), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert_eq!(delivered_clicks(&mock), 4);
+    for prompt in provider.agent_prompts() {
+        assert!(!prompt.contains("NOT SENT") && !prompt.contains("effect of `"), "{prompt}");
+    }
+    let (clicks, effects) = click_events(&dir);
+    assert_eq!(clicks.len(), 4);
+    assert!(clicks.iter().all(|c| c["sent"] == true && c["guard"] == false));
+    assert!(clicks[1]["reason"].as_str().unwrap().starts_with("guard off; would not send"), "{clicks:#?}");
+    assert!(clicks[3]["reason"].as_str().unwrap().contains("a further click is refused"), "{clicks:#?}");
+    assert_eq!(effects.len(), 4);
+    assert!(effects.iter().all(|e| e["effect"] != "seen"), "{effects:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_click_without_effect_is_not_repeated_blindly() {
+    let dir = std::env::temp_dir().join(format!("zf-click-dead-{}", std::process::id()));
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_frozen(true);
+    let provider = Scripted::new(
+        vec![
+            // Repeated in the same reply after it did nothing: held.
+            "click 500 500\nwait 2200\nclick 500 500\n",
+            // After a new look, a second try.
+            "click 500 500\nwait 2200\n",
+            // A third on the same unchanged screen: refused.
+            "click 500 500\n",
+            // Another target, repeated before its effect is known: held.
+            "click 200 200\nclick 200 200\n",
+            "fail \"stuck\"\n",
+        ],
+        vec![],
+    );
+    let _ = AgentRunner::new(mock.clone(), provider.clone())
+        .run(guarded("open the map", &dir, true), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert_eq!(delivered_clicks(&mock), 3, "{:?}", mock.recorded_events());
+    let prompts = provider.agent_prompts();
+    assert!(prompts[1].contains("in this same reply, showed no effect"), "{}", prompts[1]);
+    assert!(prompts[1].contains("effect of `click 500 500` (step 1): NO VISIBLE EFFECT"), "{}", prompts[1]);
+    assert!(prompts[3].contains("2 clicks on this target on the same unchanged screen showed no effect"), "{}", prompts[3]);
+    assert!(prompts[3].contains("a further click is refused"), "{}", prompts[3]);
+    assert!(prompts[4].contains("has not shown an effect yet"), "{}", prompts[4]);
+    let (clicks, effects) = click_events(&dir);
+    let sent: Vec<bool> = clicks.iter().map(|c| c["sent"] == true).collect();
+    assert_eq!(sent, [true, false, true, false, true, false]);
+    assert_eq!(clicks[2]["attempt"], 2);
+    assert_eq!(clicks[3]["earlier_no_effect"], 2);
+    assert!(effects.iter().all(|e| e["effect"] != "seen"), "{effects:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_target_that_reacts_can_be_clicked_again_at_once() {
+    let dir = std::env::temp_dir().join(format!("zf-click-again-{}", std::process::id()));
+    let mock = Arc::new(MockPlatform::new());
+    let provider = Scripted::new(
+        vec!["click 500 500\nclick 500 500 double\nclick 500 500\n", "fail \"end\"\n"],
+        vec![],
+    );
+    let _ = AgentRunner::new(mock.clone(), provider.clone())
+        .run(guarded("add three", &dir, true), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert_eq!(delivered_clicks(&mock), 3, "{:?}", mock.recorded_events());
+    let second = &provider.agent_prompts()[1];
+    assert!(!second.contains("NOT SENT"), "{second}");
+    assert!(second.contains("the screen reacted after"), "{second}");
+    let (clicks, effects) = click_events(&dir);
+    assert!(clicks.iter().all(|c| c["sent"] == true));
+    assert!(effects.iter().all(|e| e["effect"] == "seen" || e["effect"] == "unknown"), "{effects:#?}");
+    assert!(effects.iter().any(|e| e["effect"] == "seen"), "{effects:#?}");
+    // Each click found the screen changed by the one before: a new state, a first attempt.
+    assert!(clicks.iter().all(|c| c["attempt"] == 1), "{clicks:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

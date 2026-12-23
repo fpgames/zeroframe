@@ -354,6 +354,24 @@ fn render_timeline_html(out: &mut String, events: &[TraceEvent], trace_dir: Opti
                     html_escape(detail),
                 );
             }
+            TraceEvent::Click { step, dsl, sent, reason, attempt, .. } => {
+                let tag = if *sent { "obs" } else { "fail" };
+                let _ = write!(
+                    out,
+                    r#"<div class="ev ev-meta"><div class="ev-head"><span class="tag {tag}">CLICK</span><strong>Step {step}</strong><span class="pill">attempt {attempt}</span><span class="meta">{} · {}</span></div></div>"#,
+                    html_escape(dsl),
+                    html_escape(&reason.clone().unwrap_or_else(|| if *sent { "sent".into() } else { "not sent".into() })),
+                );
+            }
+            TraceEvent::ClickEffect { step, effect, after_ms, how, .. } => {
+                let ms = after_ms.map(|m| format!("{m} ms")).unwrap_or_default();
+                let _ = write!(
+                    out,
+                    r#"<div class="ev ev-meta"><div class="ev-head"><span class="tag obs">EFFECT</span><strong>Step {step}</strong><span class="pill">{} {ms}</span><span class="meta">{}</span></div></div>"#,
+                    html_escape(effect),
+                    html_escape(how),
+                );
+            }
             TraceEvent::SessionEnd {
                 timestamp,
                 passed,
