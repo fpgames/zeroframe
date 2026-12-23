@@ -270,6 +270,35 @@ impl ZeroFrameConfig {
                         ),
                     });
                 }
+                let has_custom_base = ov
+                    .and_then(|o| o.base_url.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_custom_model = !model_override.is_empty()
+                    || ov
+                        .and_then(|o| o.model.as_deref())
+                        .is_some_and(|s| !s.trim().is_empty());
+
+                // Alibaba Bailian Token Plan (`sk-sp-...`) uses its own dedicated compatible-mode endpoint.
+                let (base_url, model) = if spec.id == "qwen"
+                    && api_key
+                        .as_deref()
+                        .is_some_and(|k| k.trim().starts_with("sk-sp-"))
+                {
+                    let resolved_base = if has_custom_base {
+                        base_url
+                    } else {
+                        "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1".into()
+                    };
+                    let resolved_model = if has_custom_model {
+                        model
+                    } else {
+                        "qwen3.8-flash".into()
+                    };
+                    (resolved_base, resolved_model)
+                } else {
+                    (base_url, model)
+                };
+
                 Ok(ResolvedProvider {
                     id: spec.id.into(),
                     display_name: spec.display_name.into(),

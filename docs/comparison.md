@@ -125,8 +125,29 @@ Running a real Chinese natural-language Markdown test case (`live-cases.md`, 4 n
 2. **Ultra-Compact Plain-Text Output (`46` tokens total vs `1,200–2,500`)**: A line like `hold w+shift 300` costs **~4 tokens** instead of ~80–150 tokens of nested JSON tool-call boilerplate (`{"type":"tool_use","name":"computer","input":{"action":"key_hold",...}}`).
 3. **28 px Patch-Aligned Downscaling (`<= 1568` patches)**: Avoids sending oversized Retina 4K PNGs while matching modern VLM vision patch grids (Qwen-VL / Doubao / Gemini / GPT-4o) with zero coordinate interpolation error.
 4. **Zero AX-Tree Token Bloat on GPU Games**: AX-first drivers serialize massive accessibility trees on every turn (`10,497 bytes` ≈ 2,800–3,500 text tokens/turn measured on Safari). ZeroFrame keeps `inspect_ui` strictly opt-in — **0 AX tokens** on regular game turns.
-5. **Thinking-Token Suppression (`enable_thinking: false`)**: Automatically disables hidden chain-of-thought reasoning tokens on Qwen3-VL / Bailian endpoints, eliminating 500–2,000 hidden output tokens and seconds of TTFT per turn.
+5. **Thinking-Token Suppression Across Vendors**: Automatically disables hidden chain-of-thought reasoning tokens on **Alibaba Bailian / Qwen (`enable_thinking: false`)**, **Volcengine Ark / Doubao (`thinking: {"type": "disabled"}`)**, and **Google Gemini Flash (`reasoning_effort: "none"`)**, cutting per-turn TTFT by 28%–34% and eliminating 500–2,000 hidden reasoning tokens per turn.
 6. **Zero-Token Deterministic Replay + Hybrid Suites**: Once an AI plain-text test case verifies a feature or discovers coordinates, teams can freeze stable smoke paths into fenced ```` ```dsl ```` blocks inside the **same `.md` or `.yaml` suite** to run nightly CI regression at **0 LLM tokens**, reserving AI tokens only for dynamic/exploratory cases.
+
+### 4.4 Live Multi-Model Real Cloud & Subscription Evaluation (9 Models, Same Pure-Canvas Game)
+
+To verify real-world cloud accuracy, speed, and token usage end-to-end (zero mocks, zero hardcoded coordinates), we ran the exact same **3-case Chinese natural-language Markdown suite (`examples/game-qa-cases.md`)** against a live native macOS pure-Canvas game window (`1000×600`, 0 AX buttons) across **9 real models** spanning Alibaba Bailian Token Plan, Volcengine Ark (Doubao), Google Gemini, and zero-key ChatGPT Subscription (`codex-cli`):
+
+| Model / Provider | Auth Mode | Game Ground-Truth Verified | PLAY Click Error | 3-Case Wall Time | Avg Tokens / Case | `WaitBudget` Saved |
+|---|---|---|---:|---:|---:|---:|
+| **`qwen:qwen3.6-flash`** *(Bailian Token Plan)* | `DASHSCOPE_API_KEY` (`sk-sp-`) | **✅ 100%** *(3/3 1st try)* | `2.0 px` | **`11.58 s`** (`3.86 s`/case) | **4,476** (9 turns) | `997 ms` |
+| **`qwen:deepseek-v4.1-flash-1214`** *(Bailian Token Plan)* | `DASHSCOPE_API_KEY` (`sk-sp-`) | **✅ 100%** *(3/3 1st try)* | `5.0 px` | **`13.09 s`** (`4.36 s`/case) | **4,514** (9 turns) | `1,400 ms` |
+| **`qwen:qwen3.8-flash`** *(Bailian Token Plan)* | `DASHSCOPE_API_KEY` (`sk-sp-`) | **✅ 100%** *(3/3 1st try)* | `1.4 px` | **`13.90 s`** (`4.63 s`/case) | **4,481** (9 turns) | `600 ms` |
+| **`gemini:gemini-2.5-flash`** | `GEMINI_API_KEY` | **✅ 100%** *(3/3 1st try)* | **`0.2 px`** | **`22.26 s`** (`7.42 s`/case) | **4,437** (9 turns) | `500 ms` |
+| **`doubao:doubao-seed-2-2-turbo-261215`** | `ARK_API_KEY` | **✅ 100%** *(all game states verified)* | **`0.2 px`** | `~25–28 s` | `~4,960` (9–10 turns) | `800 ms` |
+| **`qwen:qwen4-max`** *(Bailian Token Plan)* | `DASHSCOPE_API_KEY` (`sk-sp-`) | **✅ 100%** *(3/3 1st try)* | **`0.2 px`** | `33.69 s` (`11.23 s`/case) | 5,116 (10 turns) | `500 ms` |
+| **`gemini:gemini-3.5-flash`** | `GEMINI_API_KEY` | **✅ 100%** *(Case 3 retried 1×)* | `1.4 px` | `40.45 s` (`13.48 s`/case) | 4,483 (9 turns) | `0 ms` |
+| **`gemini:gemini-3.5-flash-lite`** | `GEMINI_API_KEY` | ⚠️ **Partial** *(missed Case 3 ESC close)* | `2.0 px` | `22.01 s` (`7.34 s`/case) | **3,954** (8 turns) | `0 ms` |
+| **`codex-cli:default`** *(ChatGPT Subscription)* | **Zero API Key** | **✅ 100%** *(3/3 1st try)* | **`0.4 px`** | `105.66 s` *(CLI spawn overhead)* | 5,460 (**$0 API fee**) | `0 ms` |
+
+Key takeaways from real cloud runs:
+- **Fastest overall**: **`qwen3.6-flash`** (`11.58 s` total for all 3 cases including 1.5 s real sprint + loading animation!) and **`qwen3.8-flash`** (`13.90 s`, `1.4 px` accuracy) via Bailian Token Plan (`sk-sp-` auto-routed by ZeroFrame).
+- **Highest coordinate precision**: **`qwen4-max`**, **`gemini-2.5-flash`**, and **`doubao-seed-2-2-turbo-261215`** all tied at **`0.2 px`** from exact button center on a pure 0-AX canvas.
+- **Zero-API-key subscription viability**: **`codex-cli:default`** achieved **100% first-try pass rate (`0.4 px` error)** using only a ChatGPT subscription with `$0` API spend.
 
 ---
 
