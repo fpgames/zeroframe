@@ -1,5 +1,6 @@
 pub mod executor;
 pub mod prompt;
+pub mod review;
 pub mod runner;
 pub mod screen;
 pub mod suite;
@@ -11,6 +12,7 @@ pub use executor::{
     wait_for_screen_stable,
 };
 pub use prompt::{build_system_prompt, build_user_prompt};
+pub use review::{KeyframeLog, ReviewImage};
 pub use runner::{AgentRunner, RunOptions};
 pub use screen::ScreenWatch;
 pub use suite::{

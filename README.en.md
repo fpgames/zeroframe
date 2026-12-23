@@ -259,9 +259,9 @@ All absolute coordinates default to **`0..1000` window-normalized** space (indep
 | `wait` | `wait 500` / `wait 0.5s` | Sleep. In AI runs, model latency covers waits only until the reply sends its first input; waits after an input always run in full |
 | `wait_change` | `wait_change 8000` | Block until the last input really changes the screen; the screen's own background animation does not count, and a timeout is reported as `TIMED OUT` |
 | `wait_stable` | `wait_stable 3000` | Block until transitions finish; endlessly looping background animation counts as settled |
-| `checkpoint` | `checkpoint "boss_room"` | Capture labeled QA screenshot into trace |
+| `checkpoint` | `checkpoint "boss_room"` | Capture labeled QA screenshot into trace; if the screenshot cannot be taken or saved, the checkpoint fails and does not count as reached |
 | `assert` | `assert "Inventory is open"` | Recorded as the model's own claim, not verified; listed separately in reports and JUnit and **never counted as a pass** |
-| `fail` / `done` | `done "Smoke test passed"` | Finish the case. In AI runs `done` is refused when the same reply sends input; otherwise every expectation is checked on a fresh screenshot and the run passes only if all are visible, else the missing ones go back into the history and the run continues (fails after 3 rejected `done`s) |
+| `fail` / `done` | `done "Smoke test passed"` | Finish the case. In AI runs `done` is refused when the same reply sends input; otherwise the run's key screenshots (checkpoints and each step's screen, numbered in time order) plus the current screen go to a review that must name, for every expectation, the screenshots and evidence that prove it. Only then does the run pass; a pass without evidence, without a cited screenshot or with contradicting verdicts does not count. Missing items go back into the history and the run continues (fails after 3 rejected `done`s) |
 
 ---
 

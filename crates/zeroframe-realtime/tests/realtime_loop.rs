@@ -60,7 +60,7 @@ async fn spawn_mock_realtime_server(kind: RealtimeProviderKind) -> String {
                 2 => vec!["aim 100 -10 2\ndone \"too early\"\nclick 1 1\n"],
                 3 => vec!["done \"Realtime QA passed\"\n"],
                 // The reviewer turn.
-                _ => vec!["pass 1 \"gameplay loop visible\"\n"],
+                _ => vec!["pass 1 #1 \"gameplay loop visible\"\n"],
             };
             for d in deltas {
                 let payload = match kind {

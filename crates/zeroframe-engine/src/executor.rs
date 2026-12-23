@@ -40,6 +40,19 @@ pub struct ActionOutcome {
     /// Input was refused because it could have reached another app. The run must stop.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// Screenshot taken by a `checkpoint`.
+    #[serde(skip)]
+    pub keyframe: Option<Jpeg>,
+}
+
+/// JPEG bytes that print as their size.
+#[derive(Clone)]
+pub struct Jpeg(pub Vec<u8>);
+
+impl std::fmt::Debug for Jpeg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Jpeg({} bytes)", self.0.len())
+    }
 }
 
 impl ActionOutcome {
@@ -296,16 +309,27 @@ async fn guard_foreground(
         ));
     }
     for p in pointer_targets(ctx, action) {
-        if let Ok(Some((id, pid))) = platform.window_at(p)
-            && id != win.window_id
-            && pid != win.pid
-        {
-            return Err(format!(
-                "{INPUT_BLOCKED}: point ({:.0}, {:.0}) of the target window is covered by {}",
-                p.x,
-                p.y,
-                describe_pid(platform, Some(pid))
-            ));
+        let at = format!("point ({:.0}, {:.0}) of the target window", p.x, p.y);
+        match platform.window_at(p) {
+            // Another window of the same app counts as covering, unless it belongs to the target
+            // (its own dialog or popup). With only the process known, the process must match.
+            Ok(Some((id, pid))) => {
+                let ours = if id != 0 {
+                    id == win.window_id || platform.is_part_of_window(id, win.window_id)
+                } else {
+                    pid == win.pid
+                };
+                if !ours {
+                    let by = if pid == win.pid {
+                        format!("another window of the same app (window_id={id})")
+                    } else {
+                        describe_pid(platform, Some(pid))
+                    };
+                    return Err(format!("{INPUT_BLOCKED}: {at} is covered by {by}"));
+                }
+            }
+            Ok(None) => return Err(format!("{INPUT_BLOCKED}: no window takes clicks at {at}")),
+            Err(e) => return Err(format!("{INPUT_BLOCKED}: could not check which window is at {at}: {e}")),
         }
     }
     Ok(())
@@ -380,6 +404,7 @@ pub async fn execute_action(
     let mut saved_ms = 0u64;
     let mut note = None;
     let mut blocked = false;
+    let mut keyframe = None;
 
     let live_input = action.is_input() && is_live(ctx.mode);
     if live_input {
@@ -441,24 +466,33 @@ pub async fn execute_action(
             })
         }
         Action::Checkpoint { label } => {
-            let mut shot_path = None;
-            if let Ok(frame) = platform
+            // A checkpoint is evidence only with its screenshot: without one it fails.
+            match platform
                 .capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality)
                 .await
-                && let Some(rec) = trace.as_deref()
-                && let Ok(p) = rec.save_screenshot(&format!("step{step:03}_{label}"), &frame.jpeg)
             {
-                shot_path = Some(p.display().to_string());
+                Err(e) => Err(format!("checkpoint `{label}` has no screenshot: {e}")),
+                Ok(frame) => {
+                    let saved = match trace.as_deref() {
+                        None => Ok(None),
+                        Some(rec) => rec
+                            .save_screenshot(&format!("step{step:03}_{label}"), &frame.jpeg)
+                            .map(|p| Some(p.display().to_string()))
+                            .map_err(|e| format!("checkpoint `{label}` screenshot could not be saved: {e}")),
+                    };
+                    saved.map(|shot_path| {
+                        if let Some(rec) = trace.as_deref_mut() {
+                            let _ = rec.record(&TraceEvent::Checkpoint {
+                                step,
+                                label: label.clone(),
+                                screenshot_path: shot_path.clone(),
+                            });
+                        }
+                        note = Some(shot_path.map_or_else(|| "screenshot taken".into(), |p| format!("saved {p}")));
+                        keyframe = Some(Jpeg(frame.jpeg));
+                    })
+                }
             }
-            if let Some(rec) = trace.as_deref_mut() {
-                let _ = rec.record(&TraceEvent::Checkpoint {
-                    step,
-                    label: label.clone(),
-                    screenshot_path: shot_path.clone(),
-                });
-            }
-            note = shot_path.map(|p| format!("saved {p}"));
-            Ok(())
         }
         Action::Assert { expectation } => {
             // Only the agent's own statement. Nothing checks it here, so it never counts as a pass;
@@ -598,6 +632,7 @@ pub async fn execute_action(
         note,
         error,
         blocked,
+        keyframe,
     }
 }
 

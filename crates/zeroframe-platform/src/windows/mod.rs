@@ -53,7 +53,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, WindowFromPoint, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    BringWindowToTop, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetWindow,
+    WindowFromPoint, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
@@ -573,6 +574,21 @@ impl DesktopPlatform for WindowsPlatform {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
         (pid != 0).then_some(pid)
+    }
+
+    fn is_part_of_window(&self, window_id: u64, target: u64) -> bool {
+        // Dialogs and popups a window opens are owned by it.
+        let mut h = HWND(window_id as usize as *mut _);
+        for _ in 0..16 {
+            if h.0 as usize as u64 == target {
+                return true;
+            }
+            match unsafe { GetWindow(h, GW_OWNER) } {
+                Ok(owner) if !owner.is_invalid() => h = owner,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn window_at(&self, at: Point) -> Result<Option<(u64, u32)>> {

@@ -116,10 +116,15 @@ pub fn render_run_html(
         body.push_str(r#"<section class="card"><h2>Expectations Checked on Screen</h2><ul>"#);
         for c in &report.verification {
             let cls = if c.passed() { "pass" } else { "fail" };
+            let cited = if c.frames.is_empty() {
+                String::new()
+            } else {
+                format!(" <small>(screenshots {})</small>", html_escape(&c.frames.join(", ")))
+            };
             let _ = write!(
                 body,
-                r#"<li><span class="tag {cls}">{}</span> {} — {}</li>"#,
-                html_escape(&c.verdict.to_uppercase()),
+                r#"<li><span class="tag {cls}">{}</span> {} — {}{cited}</li>"#,
+                html_escape(&if c.passed() { "PASS".to_string() } else { c.verdict.to_uppercase() }),
                 html_escape(&c.expectation),
                 html_escape(&c.evidence)
             );
@@ -582,6 +587,9 @@ fn append_junit_testcase(
     );
     for c in &report.verification {
         let _ = write!(out, "\nverified {}: {} - {}", c.verdict, c.expectation, c.evidence);
+        if !c.frames.is_empty() {
+            let _ = write!(out, " [{}]", c.frames.join(", "));
+        }
     }
     for claim in &report.unverified_claims {
         let _ = write!(out, "\nmodel's own claim, not verified: {claim}");
@@ -649,6 +657,7 @@ mod tests {
             token_usage: TokenUsage::default(),
             verification: Vec::new(),
             unverified_claims: Vec::new(),
+            screen_reactions: 0,
         };
         let events = vec![
             TraceEvent::Observe {

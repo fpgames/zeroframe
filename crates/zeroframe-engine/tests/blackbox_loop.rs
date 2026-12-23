@@ -52,7 +52,7 @@ async fn streaming_game_smoke_test_executes_and_writes_trace() {
             ],
             vec!["assert \"Player moved forward\"\ndone \"Black-box smoke test passed\"\n"],
             // The reviewer, looking at a fresh screenshot.
-            vec!["pass 1 \"lobby visible, player further forward\"\n"],
+            vec!["pass 1 #1 \"lobby visible, player further forward\"\n"],
         ],
         idx: AtomicUsize::new(0),
     });

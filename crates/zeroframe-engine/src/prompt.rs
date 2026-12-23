@@ -94,15 +94,16 @@ pub fn build_user_prompt(
 }
 
 pub fn build_verify_system_prompt() -> String {
-    r#"You are a strict QA reviewer. A tester agent claims its goal is met. Judge ONLY from the attached screenshot, taken just now, and the measured facts.
+    r#"You are a strict QA reviewer. A tester agent claims its goal is met. Judge ONLY from the attached screenshots and the measured facts.
+The image holds the run's screenshots in time order, each numbered in its top-left corner (left to right, then top to bottom); the last one is the screen right now.
 For every numbered expectation reply exactly one line:
-pass <n> "<what on the screenshot proves it>"
-fail <n> "<what contradicts it>"
+pass <n> #<shot>[,#<shot>...] "<what those screenshots show that proves it>"
+fail <n> #<shot> "<what contradicts it>"
 unsure <n> "<what is missing>"
 Rules:
-- pass only when the screenshot or the measured facts show it. The agent's summary and its assert lines are claims, not evidence.
-- Something that only an earlier moment could show (a transition, a sound, a value that already changed back) is unsure unless the measured facts show it.
-- No other text."#
+- pass only with evidence you can point at in the cited screenshots, cited in the order things happened. The agent's summary, its assert lines and checkpoint names are claims, not evidence.
+- An expectation about an earlier moment (a screen that opened and was closed again) is judged on the screenshot of that moment. If no screenshot shows it, answer unsure.
+- One line per expectation, no other text."#
         .to_string()
 }
 
@@ -111,8 +112,13 @@ pub fn build_verify_user_prompt(
     expectations: &[String],
     claim: &str,
     facts: &[String],
+    shots: &[String],
 ) -> String {
-    let mut out = format!("Task: {task}\nAgent's claim (unverified): {claim}\n\nExpectations:\n");
+    let mut out = format!("Task: {task}\nAgent's claim (unverified): {claim}\n\nScreenshots:\n");
+    for (i, s) in shots.iter().enumerate() {
+        out.push_str(&format!("#{} {s}\n", i + 1));
+    }
+    out.push_str("\nExpectations:\n");
     for (i, e) in expectations.iter().enumerate() {
         out.push_str(&format!("{}. {e}\n", i + 1));
     }
@@ -128,9 +134,34 @@ pub fn build_verify_user_prompt(
     out
 }
 
-/// Read the reviewer's verdict lines. Expectations it skipped or garbled are `unsure`.
-pub fn parse_verdicts(reply: &str, expectations: &[String]) -> Vec<ExpectationCheck> {
-    let mut found: Vec<Option<(String, String)>> = vec![None; expectations.len()];
+/// `#2,#5 "text"` -> ([2, 5], "text").
+fn split_citations(rest: &str) -> (Vec<usize>, String) {
+    let mut cites = Vec::new();
+    let mut s = rest.trim_start();
+    loop {
+        s = s.trim_start_matches([',', ' ', '\t']);
+        let Some(after) = s.strip_prefix('#') else { break };
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            break;
+        }
+        cites.push(digits.parse().unwrap_or(0));
+        s = &after[digits.len()..];
+    }
+    (cites, s.trim().trim_matches('"').trim().to_string())
+}
+
+/// Read the reviewer's verdict lines against the numbered screenshots `shots`. An expectation
+/// that was skipped, given contradicting verdicts, passed without evidence or without a valid
+/// screenshot citation is `unsure`, never a pass.
+pub fn parse_verdicts(reply: &str, expectations: &[String], shots: &[String]) -> Vec<ExpectationCheck> {
+    struct Seen {
+        verdict: String,
+        evidence: String,
+        cites: Vec<usize>,
+        conflict: bool,
+    }
+    let mut found: Vec<Option<Seen>> = (0..expectations.len()).map(|_| None).collect();
     for line in reply.lines() {
         let line = line.trim().trim_start_matches(['-', '*', ' ']).trim();
         let mut parts = line.splitn(3, char::is_whitespace);
@@ -145,22 +176,63 @@ pub fn parse_verdicts(reply: &str, expectations: &[String]) -> Vec<ExpectationCh
         else {
             continue;
         };
-        if n == 0 || n > expectations.len() || found[n - 1].is_some() {
+        if n == 0 || n > expectations.len() {
             continue;
         }
-        let evidence = parts.next().unwrap_or("").trim().trim_matches('"').trim().to_string();
-        found[n - 1] = Some((verdict.to_string(), evidence));
+        let (cites, evidence) = split_citations(parts.next().unwrap_or(""));
+        match &mut found[n - 1] {
+            Some(seen) => {
+                if seen.verdict != verdict {
+                    seen.conflict = true;
+                }
+            }
+            slot => {
+                *slot = Some(Seen {
+                    verdict: verdict.to_string(),
+                    evidence,
+                    cites,
+                    conflict: false,
+                })
+            }
+        }
     }
+    let shot_count = shots.len().max(1);
     expectations
         .iter()
         .zip(found)
         .map(|(e, f)| {
-            let (verdict, evidence) =
-                f.unwrap_or_else(|| ("unsure".into(), "the reviewer gave no verdict".into()));
+            let Some(mut seen) = f else {
+                return ExpectationCheck::unsure(e, "the reviewer gave no verdict");
+            };
+            if seen.conflict {
+                return ExpectationCheck::unsure(e, "the reviewer gave conflicting verdicts");
+            }
+            if seen.cites.is_empty() && shot_count == 1 {
+                seen.cites.push(1);
+            }
+            if let Some(bad) = seen.cites.iter().find(|&&c| c == 0 || c > shot_count) {
+                return ExpectationCheck::unsure(e, format!("cited screenshot #{bad} does not exist"));
+            }
+            if seen.verdict == "pass" {
+                if seen.evidence.is_empty() {
+                    return ExpectationCheck::unsure(e, "pass without stated evidence");
+                }
+                if seen.cites.is_empty() {
+                    return ExpectationCheck::unsure(e, "pass without citing a screenshot");
+                }
+                if seen.cites.windows(2).any(|w| w[1] < w[0]) {
+                    return ExpectationCheck::unsure(e, "screenshots cited out of time order");
+                }
+            }
             ExpectationCheck {
                 expectation: e.clone(),
-                verdict,
-                evidence,
+                frames: seen
+                    .cites
+                    .iter()
+                    .map(|&c| format!("#{c} {}", shots.get(c - 1).map_or("", String::as_str)).trim().to_string())
+                    .collect(),
+                verdict: seen.verdict,
+                evidence: seen.evidence,
             }
         })
         .collect()
@@ -209,15 +281,41 @@ mod tests {
     #[test]
     fn verdicts_default_to_unsure_and_only_pass_counts() {
         let exp = vec!["menu open".to_string(), "volume at 0".to_string(), "saved".to_string()];
+        let shots = vec!["step 1".to_string(), "now".to_string()];
         let v = parse_verdicts(
-            "pass 1 \"menu visible\"\n- FAIL 2: \"slider at 80\"\nnonsense\npass 9 \"x\"",
+            "pass 1 #2 \"menu visible\"\n- FAIL 2: #1 \"slider at 80\"\nnonsense\npass 9 #1 \"x\"",
             &exp,
+            &shots,
         );
         assert_eq!(v.len(), 3);
         assert!(v[0].passed());
         assert_eq!(v[0].evidence, "menu visible");
+        assert_eq!(v[0].frames, vec!["#2 now"]);
         assert_eq!(v[1].verdict, "fail");
         assert_eq!(v[2].verdict, "unsure");
         assert!(!v[2].passed());
+    }
+
+    #[test]
+    fn a_pass_needs_evidence_a_citation_and_no_contradiction() {
+        let exp: Vec<String> = (1..=6).map(|i| format!("e{i}")).collect();
+        let shots: Vec<String> = ["start", "training", "menu", "now"].iter().map(|s| s.to_string()).collect();
+        let v = parse_verdicts(
+            "pass 1\npass 2 #2 \"\"\npass 3 #2 \"seen\"\nfail 3 #4 \"gone\"\npass 4 \"no shot\"\npass 5 #3,#2 \"backwards\"\npass 6 #2, #3 \"training then menu\"",
+            &exp,
+            &shots,
+        );
+        assert!(v[..5].iter().all(|c| !c.passed() && c.verdict == "unsure"), "{v:#?}");
+        assert!(v[2].evidence.contains("conflicting"));
+        assert!(v[3].evidence.contains("citing"));
+        assert!(v[4].evidence.contains("order"));
+        assert!(v[5].passed());
+        assert_eq!(v[5].frames, vec!["#2 training", "#3 menu"]);
+        // With a single screenshot the citation is implied.
+        let one = parse_verdicts("pass 1 \"visible\"", &exp[..1], &["now".to_string()]);
+        assert!(one[0].passed());
+        // A pass with an empty evidence string never counts, however it was built.
+        let bare = ExpectationCheck { evidence: " ".into(), ..one[0].clone() };
+        assert!(!bare.passed());
     }
 }

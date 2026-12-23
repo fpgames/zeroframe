@@ -438,6 +438,7 @@ impl SuiteRunner {
                 token_usage: TokenUsage::default(),
                 verification: Vec::new(),
                 unverified_claims: Vec::new(),
+                screen_reactions: 0,
             });
             let passed = report.passed;
             case_reports.push(SuiteCaseReport {
@@ -569,6 +570,7 @@ impl SuiteRunner {
         let mut anomalies = Vec::new();
         let mut total_actions = 0u32;
         let mut saw_change = false;
+        let mut screen_reactions = 0u32;
         let mut unchanged_streak = 0u32;
         let mut crashed = false;
         let mut frozen = false;
@@ -655,7 +657,9 @@ impl SuiteRunner {
                 trace.as_mut(),
             )
             .await;
-            if let Action::Checkpoint { label } = action {
+            if let Action::Checkpoint { label } = action
+                && outcome.ok
+            {
                 checkpoints.push(label.clone());
             }
             if !outcome.ok {
@@ -703,7 +707,7 @@ impl SuiteRunner {
                 .await;
 
                 match action {
-                    Action::Checkpoint { label } => checkpoints.push(label.clone()),
+                    Action::Checkpoint { label } if outcome.ok => checkpoints.push(label.clone()),
                     Action::Assert { expectation } => unverified_claims.push(expectation.clone()),
                     Action::Done { summary } => {
                         explicit_done = Some(summary.clone());
@@ -756,6 +760,7 @@ impl SuiteRunner {
                         ctx.watch.observed(&frame.luma);
                         if meaningful_change {
                             saw_change = true;
+                            screen_reactions += 1;
                             unchanged_streak = 0;
                         } else {
                             unchanged_streak += 1;
@@ -873,6 +878,7 @@ impl SuiteRunner {
             token_usage: TokenUsage::default(),
             verification: Vec::new(),
             unverified_claims,
+            screen_reactions,
         };
 
         if let Some(ref mut rec) = trace {
@@ -900,11 +906,12 @@ impl SuiteRunner {
         target: &CaptureTarget,
         mode: ExecutionMode,
         output_dir: Option<&Path>,
-        _slug: &str,
+        slug: &str,
         opts: &SuiteRunOptions,
         stop: &Arc<AtomicBool>,
     ) -> Result<TestReport> {
         let task = case.compile_ai_task()?;
+        let started = Instant::now();
 
         // Run before_each hook if present before autonomous agent starts.
         if !before_actions.is_empty() {
@@ -926,7 +933,31 @@ impl SuiteRunner {
             ensure_target_focused(&self.platform, frame.window.as_ref(), mode).await;
             let mut credit = WaitBudget::zero();
             for act in before_actions {
-                let _ = execute_action(&self.platform, &ctx, act, &mut credit, stop, 0, None).await;
+                let outcome = execute_action(&self.platform, &ctx, act, &mut credit, stop, 0, None).await;
+                if !outcome.ok {
+                    // The case would start from the wrong state; do not run it at all.
+                    let why = format!(
+                        "before_each `{}` failed: {}",
+                        outcome.dsl,
+                        outcome.error.as_deref().unwrap_or("unknown error")
+                    );
+                    return Ok(TestReport {
+                        run_id: slug.to_string(),
+                        task: case.name.clone(),
+                        passed: false,
+                        total_steps: 0,
+                        total_actions: 0,
+                        total_ms: started.elapsed().as_millis() as u64,
+                        checkpoints: Vec::new(),
+                        anomalies: vec![why.clone()],
+                        summary: format!("FAIL: {why}; the case was not started"),
+                        trace_dir: None,
+                        token_usage: TokenUsage::default(),
+                        verification: Vec::new(),
+                        unverified_claims: Vec::new(),
+                        screen_reactions: 0,
+                    });
+                }
             }
         }
 
@@ -962,7 +993,8 @@ impl SuiteRunner {
         let mut report = runner.run(run_opts, Arc::clone(stop)).await?;
 
         // Check suite-level declarative expectations on top of AgentRunner outcome.
-        let saw_change = report.total_actions > 0;
+        // Inputs that visibly changed the screen, not merely inputs sent.
+        let saw_change = report.screen_reactions > 0;
         let has_crash = report
             .anomalies
             .iter()
@@ -1007,7 +1039,7 @@ fn evaluate_expectations(
 ) {
     if expect.require_change && !saw_change {
         *passed = false;
-        let detail = "Expected visual screen change, but zero dirty-rect changes were detected";
+        let detail = "Expected the screen to change in response to input, but no input visibly changed it (the screen's own animation ignored)";
         anomalies.push(detail.to_string());
         if let Some(ref mut rec) = trace {
             let _ = rec.record(&TraceEvent::Assertion {

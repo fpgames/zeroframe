@@ -262,6 +262,7 @@ int zf_frontmost_pid(void) {
 
 // Window that would take a click at a global point (top-left origin, points). Returns 1 and fills
 // the ids when found; windowId is 0 when only the owning app is known.
+// Note: macOS sheets and panels are separate windows, so they count as covering the target.
 // Accessibility hit-testing follows the same rules as a real click, including click-through
 // overlays (Notification Center and the Dock list full-screen windows that clicks pass through).
 // Without it, only normal, floating and panel window layers are considered.
@@ -280,8 +281,26 @@ int zf_window_at(double x, double y, uint32_t *windowId, uint32_t *pid) {
                 }
                 if (hit) CFRelease(hit);
                 if (owner > 0) {
+                    // Which of that app's windows: its frontmost one under the point. Only that app's
+                    // windows are looked at, so other apps' click-through overlays do not matter.
                     *windowId = 0;
                     *pid = (uint32_t)owner;
+                    NSArray *mine = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+                    for (NSDictionary *info in mine) {
+                        if ([info[(id)kCGWindowOwnerPID] intValue] != owner) continue;
+                        if ([info[(id)kCGWindowLayer] intValue] < 0) continue;
+                        NSNumber *alpha = info[(id)kCGWindowAlpha];
+                        if (alpha && alpha.doubleValue <= 0.01) continue;
+                        CGRect r;
+                        if (!CGRectMakeWithDictionaryRepresentation(
+                                (__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &r)) {
+                            continue;
+                        }
+                        if (!CGRectContainsPoint(r, CGPointMake(x, y))) continue;
+                        *windowId = [info[(id)kCGWindowNumber] unsignedIntValue];
+                        break;
+                    }
                     return 1;
                 }
             }

@@ -21,6 +21,7 @@ use crate::prompt::{
     HISTORY_LINES, build_system_prompt, build_user_prompt, build_verify_system_prompt,
     build_verify_user_prompt, parse_verdicts,
 };
+use crate::review::KeyframeLog;
 use crate::screen::ScreenWatch;
 
 /// After this many `done` claims the reviewer could not confirm, the run fails.
@@ -155,6 +156,8 @@ impl AgentRunner {
         let mut cached_frame: Option<CapturedFrame> = None;
         let mut last_step = 0u32;
         let mut prev_step_inputs = 0u32;
+        let mut keyframes = KeyframeLog::default();
+        let mut screen_reactions = 0u32;
 
         for step in 1..=opts.max_steps {
             last_step = step;
@@ -214,6 +217,10 @@ impl AgentRunner {
             }
             // From here until the next input, frames teach what the screen does by itself.
             watch.begin(&frame.luma);
+            keyframes.observed(step, &frame, watch.ambient().as_ref());
+            if reacted == Some(true) {
+                screen_reactions += 1;
+            }
 
             match reacted {
                 Some(false) => {
@@ -377,7 +384,7 @@ impl AgentRunner {
                     }
                     step_actions += 1;
                     total_actions += 1;
-                    let outcome = execute_action(
+                    let mut outcome = execute_action(
                         &self.platform,
                         &ctx,
                         &action,
@@ -413,7 +420,13 @@ impl AgentRunner {
                         break;
                     }
                     match action {
-                        Action::Checkpoint { label } => checkpoints.push(label),
+                        // Only a checkpoint with its screenshot counts as reached.
+                        Action::Checkpoint { label } if outcome.ok => {
+                            if let Some(shot) = outcome.keyframe.take() {
+                                keyframes.checkpoint(step, &label, shot.0);
+                            }
+                            checkpoints.push(label);
+                        }
                         Action::Assert { expectation } => unverified_claims.push(expectation),
                         Action::Fail { reason } => {
                             passed = false;
@@ -441,7 +454,7 @@ impl AgentRunner {
 
             if let Some(claim) = claimed_done.filter(|_| !finished_run) {
                 let (fresh, checks) = self
-                    .verify(&opts, &expectations, &claim, &facts, &checkpoints, &anomalies, &history, step, &mut trace, &mut token_usage)
+                    .verify(&opts, &expectations, &claim, &facts, &keyframes, &anomalies, &history, step, &mut trace, &mut token_usage)
                     .await;
                 let all_pass = !checks.is_empty() && checks.iter().all(ExpectationCheck::passed);
                 verification = checks;
@@ -522,6 +535,7 @@ impl AgentRunner {
             token_usage,
             verification,
             unverified_claims,
+            screen_reactions,
         };
 
         if let Some(ref mut rec) = trace {
@@ -549,7 +563,7 @@ impl AgentRunner {
         expectations: &[String],
         claim: &str,
         facts: &RunFacts,
-        checkpoints: &[String],
+        keyframes: &KeyframeLog,
         anomalies: &[String],
         history: &[String],
         step: u32,
@@ -557,14 +571,7 @@ impl AgentRunner {
         token_usage: &mut TokenUsage,
     ) -> (Option<CapturedFrame>, Vec<ExpectationCheck>) {
         let unsure = |why: String| -> Vec<ExpectationCheck> {
-            expectations
-                .iter()
-                .map(|e| ExpectationCheck {
-                    expectation: e.clone(),
-                    verdict: "unsure".into(),
-                    evidence: why.clone(),
-                })
-                .collect()
+            expectations.iter().map(|e| ExpectationCheck::unsure(e, why.clone())).collect()
         };
         let frame = match self
             .platform
@@ -574,8 +581,10 @@ impl AgentRunner {
             Ok(f) => f,
             Err(e) => return (None, unsure(format!("could not capture the screen to check: {e}"))),
         };
+        // The run's screens in time order, the current one last.
+        let shots = keyframes.review_image(&frame, "now, after the agent said done");
         let shot_path = trace.as_ref().and_then(|rec| {
-            rec.save_screenshot(&format!("step{step:03}_verify"), &frame.jpeg)
+            rec.save_screenshot(&format!("step{step:03}_verify"), &shots.jpeg)
                 .ok()
                 .map(|p| p.display().to_string())
         });
@@ -600,9 +609,6 @@ impl AgentRunner {
         if facts.wait_timeouts > 0 {
             measured.push(format!("wait_change/wait_stable timeouts: {}", facts.wait_timeouts));
         }
-        if !checkpoints.is_empty() {
-            measured.push(format!("Checkpoints recorded: {}", checkpoints.join(", ")));
-        }
         for a in anomalies.iter().rev().take(3) {
             measured.push(format!("Anomaly: {a}"));
         }
@@ -611,12 +617,12 @@ impl AgentRunner {
         }
 
         let system = build_verify_system_prompt();
-        let user = build_verify_user_prompt(&opts.task, expectations, claim, &measured);
+        let user = build_verify_user_prompt(&opts.task, expectations, claim, &measured, &shots.labels);
         let req = VisionRequest {
             system: system.clone(),
             user: user.clone(),
-            jpeg: Some(frame.jpeg.clone()),
-            max_tokens: 60 + 60 * expectations.len() as u32,
+            jpeg: Some(shots.jpeg.clone()),
+            max_tokens: 80 + 80 * expectations.len() as u32,
             temperature: 0.0,
         };
         let mut reply = String::new();
@@ -636,20 +642,25 @@ impl AgentRunner {
             }
             Err(e) => Some(e.to_string()),
         };
-        token_usage.record_turn(&system, &user, frame.width, frame.height, frame.jpeg.len(), &reply);
+        token_usage.record_turn(&system, &user, shots.width, shots.height, shots.jpeg.len(), &reply);
 
         let checks = match outcome {
             Some(e) if reply.trim().is_empty() => unsure(format!("the reviewer request failed: {e}")),
-            _ => parse_verdicts(&reply, expectations),
+            _ => parse_verdicts(&reply, expectations, &shots.labels),
         };
         if let Some(rec) = trace.as_mut() {
             for c in &checks {
+                let cited = if c.frames.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", c.frames.join(", "))
+                };
                 let _ = rec.record(&TraceEvent::Assertion {
                     step,
                     expectation: c.expectation.clone(),
                     passed: c.passed(),
                     verified: true,
-                    detail: format!("{}: {}", c.verdict, c.evidence),
+                    detail: format!("{}: {}{cited}", c.verdict, c.evidence),
                 });
             }
         }

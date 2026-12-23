@@ -29,7 +29,7 @@ impl VisionProvider for FlakyAiProvider {
     }
     async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
         let text = if req.system.contains("strict QA reviewer") {
-            "pass 1 \"shop dialog with items visible\"\n"
+            "pass 1 #1 \"shop dialog with items visible\"\n"
         } else {
             match self.calls.fetch_add(1, Ordering::SeqCst) {
                 0 => "fail \"transient loading glitch\"\n",
@@ -251,7 +251,7 @@ async fn plain_text_markdown_blackbox_cases_drive_ai_and_report_token_usage() {
             let out = if req.system.contains("strict QA reviewer") {
                 // The case's expectation is what gets checked.
                 assert!(req.user.contains("1. 大厅界面成功渲染") || req.user.contains("1. 画面流畅无卡死"), "{}", req.user);
-                "pass 1 \"seen on the screenshot\"\n"
+                "pass 1 #1 \"seen on the screenshot\"\n"
             } else if req.user.contains("Recent actions") {
                 "done \"Black-box case verified\"\n"
             } else {

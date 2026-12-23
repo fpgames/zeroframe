@@ -105,7 +105,12 @@ pub trait DesktopPlatform: Send + Sync {
     /// `(window_id, pid)`; `window_id` is 0 when only the owning process is known. `None` when the
     /// platform cannot tell.
     fn window_at(&self, _at: Point) -> Result<Option<(u64, u32)>> {
-        Ok(None)
+        Err(PlatformError::Unsupported("cannot tell which window is at a point".into()))
+    }
+
+    /// `window_id` belongs to `target`: it is `target` itself or one of its own dialogs or popups.
+    fn is_part_of_window(&self, window_id: u64, target: u64) -> bool {
+        window_id == target
     }
     async fn inspect_ui(
         &self,

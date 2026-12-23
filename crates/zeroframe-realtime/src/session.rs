@@ -19,7 +19,7 @@ use zeroframe_engine::prompt::{
     HISTORY_LINES, build_verify_system_prompt, build_verify_user_prompt, parse_verdicts,
 };
 use zeroframe_engine::{
-    ExecutionContext, ScreenWatch, bind_target, build_system_prompt, build_user_prompt,
+    ExecutionContext, KeyframeLog, ScreenWatch, bind_target, build_system_prompt, build_user_prompt,
     ensure_target_focused, execute_action, executor::wait_for_screen_stable,
 };
 use zeroframe_platform::DesktopPlatform;
@@ -183,6 +183,8 @@ impl RealtimeAgentRunner {
         let mut unverified_claims: Vec<String> = Vec::new();
         let mut verification: Vec<ExpectationCheck> = Vec::new();
         let mut rejected_done = 0u32;
+        let mut keyframes = KeyframeLog::default();
+        let mut screen_reactions = 0u32;
         let expectations: Vec<String> = {
             let listed: Vec<String> = opts
                 .expectations
@@ -254,6 +256,10 @@ impl RealtimeAgentRunner {
                 None
             };
             watch.begin(&frame.luma);
+            keyframes.observed(step, &frame, watch.ambient().as_ref());
+            if reacted == Some(true) {
+                screen_reactions += 1;
+            }
             match reacted {
                 Some(false) => unchanged_streak += 1,
                 Some(true) => unchanged_streak = 0,
@@ -417,7 +423,7 @@ impl RealtimeAgentRunner {
                     }
                     step_actions += 1;
                     total_actions += 1;
-                    let outcome = execute_action(
+                    let mut outcome = execute_action(
                         &self.platform,
                         &ctx,
                         &action,
@@ -452,7 +458,12 @@ impl RealtimeAgentRunner {
                         break;
                     }
                     match action {
-                        Action::Checkpoint { label } => checkpoints.push(label),
+                        Action::Checkpoint { label } if outcome.ok => {
+                            if let Some(shot) = outcome.keyframe.take() {
+                                keyframes.checkpoint(step, &label, shot.0);
+                            }
+                            checkpoints.push(label);
+                        }
                         Action::Assert { expectation } => unverified_claims.push(expectation),
                         Action::Fail { reason } => {
                             passed = false;
@@ -488,9 +499,10 @@ impl RealtimeAgentRunner {
                     .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
                     .await
                     .map_err(|e| RealtimeError::Platform(e.to_string()))?;
+                let shots = keyframes.review_image(&fresh, "now, after the agent said done");
                 if let Some(ref mut rec) = trace {
                     let shot = rec
-                        .save_screenshot(&format!("step_{step}_verify"), &fresh.jpeg)
+                        .save_screenshot(&format!("step_{step}_verify"), &shots.jpeg)
                         .ok()
                         .map(|p| p.display().to_string());
                     let _ = rec.record(&TraceEvent::Checkpoint {
@@ -506,9 +518,6 @@ impl RealtimeAgentRunner {
                         if r { "yes" } else { "no" }
                     ));
                 }
-                if !checkpoints.is_empty() {
-                    facts.push(format!("Checkpoints recorded: {}", checkpoints.join(", ")));
-                }
                 for h in history.iter().rev().take(HISTORY_LINES).rev() {
                     facts.push(format!("Action: {h}"));
                 }
@@ -516,28 +525,24 @@ impl RealtimeAgentRunner {
                 let prompt = format!(
                     "{}\n\n{}",
                     build_verify_system_prompt(),
-                    build_verify_user_prompt(&opts.task, &expectations, &claim, &facts)
+                    build_verify_user_prompt(&opts.task, &expectations, &claim, &facts, &shots.labels)
                 );
                 let reply = self
-                    .realtime_reply(transport, opts.provider, &fresh.jpeg, &prompt, opts.turn_timeout_ms)
+                    .realtime_reply(transport, opts.provider, &shots.jpeg, &prompt, opts.turn_timeout_ms)
                     .await;
                 token_usage.record_turn(
                     "",
                     &prompt,
-                    fresh.width,
-                    fresh.height,
-                    fresh.jpeg.len(),
+                    shots.width,
+                    shots.height,
+                    shots.jpeg.len(),
                     reply.as_deref().unwrap_or(""),
                 );
                 let checks = match reply {
-                    Ok(text) => parse_verdicts(&text, &expectations),
+                    Ok(text) => parse_verdicts(&text, &expectations, &shots.labels),
                     Err(e) => expectations
                         .iter()
-                        .map(|x| ExpectationCheck {
-                            expectation: x.clone(),
-                            verdict: "unsure".into(),
-                            evidence: format!("the reviewer request failed: {e}"),
-                        })
+                        .map(|x| ExpectationCheck::unsure(x, format!("the reviewer request failed: {e}")))
                         .collect(),
                 };
                 if let Some(ref mut rec) = trace {
@@ -621,6 +626,7 @@ impl RealtimeAgentRunner {
             token_usage,
             verification,
             unverified_claims,
+            screen_reactions,
         };
 
         if let Some(ref mut rec) = trace {

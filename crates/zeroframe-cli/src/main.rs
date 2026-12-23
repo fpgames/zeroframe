@@ -510,6 +510,7 @@ async fn main() -> Result<()> {
                     token_usage: TokenUsage::default(),
                     verification: Vec::new(),
                     unverified_claims: Vec::new(),
+                    screen_reactions: 0,
                 };
                 let _ = rec.record(&TraceEvent::SessionEnd {
                     timestamp: TestTraceRecorder::now_iso(),

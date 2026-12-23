@@ -176,20 +176,36 @@ pub struct TestReport {
     /// `assert` lines the agent wrote. Nothing checked them, so they are not evidence of a pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unverified_claims: Vec<String>,
+    /// Steps whose input visibly changed the screen (the screen's own animation ignored).
+    #[serde(default)]
+    pub screen_reactions: u32,
 }
 
-/// Verdict on one expectation, judged from a screenshot taken after the agent said it was done.
+/// Verdict on one expectation, judged from the run's screenshots once the agent said it was done.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectationCheck {
     pub expectation: String,
-    /// `pass`, `fail` or `unsure`. Only `pass` counts.
+    /// `pass`, `fail` or `unsure`. Only `pass` with evidence counts.
     pub verdict: String,
     pub evidence: String,
+    /// The screenshots the reviewer cited, in the order given (e.g. `#2 step 3, checkpoint "shop"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<String>,
 }
 
 impl ExpectationCheck {
+    pub fn unsure(expectation: &str, why: impl Into<String>) -> Self {
+        Self {
+            expectation: expectation.to_string(),
+            verdict: "unsure".into(),
+            evidence: why.into(),
+            frames: Vec::new(),
+        }
+    }
+
+    /// A pass needs stated evidence; a bare `pass` proves nothing.
     pub fn passed(&self) -> bool {
-        self.verdict == "pass"
+        self.verdict == "pass" && !self.evidence.trim().is_empty()
     }
 }
 

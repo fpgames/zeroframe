@@ -220,7 +220,7 @@ async fn done_in_the_same_reply_as_input_is_refused() {
     let mock = Arc::new(MockPlatform::new());
     let provider = Scripted::new(
         vec!["click 500 500\ndone \"settings saved\"\nclick 10 10\n", "done \"settings saved\"\n"],
-        vec!["pass 1 \"saved toast visible\"\n"],
+        vec!["pass 1 #1 \"saved toast visible\"\n"],
     );
     let report = AgentRunner::new(mock.clone(), provider.clone())
         .run(opts("save settings"), Arc::new(AtomicBool::new(false)))
@@ -242,7 +242,7 @@ async fn every_expectation_must_be_confirmed_on_screen() {
     let provider = Scripted::new(
         vec!["done \"volume muted\"\n"],
         // Expectation 2 is never confirmed.
-        vec!["pass 1 \"settings menu open\"\nfail 2 \"slider still at 80\"\n", "pass 1 \"menu open\"\n"],
+        vec!["pass 1 #1 \"settings menu open\"\nfail 2 #1 \"slider still at 80\"\n", "pass 1 #1 \"menu open\"\n"],
     );
     let report = AgentRunner::new(mock, provider.clone())
         .run(
@@ -336,4 +336,149 @@ async fn a_refused_foreground_input_stops_the_run() {
     assert!(report.summary.starts_with("Stopped for safety"), "{}", report.summary);
     assert!(!mock.recorded_events().iter().any(|e| e.starts_with("click")));
     assert!(!stop.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn the_reviewer_sees_the_runs_screens_in_time_order() {
+    let mock = Arc::new(MockPlatform::new());
+    let provider = Scripted::new(
+        vec!["click 500 500\ncheckpoint \"shop_open\"\n", "press esc\n", "done \"shop opened and closed\"\n"],
+        vec!["pass 1 #2,#3 \"shop dialog in #2, closed again in #3\"\n"],
+    );
+    let report = AgentRunner::new(mock, provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The shop opens, and closing it returns to the main screen".into()],
+                ..opts("open and close the shop")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    assert_eq!(
+        report.verification[0].frames,
+        vec!["#2 step 1, checkpoint \"shop_open\"", "#3 step 2, screen the agent saw"]
+    );
+    let review = provider.requests.lock().unwrap().iter().find(|r| is_review(r)).cloned().unwrap();
+    assert!(review.user.contains("#1 step 1, screen the agent saw"), "{}", review.user);
+    assert!(review.user.contains("now, after the agent said done"), "{}", review.user);
+    assert!(!review.user.contains("Checkpoints recorded"), "names alone are not evidence");
+    let sheet = image::load_from_memory(review.jpeg.as_deref().unwrap()).unwrap();
+    assert!(sheet.width() > 1280 && sheet.width() <= 1568, "a contact sheet, not one frame: {}", sheet.width());
+}
+
+#[tokio::test]
+async fn a_checkpoint_without_its_screenshot_is_a_failure() {
+    let platform: Arc<dyn DesktopPlatform> = Arc::new(MockPlatform::new());
+    let ctx = context(&platform, ExecutionMode::Background).await;
+    let dir = std::env::temp_dir().join(format!("zf-cp-{}", uuid::Uuid::new_v4()));
+    let mut rec = zeroframe_core::TestTraceRecorder::create(&dir, "run").unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let out = zeroframe_engine::execute_action(
+        &platform,
+        &ctx,
+        &script("checkpoint \"lobby\"")[0],
+        &mut WaitBudget::zero(),
+        &AtomicBool::new(false),
+        1,
+        Some(&mut rec),
+    )
+    .await;
+    assert!(!out.ok, "{out:#?}");
+    assert!(out.error.as_deref().unwrap().contains("could not be saved"), "{out:#?}");
+    assert!(out.keyframe.is_none());
+}
+
+#[tokio::test]
+async fn foreground_clicks_need_the_target_itself_under_the_point() {
+    let mock = Arc::new(MockPlatform::new());
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Foreground).await;
+    let stop = AtomicBool::new(false);
+    let mut credit = WaitBudget::zero();
+
+    // Another window of the game's own process lies on top.
+    mock.set_cover(Some((Rect::new(0.0, 0.0, 1280.0, 720.0), 555, 4242)));
+    let res = execute_batch(&platform, &ctx, &script("click 500 500"), &mut credit, &stop, 1, None).await;
+    assert!(res.outcomes[0].blocked, "{res:#?}");
+    assert!(res.outcomes[0].error.as_deref().unwrap().contains("another window of the same app"), "{res:#?}");
+
+    // Nothing at the point takes clicks: refuse rather than guess.
+    mock.set_cover(None);
+    let mut small = MockPlatform::window(1001, 4242, "DemoGame - BlackBox Test Window");
+    small.bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    mock.set_windows(vec![small]);
+    let res = execute_batch(&platform, &ctx, &script("click 500 500"), &mut credit, &stop, 1, None).await;
+    assert!(res.outcomes[0].blocked, "{res:#?}");
+    assert!(!mock.recorded_events().iter().any(|e| e.starts_with("click")));
+}
+
+#[tokio::test]
+async fn a_failed_before_each_stops_the_case_before_it_starts() {
+    let yaml = r#"
+name: "setup"
+window: "DemoGame"
+mode: foreground
+before_each:
+  - click 500 500
+cases:
+  - name: "needs the lobby"
+    kind: ai
+    task: "Open the shop"
+"#;
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_front_pid(Some(999));
+    mock.set_refuse_focus(true);
+    let provider = Scripted::new(vec!["done \"ok\"\n"], vec!["pass 1 #1 \"ok\"\n"]);
+    let report = zeroframe_engine::SuiteRunner::new(mock.clone())
+        .run(
+            &zeroframe_engine::TestSuiteSpec::from_yaml_str(yaml).unwrap(),
+            std::path::Path::new("."),
+            zeroframe_engine::SuiteRunOptions {
+                provider_override: Some(provider.clone()),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    let case = &report.cases[0].report;
+    assert!(!case.passed, "{case:#?}");
+    assert!(case.summary.contains("before_each `click 500 500` failed"), "{}", case.summary);
+    assert!(provider.requests.lock().unwrap().is_empty(), "the case must not start");
+}
+
+#[tokio::test]
+async fn require_change_needs_the_screen_to_react_not_just_input() {
+    let yaml = r#"
+name: "reaction"
+window: "DemoGame"
+cases:
+  - name: "button does something"
+    kind: ai
+    task: "Press start"
+    max_steps: 3
+    expect:
+      require_change: true
+"#;
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_frozen(true);
+    let provider = Scripted::new(vec!["click 500 500\n", "done \"started\"\n"], vec!["pass 1 #1 \"start screen\"\n"]);
+    let report = zeroframe_engine::SuiteRunner::new(mock)
+        .run(
+            &zeroframe_engine::TestSuiteSpec::from_yaml_str(yaml).unwrap(),
+            std::path::Path::new("."),
+            zeroframe_engine::SuiteRunOptions {
+                provider_override: Some(provider),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    let case = &report.cases[0].report;
+    assert!(!case.passed, "{case:#?}");
+    assert_eq!(case.screen_reactions, 0);
+    assert!(case.anomalies.iter().any(|a| a.contains("no input visibly changed it")), "{case:#?}");
 }
