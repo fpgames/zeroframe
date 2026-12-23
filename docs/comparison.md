@@ -233,7 +233,7 @@ Every run automatically records **`token_usage`** (`llm_turns`, `input_text_toke
 
 ### Where Each Tool Shines
 - **ZeroFrame**: Built from the OS layer up for **black-box game QA**, **plain-text/Markdown + YAML test suites**, **millisecond visual control**, **zero-API-key MCP integration**, **domestic China + global + local VLM flexibility**, and **7×–11× lower token consumption** (or **0 tokens** for deterministic DSL regression).
-- **AX/CDP-First Computer Use (`cua-driver` / Playwright)**: Ideal for **background office, Electron, and browser DOM form-filling** where apps expose rich Accessibility trees and operating without moving the user's cursor matters most. ZeroFrame complements this with opt-in `inspect_ui` (`zeroframe inspect` / MCP `desktop_inspect`) at **0 ms overhead** on regular GPU turns.
+- **AX/CDP-First Computer Use (`cua-driver` / Playwright)**: Ideal for **office, Electron, and browser DOM form-filling** where apps expose rich Accessibility trees or a DOM to act on. ZeroFrame complements this with opt-in `inspect_ui` (`zeroframe inspect` / MCP `desktop_inspect`) at **0 ms overhead** on regular GPU turns. Since `v0.1.3` ZeroFrame also operates the bound window **in the background by default** (no cursor movement, focus or foreground change; verified live on macOS and on a Windows CI desktop), so not disturbing the user is no longer a reason to pick one over the other.
 - **OpenAI Skydive**: Ideal for **interactive personal voice + screen co-piloting** on macOS/Windows for ChatGPT Pro / Business Premium users who want conversational guidance and click-through desktop annotations without writing test cases or scripts.
 
 ### Quick Decision Guide
@@ -244,5 +244,6 @@ Every run automatically records **`token_usage`** (`llm_turns`, `input_text_toke
 | **High-frequency CI regression with 0 token cost** & repeatable `0.0 px` precision | **ZeroFrame** (deterministic DSL / hybrid suite) |
 | **Ultra-low-latency MCP visual eyes & hands** for Claude Code / Codex / Cursor / custom agents (zero API key) | **ZeroFrame** (`zeroframe mcp`) |
 | **Multi-provider / domestic China VLMs (Qwen/Doubao/Zhipu/Kimi) / local Ollama / open Realtime WebSocket** | **ZeroFrame** (`run` / `suite` / `realtime`) |
-| **Background office & browser DOM automation** without touching the user's mouse | **AX/CDP-first Computer Use driver** (`cua-driver` / Playwright) |
+| **Game QA while the user keeps working** (covered or minimized game window, no mouse / focus takeover, same-named windows never confused) | **ZeroFrame** (default background mode, `v0.1.3`+) |
+| **Office & browser automation that needs the DOM or control tree** (form fields, labels, selectors) | **AX/CDP-first Computer Use driver** (`cua-driver` / Playwright) |
 | **Conversational personal desktop assistant** with live voice + screen annotations (ChatGPT Pro user) | **OpenAI Skydive** |
