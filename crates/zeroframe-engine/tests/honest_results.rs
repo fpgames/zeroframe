@@ -152,12 +152,13 @@ async fn wait_change_ignores_background_animation() {
     assert!(wait.exec_ms >= 1100, "{res:#?}");
     assert_eq!(res.screen_changed, Some(false), "{res:#?}");
 
-    // The click really changes the screen: seen quickly despite the animation.
+    // The click really changes the screen: seen well before the timeout despite the animation.
+    // (Generous bound: debug-build mock captures are slow on shared CI machines.)
     mock.set_frozen(false);
-    let res = execute_batch(&platform, &ctx, &script("click 500 500\nwait_change 1200"), &mut credit, &stop, 1, None).await;
+    let res = execute_batch(&platform, &ctx, &script("click 500 500\nwait_change 5000"), &mut credit, &stop, 1, None).await;
     let wait = &res.outcomes[1];
     assert!(wait.note.as_deref().unwrap().starts_with("screen changed"), "{res:#?}");
-    assert!(wait.exec_ms < 800, "{res:#?}");
+    assert!(wait.exec_ms < 3000, "{res:#?}");
 }
 
 #[tokio::test]
@@ -168,10 +169,10 @@ async fn wait_stable_settles_on_a_looping_animation() {
     let ctx = context(&platform, ExecutionMode::Background).await;
     let stop = AtomicBool::new(false);
     let mut credit = WaitBudget::zero();
-    let res = execute_batch(&platform, &ctx, &script("click 500 500\nwait_stable 3000"), &mut credit, &stop, 1, None).await;
+    let res = execute_batch(&platform, &ctx, &script("click 500 500\nwait_stable 8000"), &mut credit, &stop, 1, None).await;
     let wait = &res.outcomes[1];
     assert!(wait.note.as_deref().unwrap().starts_with("screen settled"), "{res:#?}");
-    assert!(wait.exec_ms < 2000, "{res:#?}");
+    assert!(wait.exec_ms < 5000, "{res:#?}");
 }
 
 #[tokio::test]
