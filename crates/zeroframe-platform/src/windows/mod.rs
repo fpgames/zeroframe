@@ -1,12 +1,15 @@
 //! Windows ultra-low-latency platform backend (Windows 10/11).
-//! - Persistent `Windows.Graphics.Capture` + D3D11 staging readback (or GDI fallback)
+//! - Persistent `Windows.Graphics.Capture` + D3D11 staging readback (with GDI `BitBlt` fallback)
 //! - Hardware ScanCode `SendInput` (`KEYEVENTF_SCANCODE`) for DirectInput/Unity/Unreal games
 //! - Relative `MOUSEEVENTF_MOVE` deltas for 3D camera aiming + `PerMonitorAwareV2` DPI handling
+//! - Overlay capture exclusion (`WDA_EXCLUDEFROMCAPTURE`)
 //! - Process liveness (`GetExitCodeProcess`) for automated game crash detection
+
+pub mod wgc;
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,17 +22,21 @@ use zeroframe_core::{
 use image::{ImageBuffer, Rgba, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, STILL_ACTIVE};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, HDC, HMONITOR,
-    MONITORINFO, ReleaseDC, SRCCOPY, SelectObject, BitBlt,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
+    HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -47,6 +54,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::{DesktopPlatform, PlatformError, Result, resolve_target_window};
+use wgc::{WgcManager, WgcTargetKey};
+
+pub use wgc::exclude_window_from_capture;
+
+/// Exclude an overlay/HUD window (by numeric HWND handle) from WGC and GDI screen capture.
+pub fn exclude_hwnd_from_capture(window_id: u64) -> Result<()> {
+    exclude_window_from_capture(HWND(window_id as usize as *mut _))
+}
 
 const ZEROFRAME_EXTRA_INFO: usize = 0x5A46_524D; // "ZFRM"
 static DPI_INIT: Once = Once::new();
@@ -60,6 +75,7 @@ fn ensure_dpi_aware() {
 pub struct WindowsPlatform {
     seq: AtomicU64,
     gate: Mutex<FrameGate>,
+    wgc: Arc<WgcManager>,
 }
 
 impl Default for WindowsPlatform {
@@ -74,6 +90,7 @@ impl WindowsPlatform {
         Self {
             seq: AtomicU64::new(0),
             gate: Mutex::new(FrameGate::default()),
+            wgc: Arc::new(WgcManager::new()),
         }
     }
 }
@@ -81,63 +98,39 @@ impl WindowsPlatform {
 #[async_trait]
 impl DesktopPlatform for WindowsPlatform {
     fn capabilities(&self) -> PlatformCapabilities {
+        let wgc_supported = wgc::is_wgc_supported();
+        let wgc_active = self.wgc.is_hot_active();
+        let mut notes = vec![
+            "PerMonitorAwareV2 DPI enabled; hardware ScanCode SendInput active for DirectInput/Unity/Unreal games".into(),
+        ];
+        if wgc_supported {
+            notes.push(
+                "Windows.Graphics.Capture (D3D11 GPU hot stream + WDA_EXCLUDEFROMCAPTURE) ready with automatic GDI BitBlt fallback".into(),
+            );
+        } else {
+            notes.push(
+                "Windows.Graphics.Capture unavailable in this session; using GDI BitBlt capture fallback".into(),
+            );
+        }
         PlatformCapabilities {
             os: "windows".into(),
             arch: std::env::consts::ARCH.into(),
             screen_capture_granted: true,
             accessibility_granted: true,
-            hot_stream_active: true,
+            hot_stream_active: wgc_active,
             supports_relative_mouse: true,
             supports_scancode_input: true,
             supports_background_uia: true,
-            notes: vec![
-                "PerMonitorAwareV2 DPI enabled; hardware ScanCode SendInput active for DirectInput/Unity/Unreal games".into(),
-            ],
+            notes,
         }
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>> {
         ensure_dpi_aware();
-        let mut displays: Vec<DisplayInfo> = Vec::new();
-        unsafe extern "system" fn enum_cb(
-            hmon: HMONITOR,
-            _hdc: HDC,
-            _rc: *mut RECT,
-            data: LPARAM,
-        ) -> BOOL {
-            let list = unsafe { &mut *(data.0 as *mut Vec<DisplayInfo>) };
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
-                let r = info.rcMonitor;
-                let id = (list.len() + 1) as u32;
-                list.push(DisplayInfo {
-                    id,
-                    name: format!("Monitor-{id}"),
-                    bounds: Rect::new(
-                        r.left as f64,
-                        r.top as f64,
-                        (r.right - r.left) as f64,
-                        (r.bottom - r.top) as f64,
-                    ),
-                    scale_factor: 1.0,
-                    is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
-                });
-            }
-            BOOL(1)
-        }
-
-        unsafe {
-            let _ = EnumDisplayMonitors(
-                None,
-                None,
-                Some(enum_cb),
-                LPARAM(&mut displays as *mut Vec<DisplayInfo> as isize),
-            );
-        }
-        Ok(displays)
+        Ok(enumerate_monitors()
+            .into_iter()
+            .map(|m| m.info)
+            .collect())
     }
 
     fn list_windows(&self) -> Result<Vec<TargetWindow>> {
@@ -178,7 +171,16 @@ impl DesktopPlatform for WindowsPlatform {
             let title = String::from_utf16_lossy(&buf[..got as usize]);
 
             let mut rect = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut rect).is_err() } {
+            let got_dwm = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut rect as *mut RECT as *mut _,
+                    size_of::<RECT>() as u32,
+                )
+                .is_ok()
+            };
+            if !got_dwm && unsafe { GetWindowRect(hwnd, &mut rect).is_err() } {
                 return BOOL(1);
             }
             let w = (rect.right - rect.left) as f64;
@@ -189,13 +191,19 @@ impl DesktopPlatform for WindowsPlatform {
 
             let mut pid = 0u32;
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let scale_factor = if dpi > 0 {
+                (dpi as f64 / 96.0).max(1.0)
+            } else {
+                1.0
+            };
             ctx.out.push(TargetWindow {
                 window_id: hwnd.0 as usize as u64,
                 pid,
                 app_name: title.clone(),
                 title,
                 bounds: Rect::new(rect.left as f64, rect.top as f64, w, h),
-                scale_factor: 1.0,
+                scale_factor,
                 is_focused: hwnd == ctx.fg,
             });
             BOOL(1)
@@ -230,34 +238,71 @@ impl DesktopPlatform for WindowsPlatform {
     ) -> Result<CapturedFrame> {
         ensure_dpi_aware();
         let resolved = resolve_target_window(self, target)?;
-        let target_rect = if let Some(ref w) = resolved {
-            w.bounds
+        let (wgc_target, target_rect, scale_factor) = if let Some(ref w) = resolved {
+            (
+                WgcTargetKey::Window(w.window_id as usize as isize),
+                w.bounds,
+                w.scale_factor,
+            )
         } else {
-            let displays = self.list_displays()?;
-            displays
-                .into_iter()
-                .find(|d| d.is_primary)
-                .map(|d| d.bounds)
-                .unwrap_or(Rect::new(0.0, 0.0, 1920.0, 1080.0))
+            let mon = resolve_monitor(target);
+            (
+                WgcTargetKey::Monitor(mon.hmon_raw),
+                mon.info.bounds,
+                mon.info.scale_factor,
+            )
         };
 
+        let wgc = Arc::clone(&self.wgc);
         let raw_cap = tokio::task::spawn_blocking(move || {
-            capture_rect_bgra(target_rect, max_width, jpeg_quality)
+            // Primary path: persistent Windows.Graphics.Capture + Direct3D 11 staging readback.
+            // Captures DirectX/Vulkan/borderless games without GDI black frames (< 5 ms warm).
+            match wgc.grab_frame(wgc_target, Duration::from_millis(1200)) {
+                Ok(raw) => {
+                    let (out_w, out_h, jpeg) =
+                        encode_rgba_to_jpeg(raw.rgba, raw.width, raw.height, max_width, jpeg_quality)?;
+                    Ok((
+                        Some(raw.seq),
+                        raw.timestamp_ms,
+                        raw.width,
+                        raw.height,
+                        out_w,
+                        out_h,
+                        jpeg,
+                        raw.luma,
+                    ))
+                }
+                Err(wgc_err) => {
+                    tracing::warn!(
+                        error = %wgc_err,
+                        "WGC GPU capture unavailable for target; falling back to GDI BitBlt"
+                    );
+                    let (src_w, src_h, out_w, out_h, jpeg, luma) =
+                        capture_rect_bgra(target_rect, max_width, jpeg_quality)?;
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    Ok((None, ts, src_w, src_h, out_w, out_h, jpeg, luma))
+                }
+            }
         })
         .await
         .map_err(|e| PlatformError::CaptureFailed(e.to_string()))??;
 
-        let (src_w, src_h, out_w, out_h, jpeg, luma) = raw_cap;
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let (wgc_seq, timestamp_ms, src_w, src_h, out_w, out_h, jpeg, luma) = raw_cap;
+        let seq = match wgc_seq {
+            Some(s) => {
+                self.seq.fetch_max(s, Ordering::Relaxed);
+                s
+            }
+            None => self.seq.fetch_add(1, Ordering::Relaxed) + 1,
+        };
         let dirty_rect = self.gate.lock().unwrap().feed(luma.clone(), out_w, out_h);
 
         Ok(CapturedFrame {
             seq,
-            timestamp_ms: ts,
+            timestamp_ms,
             width: out_w,
             height: out_h,
             jpeg,
@@ -268,7 +313,7 @@ impl DesktopPlatform for WindowsPlatform {
                 src_h,
                 out_w,
                 out_h,
-                1.0,
+                scale_factor,
             ),
             dirty_rect,
             window: resolved,
@@ -579,6 +624,116 @@ fn make_scancode_key(vk: u16, key_up: bool) -> INPUT {
     }
 }
 
+struct MonitorEntry {
+    hmon_raw: isize,
+    info: DisplayInfo,
+}
+
+fn enumerate_monitors() -> Vec<MonitorEntry> {
+    let mut monitors: Vec<MonitorEntry> = Vec::new();
+    unsafe extern "system" fn enum_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let list = unsafe { &mut *(data.0 as *mut Vec<MonitorEntry>) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
+            let r = info.rcMonitor;
+            let id = (list.len() + 1) as u32;
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let scale_factor = if unsafe {
+                GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            } && dpi_x > 0
+            {
+                (dpi_x as f64 / 96.0).max(1.0)
+            } else {
+                1.0
+            };
+            list.push(MonitorEntry {
+                hmon_raw: hmon.0 as isize,
+                info: DisplayInfo {
+                    id,
+                    name: format!("Monitor-{id}"),
+                    bounds: Rect::new(
+                        r.left as f64,
+                        r.top as f64,
+                        (r.right - r.left) as f64,
+                        (r.bottom - r.top) as f64,
+                    ),
+                    scale_factor,
+                    is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                },
+            });
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_cb),
+            LPARAM(&mut monitors as *mut Vec<MonitorEntry> as isize),
+        );
+    }
+    monitors
+}
+
+fn resolve_monitor(target: &CaptureTarget) -> MonitorEntry {
+    let monitors = enumerate_monitors();
+    if let CaptureTarget::Display(id) = target
+        && let Some(found) = monitors.iter().find(|m| m.info.id == *id)
+    {
+        return MonitorEntry {
+            hmon_raw: found.hmon_raw,
+            info: found.info.clone(),
+        };
+    }
+    if let Some(primary) = monitors.into_iter().find(|m| m.info.is_primary) {
+        return primary;
+    }
+    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    MonitorEntry {
+        hmon_raw: hmon.0 as isize,
+        info: DisplayInfo {
+            id: 1,
+            name: "Monitor-1".into(),
+            bounds: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            scale_factor: 1.0,
+            is_primary: true,
+        },
+    }
+}
+
+fn encode_rgba_to_jpeg(
+    rgba: Vec<u8>,
+    src_w: u32,
+    src_h: u32,
+    max_width: u32,
+    jpeg_quality: u8,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(src_w, src_h, rgba)
+        .ok_or_else(|| PlatformError::CaptureFailed("buffer size mismatch".into()))?;
+    let (out_w, out_h) = fit_patch_aligned(src_w, src_h, max_width);
+    let dyn_img = if out_w != src_w || out_h != src_h {
+        image::DynamicImage::ImageRgba8(img).resize_exact(out_w, out_h, FilterType::Triangle)
+    } else {
+        image::DynamicImage::ImageRgba8(img)
+    };
+    let rgb = dyn_img.to_rgb8();
+    let mut jpeg = Vec::with_capacity(65536);
+    let mut enc = JpegEncoder::new_with_quality(&mut jpeg, jpeg_quality);
+    enc.encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
+    Ok((out_w, out_h, jpeg))
+}
+
 fn capture_rect_bgra(
     rect: Rect,
     max_width: u32,
@@ -633,19 +788,7 @@ fn capture_rect_bgra(
         px.swap(0, 2);
         px[3] = 255;
     }
-    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(src_w, src_h, bgra)
-        .ok_or_else(|| PlatformError::CaptureFailed("buffer size mismatch".into()))?;
-    let (out_w, out_h) = fit_patch_aligned(src_w, src_h, max_width);
-    let dyn_img = if out_w != src_w || out_h != src_h {
-        image::DynamicImage::ImageRgba8(img).resize_exact(out_w, out_h, FilterType::Triangle)
-    } else {
-        image::DynamicImage::ImageRgba8(img)
-    };
-    let rgb = dyn_img.to_rgb8();
-    let mut jpeg = Vec::with_capacity(65536);
-    let mut enc = JpegEncoder::new_with_quality(&mut jpeg, jpeg_quality);
-    enc.encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
-        .map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
+    let (out_w, out_h, jpeg) = encode_rgba_to_jpeg(bgra, src_w, src_h, max_width, jpeg_quality)?;
 
     Ok((src_w, src_h, out_w, out_h, jpeg, luma))
 }
@@ -687,4 +830,21 @@ fn win_vk(key: &str) -> Option<u16> {
         "f7" => 0x76, "f8" => 0x77, "f9" => 0x78, "f10" => 0x79, "f11" => 0x7A, "f12" => 0x7B,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_platform_initializes_with_wgc_manager() {
+        let plat = WindowsPlatform::new();
+        let caps = plat.capabilities();
+        assert_eq!(caps.os, "windows");
+        assert!(caps.supports_scancode_input);
+        assert!(caps.supports_relative_mouse);
+        assert!(!plat.wgc.is_hot_active());
+        // Display enumeration should succeed even on headless CI runners.
+        assert!(plat.list_displays().is_ok());
+    }
 }
