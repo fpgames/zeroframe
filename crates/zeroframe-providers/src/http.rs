@@ -86,7 +86,8 @@ impl VisionProvider for OpenAiCompatProvider {
         });
 
         // Verified low-TTFT optimizations: disable hidden chain-of-thought thinking tokens on
-        // Bailian/Qwen (`enable_thinking: false`) and Gemini Flash (`reasoning_effort: "none"`).
+        // Bailian/Qwen (`enable_thinking: false`), Doubao Ark (`thinking: {"type": "disabled"}`),
+        // and Gemini Flash (`reasoning_effort: "none"`).
         if self.resolved.disable_thinking
             && let Some(obj) = payload.as_object_mut()
         {
@@ -95,6 +96,8 @@ impl VisionProvider for OpenAiCompatProvider {
                 if !model_lc.contains("pro") {
                     obj.insert("reasoning_effort".into(), Value::String("none".into()));
                 }
+            } else if self.resolved.id == "doubao" {
+                obj.insert("thinking".into(), json!({"type": "disabled"}));
             } else {
                 obj.insert("enable_thinking".into(), Value::Bool(false));
             }

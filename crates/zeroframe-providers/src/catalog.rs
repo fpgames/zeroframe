@@ -116,9 +116,9 @@ pub const SPECS: &[ProviderSpec] = &[
         auth_mode: AuthMode::ApiKey,
         base_url: "https://ark.cn-beijing.volces.com/api/v3",
         env_key: "ARK_API_KEY",
-        default_model: "doubao-seed-2-2-turbo",
+        default_model: "doubao-seed-2-2-turbo-261215",
         coord_space: CoordSpace::Norm1000,
-        disable_thinking: false,
+        disable_thinking: true,
     },
     ProviderSpec {
         id: "qwen",
