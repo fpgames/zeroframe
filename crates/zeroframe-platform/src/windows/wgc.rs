@@ -339,8 +339,11 @@ impl ActiveWgcSession {
             .CreateCaptureSession(&item)
             .map_err(|e| PlatformError::CaptureFailed(format!("CreateCaptureSession: {e}")))?;
 
-        // Best-effort ergonomics: include cursor, disable yellow capture border on Win11 / Win10 21H1+.
-        let _ = capture_session.SetIsCursorCaptureEnabled(true);
+        // Window captures leave the cursor out, like macOS: a pointer moving over the game would
+        // otherwise read as the game reacting. Whole-display captures keep it so the agent sees it.
+        // Also drop the yellow capture border on Win11 / Win10 21H1+.
+        let _ = capture_session
+            .SetIsCursorCaptureEnabled(matches!(target, WgcTargetKey::Monitor(_)));
         let _ = capture_session.SetIsBorderRequired(false);
 
         capture_session

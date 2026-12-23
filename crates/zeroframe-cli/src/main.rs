@@ -419,6 +419,7 @@ async fn main() -> Result<()> {
                 max_image_width: cfg.max_image_width,
                 jpeg_quality: cfg.jpeg_quality,
                 mapping: frame.mapping,
+                watch: Default::default(),
             };
             let mut credit = WaitBudget::zero();
             let stop = AtomicBool::new(false);
@@ -456,6 +457,7 @@ async fn main() -> Result<()> {
                 max_image_width: cfg.max_image_width,
                 jpeg_quality: cfg.jpeg_quality,
                 mapping: frame.mapping,
+                watch: Default::default(),
             };
             let mut trace = trace_dir
                 .as_ref()
@@ -506,6 +508,8 @@ async fn main() -> Result<()> {
                     summary: summary.clone(),
                     trace_dir: Some(rec.dir().display().to_string()),
                     token_usage: TokenUsage::default(),
+                    verification: Vec::new(),
+                    unverified_claims: Vec::new(),
                 };
                 let _ = rec.record(&TraceEvent::SessionEnd {
                     timestamp: TestTraceRecorder::now_iso(),

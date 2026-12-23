@@ -4,24 +4,37 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use zeroframe_core::{
-    AnomalyKind, CaptureTarget, CursorSpeed, ExecutionMode, TestReport, TestTraceRecorder,
-    TokenUsage, TraceEvent, WaitBudget,
+    AnomalyKind, CaptureTarget, CapturedFrame, CursorSpeed, ExecutionMode, ExpectationCheck,
+    TestReport, TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget,
 };
-use zeroframe_dsl::StreamingActionParser;
+use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_platform::DesktopPlatform;
 use zeroframe_providers::{VisionProvider, VisionRequest};
 use futures_util::StreamExt;
 use uuid::Uuid;
 
 use crate::executor::{
-    BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused,
+    ActionOutcome, BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused,
     execute_action, wait_for_screen_stable,
 };
-use crate::prompt::{build_system_prompt, build_user_prompt};
+use crate::prompt::{
+    HISTORY_LINES, build_system_prompt, build_user_prompt, build_verify_system_prompt,
+    build_verify_user_prompt, parse_verdicts,
+};
+use crate::screen::ScreenWatch;
+
+/// After this many `done` claims the reviewer could not confirm, the run fails.
+const MAX_REJECTED_DONE: u32 = 3;
+/// How often the screen is sampled while the model thinks, to learn its own animation.
+const THINK_SAMPLE_MS: u64 = 150;
+const MAX_THINK_SAMPLES: u32 = 12;
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub task: String,
+    /// What the screen must show for the run to pass, checked one by one on a fresh screenshot
+    /// once the agent says `done`. Empty: the task itself is the single expectation.
+    pub expectations: Vec<String>,
     pub target: CaptureTarget,
     pub mode: ExecutionMode,
     pub cursor_speed: CursorSpeed,
@@ -39,6 +52,7 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             task: String::new(),
+            expectations: Vec::new(),
             target: CaptureTarget::PrimaryDisplay,
             mode: ExecutionMode::default(),
             cursor_speed: CursorSpeed::Fast,
@@ -50,6 +64,29 @@ impl Default for RunOptions {
             freeze_threshold_steps: 4,
             game_testing: true,
             trace_dir: None,
+        }
+    }
+}
+
+/// Counters the reviewer is shown as engine-measured facts.
+#[derive(Default)]
+struct RunFacts {
+    inputs: u32,
+    failed_inputs: u32,
+    wait_timeouts: u32,
+    last_reacted: Option<bool>,
+}
+
+impl RunFacts {
+    fn record(&mut self, action: &Action, outcome: &ActionOutcome) {
+        if action.is_input() {
+            self.inputs += 1;
+            if !outcome.ok {
+                self.failed_inputs += 1;
+            }
+        }
+        if outcome.note.as_deref().is_some_and(|n| n.starts_with("TIMED OUT")) {
+            self.wait_timeouts += 1;
         }
     }
 }
@@ -66,6 +103,7 @@ impl AgentRunner {
 
     /// Execute an autonomous black-box test / desktop task with streaming action execution,
     /// RTT-compensated WaitBudget, adaptive screen settling, and game crash/freeze anomaly detection.
+    /// A run passes only when a separate review of a fresh screenshot confirms every expectation.
     pub async fn run(&self, mut opts: RunOptions, stop: Arc<AtomicBool>) -> anyhow::Result<TestReport> {
         opts.target = bind_target(&self.platform, &opts.target, opts.mode).await?;
         let run_id = format!("run-{}", &Uuid::new_v4().to_string()[..8]);
@@ -84,18 +122,39 @@ impl AgentRunner {
             });
         }
 
-        let system = build_system_prompt(self.provider.coord_space(), opts.game_testing);
+        let expectations: Vec<String> = {
+            let listed: Vec<String> = opts
+                .expectations
+                .iter()
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if listed.is_empty() {
+                vec![format!("The task is complete: {}", opts.task.trim())]
+            } else {
+                listed
+            }
+        };
+
+        let coord_space = self.provider.coord_space();
+        let system = build_system_prompt(coord_space, opts.game_testing);
+        let watch = ScreenWatch::default();
         let mut history: Vec<String> = Vec::new();
         let mut checkpoints: Vec<String> = Vec::new();
         let mut anomalies: Vec<String> = Vec::new();
+        let mut unverified_claims: Vec<String> = Vec::new();
+        let mut verification: Vec<ExpectationCheck> = Vec::new();
+        let mut facts = RunFacts::default();
+        let mut rejected_done = 0u32;
         let mut total_actions = 0u32;
         let mut token_usage = TokenUsage::default();
         let mut bound_pid: Option<u32> = None;
         let mut unchanged_streak = 0u32;
         let mut passed = false;
         let mut summary = String::new();
-        let mut cached_frame = None;
+        let mut cached_frame: Option<CapturedFrame> = None;
         let mut last_step = 0u32;
+        let mut prev_step_inputs = 0u32;
 
         for step in 1..=opts.max_steps {
             last_step = step;
@@ -126,10 +185,14 @@ impl AgentRunner {
             let cap_start = Instant::now();
             let frame = match cached_frame.take() {
                 Some(f) => f,
-                None => self
-                    .platform
-                    .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
-                    .await?,
+                None => {
+                    let f = self
+                        .platform
+                        .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
+                        .await?;
+                    watch.saw(&f.luma);
+                    f
+                }
             };
             ensure_target_focused(&self.platform, frame.window.as_ref(), opts.mode).await;
             let capture_ms = cap_start.elapsed().as_millis() as u64;
@@ -140,26 +203,40 @@ impl AgentRunner {
                 bound_pid = Some(win.pid);
             }
 
-            if !frame.dirty_rect.is_some_and(|d| d.changed_cells > 32) && step > 1 {
-                unchanged_streak += 1;
-                if unchanged_streak >= opts.freeze_threshold_steps {
-                    let mut msg = format!(
-                        "Screen unchanged across {unchanged_streak} consecutive steps (possible game freeze or blocked input)"
-                    );
-                    if opts.mode == ExecutionMode::Background {
-                        msg = format!("{msg}. {BACKGROUND_NO_EFFECT_HINT}");
-                    }
-                    anomalies.push(msg.clone());
-                    if let Some(ref mut rec) = trace {
-                        let _ = rec.record(&TraceEvent::Anomaly {
-                            step,
-                            kind: AnomalyKind::GameFreeze,
-                            detail: msg,
-                        });
+            // Did the previous step's input do anything visible, beyond the screen's own animation?
+            let reacted = if prev_step_inputs > 0 {
+                watch.reacted(&frame.luma)
+            } else {
+                None
+            };
+            if reacted.is_some() {
+                facts.last_reacted = reacted;
+            }
+            // From here until the next input, frames teach what the screen does by itself.
+            watch.begin(&frame.luma);
+
+            match reacted {
+                Some(false) => {
+                    unchanged_streak += 1;
+                    if unchanged_streak >= opts.freeze_threshold_steps {
+                        let mut msg = format!(
+                            "Input had no visible effect across {unchanged_streak} consecutive steps (screen's own animation ignored; possible game freeze or blocked input)"
+                        );
+                        if opts.mode == ExecutionMode::Background {
+                            msg = format!("{msg}. {BACKGROUND_NO_EFFECT_HINT}");
+                        }
+                        anomalies.push(msg.clone());
+                        if let Some(ref mut rec) = trace {
+                            let _ = rec.record(&TraceEvent::Anomaly {
+                                step,
+                                kind: AnomalyKind::GameFreeze,
+                                detail: msg,
+                            });
+                        }
                     }
                 }
-            } else {
-                unchanged_streak = 0;
+                Some(true) => unchanged_streak = 0,
+                None => {}
             }
 
             let shot_path = if let Some(ref rec) = trace {
@@ -183,16 +260,17 @@ impl AgentRunner {
 
             let ctx = ExecutionContext {
                 mode: opts.mode,
-                coord_space: self.provider.coord_space(),
+                coord_space,
                 cursor_speed: opts.cursor_speed,
                 typing_interval_us: opts.typing_interval_us,
                 target: opts.target.clone(),
                 max_image_width: opts.max_image_width,
                 jpeg_quality: opts.jpeg_quality,
                 mapping: frame.mapping,
+                watch: watch.clone(),
             };
 
-            let user_prompt = build_user_prompt(&opts.task, step, &frame, &history);
+            let user_prompt = build_user_prompt(&opts.task, step, &frame, coord_space, reacted, &history);
             let req = VisionRequest {
                 system: system.clone(),
                 user: user_prompt.clone(),
@@ -224,65 +302,79 @@ impl AgentRunner {
             let mut credit = WaitBudget::zero();
             let mut got_first_token = false;
             let mut step_actions = 0u32;
+            let mut step_inputs = 0u32;
             let mut step_output = String::new();
             let mut finished_run = false;
+            let mut end_reply = false;
+            let mut claimed_done: Option<String> = None;
+            let mut sampler = tokio::time::interval(Duration::from_millis(THINK_SAMPLE_MS));
+            sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            sampler.tick().await;
+            let mut samples = 0u32;
+            let mut stream_done = false;
 
-            while let Some(chunk) = stream.next().await {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let delta = match chunk {
-                    Ok(d) => d,
-                    Err(e) => {
-                        anomalies.push(format!("stream error: {e}"));
+            while !end_reply {
+                let actions;
+                if stream_done {
+                    if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                };
-                step_output.push_str(&delta);
-                if !got_first_token {
-                    got_first_token = true;
-                    credit = WaitBudget::from_since(req_started);
-                }
-                for action in parser.feed(&delta) {
-                    step_actions += 1;
-                    total_actions += 1;
-                    let outcome = execute_action(
-                        &self.platform,
-                        &ctx,
-                        &action,
-                        &mut credit,
-                        &stop,
-                        step,
-                        trace.as_mut(),
-                    )
-                    .await;
-                    token_usage.wait_saved_ms += outcome.wait_saved_ms;
-                    history.push(outcome.dsl.clone());
-                    match action {
-                        zeroframe_dsl::Action::Checkpoint { label } => checkpoints.push(label),
-                        zeroframe_dsl::Action::Done { summary: s } => {
-                            passed = true;
-                            summary = s;
-                            finished_run = true;
+                    actions = parser.finish();
+                    end_reply = true;
+                } else {
+                    let chunk = tokio::select! {
+                        biased;
+                        chunk = stream.next() => chunk,
+                        _ = sampler.tick(), if samples < MAX_THINK_SAMPLES && watch.is_learning() => {
+                            // While the model thinks and nothing has been sent, watch the screen
+                            // animate by itself.
+                            samples += 1;
+                            if let Ok(f) = self
+                                .platform
+                                .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
+                                .await
+                            {
+                                watch.saw(&f.luma);
+                            }
+                            continue;
+                        }
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match chunk {
+                        None => {
+                            stream_done = true;
+                            continue;
+                        }
+                        Some(Err(e)) => {
+                            anomalies.push(format!("stream error: {e}"));
                             break;
                         }
-                        zeroframe_dsl::Action::Fail { reason } => {
-                            passed = false;
-                            summary = format!("FAIL: {reason}");
-                            anomalies.push(summary.clone());
-                            finished_run = true;
-                            break;
+                        Some(Ok(delta)) => {
+                            step_output.push_str(&delta);
+                            if !got_first_token {
+                                got_first_token = true;
+                                credit = WaitBudget::from_since(req_started);
+                            }
+                            actions = parser.feed(&delta);
                         }
-                        _ => {}
                     }
                 }
-                if finished_run {
-                    break;
-                }
-            }
 
-            if !finished_run && !stop.load(Ordering::Relaxed) {
-                for action in parser.finish() {
+                for action in actions {
+                    if let Action::Done { summary: s } = &action {
+                        if step_inputs > 0 {
+                            // Its effect has not been seen yet; it cannot prove anything.
+                            history.push(format!(
+                                "done \"{s}\" -> REJECTED: the same reply sent input. Look at the new screen first."
+                            ));
+                        } else {
+                            claimed_done = Some(s.clone());
+                        }
+                        end_reply = true;
+                        break;
+                    }
                     step_actions += 1;
                     total_actions += 1;
                     let outcome = execute_action(
@@ -296,26 +388,46 @@ impl AgentRunner {
                     )
                     .await;
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
-                    history.push(outcome.dsl.clone());
-                    match action {
-                        zeroframe_dsl::Action::Checkpoint { label } => checkpoints.push(label),
-                        zeroframe_dsl::Action::Done { summary: s } => {
-                            passed = true;
-                            summary = s;
-                            finished_run = true;
-                            break;
+                    if action.is_input() {
+                        step_inputs += 1;
+                    }
+                    facts.record(&action, &outcome);
+                    history.push(outcome.history_line());
+                    if outcome.blocked {
+                        let msg = format!(
+                            "Stopped for safety: {}",
+                            outcome.error.as_deref().unwrap_or("input refused")
+                        );
+                        anomalies.push(msg.clone());
+                        if let Some(ref mut rec) = trace {
+                            let _ = rec.record(&TraceEvent::Anomaly {
+                                step,
+                                kind: AnomalyKind::InputBlocked,
+                                detail: msg.clone(),
+                            });
                         }
-                        zeroframe_dsl::Action::Fail { reason } => {
+                        passed = false;
+                        summary = msg;
+                        finished_run = true;
+                        end_reply = true;
+                        break;
+                    }
+                    match action {
+                        Action::Checkpoint { label } => checkpoints.push(label),
+                        Action::Assert { expectation } => unverified_claims.push(expectation),
+                        Action::Fail { reason } => {
                             passed = false;
                             summary = format!("FAIL: {reason}");
                             anomalies.push(summary.clone());
                             finished_run = true;
+                            end_reply = true;
                             break;
                         }
                         _ => {}
                     }
                 }
             }
+            drop(stream);
 
             token_usage.record_turn(
                 &system,
@@ -325,6 +437,49 @@ impl AgentRunner {
                 frame.jpeg.len(),
                 &step_output,
             );
+            prev_step_inputs = step_inputs;
+
+            if let Some(claim) = claimed_done.filter(|_| !finished_run) {
+                let (fresh, checks) = self
+                    .verify(&opts, &expectations, &claim, &facts, &checkpoints, &anomalies, &history, step, &mut trace, &mut token_usage)
+                    .await;
+                let all_pass = !checks.is_empty() && checks.iter().all(ExpectationCheck::passed);
+                verification = checks;
+                if all_pass {
+                    passed = true;
+                    summary = claim;
+                    break;
+                }
+                rejected_done += 1;
+                let unmet: Vec<String> = verification
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !c.passed())
+                    .map(|(i, c)| format!("{}. {} - {}: {}", i + 1, c.expectation, c.verdict, c.evidence))
+                    .collect();
+                history.push(format!(
+                    "done \"{claim}\" -> REJECTED by the reviewer: {}",
+                    unmet.join("; ")
+                ));
+                if rejected_done >= MAX_REJECTED_DONE {
+                    passed = false;
+                    summary = format!(
+                        "FAIL: expectations not shown on screen after {rejected_done} done claims: {}",
+                        unmet.join("; ")
+                    );
+                    anomalies.push(summary.clone());
+                    if let Some(ref mut rec) = trace {
+                        let _ = rec.record(&TraceEvent::Anomaly {
+                            step,
+                            kind: AnomalyKind::AssertionFailed,
+                            detail: summary.clone(),
+                        });
+                    }
+                    break;
+                }
+                cached_frame = fresh;
+                continue;
+            }
 
             if finished_run {
                 break;
@@ -345,7 +500,10 @@ impl AgentRunner {
         }
 
         if summary.is_empty() {
-            summary = format!("Reached max_steps ({}) without terminal done/fail", opts.max_steps);
+            summary = format!(
+                "Reached max_steps ({}) without a verified done/fail",
+                opts.max_steps
+            );
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
@@ -362,6 +520,8 @@ impl AgentRunner {
             summary: summary.clone(),
             trace_dir,
             token_usage,
+            verification,
+            unverified_claims,
         };
 
         if let Some(ref mut rec) = trace {
@@ -378,5 +538,121 @@ impl AgentRunner {
         }
 
         Ok(report)
+    }
+
+    /// Ask the model, as a strict reviewer with no stake in the claim, whether a fresh screenshot
+    /// shows each expectation. Anything not clearly shown is not a pass.
+    #[allow(clippy::too_many_arguments)]
+    async fn verify(
+        &self,
+        opts: &RunOptions,
+        expectations: &[String],
+        claim: &str,
+        facts: &RunFacts,
+        checkpoints: &[String],
+        anomalies: &[String],
+        history: &[String],
+        step: u32,
+        trace: &mut Option<TestTraceRecorder>,
+        token_usage: &mut TokenUsage,
+    ) -> (Option<CapturedFrame>, Vec<ExpectationCheck>) {
+        let unsure = |why: String| -> Vec<ExpectationCheck> {
+            expectations
+                .iter()
+                .map(|e| ExpectationCheck {
+                    expectation: e.clone(),
+                    verdict: "unsure".into(),
+                    evidence: why.clone(),
+                })
+                .collect()
+        };
+        let frame = match self
+            .platform
+            .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => return (None, unsure(format!("could not capture the screen to check: {e}"))),
+        };
+        let shot_path = trace.as_ref().and_then(|rec| {
+            rec.save_screenshot(&format!("step{step:03}_verify"), &frame.jpeg)
+                .ok()
+                .map(|p| p.display().to_string())
+        });
+        if let Some(rec) = trace.as_mut() {
+            let _ = rec.record(&TraceEvent::Checkpoint {
+                step,
+                label: "verify".into(),
+                screenshot_path: shot_path,
+            });
+        }
+
+        let mut measured = vec![format!(
+            "Inputs sent: {} ({} failed)",
+            facts.inputs, facts.failed_inputs
+        )];
+        if let Some(r) = facts.last_reacted {
+            measured.push(format!(
+                "Screen reacted to the latest inputs: {}",
+                if r { "yes" } else { "no" }
+            ));
+        }
+        if facts.wait_timeouts > 0 {
+            measured.push(format!("wait_change/wait_stable timeouts: {}", facts.wait_timeouts));
+        }
+        if !checkpoints.is_empty() {
+            measured.push(format!("Checkpoints recorded: {}", checkpoints.join(", ")));
+        }
+        for a in anomalies.iter().rev().take(3) {
+            measured.push(format!("Anomaly: {a}"));
+        }
+        for h in history.iter().rev().take(HISTORY_LINES).rev() {
+            measured.push(format!("Action: {h}"));
+        }
+
+        let system = build_verify_system_prompt();
+        let user = build_verify_user_prompt(&opts.task, expectations, claim, &measured);
+        let req = VisionRequest {
+            system: system.clone(),
+            user: user.clone(),
+            jpeg: Some(frame.jpeg.clone()),
+            max_tokens: 60 + 60 * expectations.len() as u32,
+            temperature: 0.0,
+        };
+        let mut reply = String::new();
+        let outcome = match self.provider.stream(req).await {
+            Ok(mut stream) => {
+                let mut err = None;
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(d) => reply.push_str(&d),
+                        Err(e) => {
+                            err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                err
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        token_usage.record_turn(&system, &user, frame.width, frame.height, frame.jpeg.len(), &reply);
+
+        let checks = match outcome {
+            Some(e) if reply.trim().is_empty() => unsure(format!("the reviewer request failed: {e}")),
+            _ => parse_verdicts(&reply, expectations),
+        };
+        if let Some(rec) = trace.as_mut() {
+            for c in &checks {
+                let _ = rec.record(&TraceEvent::Assertion {
+                    step,
+                    expectation: c.expectation.clone(),
+                    passed: c.passed(),
+                    verified: true,
+                    detail: format!("{}: {}", c.verdict, c.evidence),
+                });
+            }
+        }
+        (Some(frame), checks)
     }
 }

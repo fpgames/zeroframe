@@ -37,8 +37,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
@@ -53,7 +53,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    BringWindowToTop, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, WindowFromPoint, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
@@ -520,12 +520,76 @@ impl DesktopPlatform for WindowsPlatform {
     }
 
     async fn focus_window(&self, window_id: u64, _pid: u32) -> Result<()> {
-        let hwnd = HWND(window_id as usize as *mut _);
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+        let raw = window_id as usize as isize;
+        tokio::task::spawn_blocking(move || {
+            let hwnd = HWND(raw as *mut _);
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                return Err(PlatformError::TargetNotFound(format!("window_id={window_id}")));
+            }
+            let is_front = || unsafe {
+                let fg = GetForegroundWindow();
+                !fg.is_invalid() && GetAncestor(fg, GA_ROOT) == hwnd
+            };
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if is_front() {
+                return Ok(());
+            }
+            // Windows only lets the process that owns the foreground hand it over. Share its input
+            // state for a moment so the request comes from there.
+            unsafe {
+                let me = GetCurrentThreadId();
+                let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                let joined = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                if joined {
+                    let _ = AttachThreadInput(me, fg_thread, false);
+                }
+            }
+            for _ in 0..10 {
+                if is_front() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(PlatformError::InputFailed(format!(
+                "Windows refused to bring window_id={window_id} to the front"
+            )))
+        })
+        .await
+        .map_err(|e| PlatformError::InputFailed(e.to_string()))?
+    }
+
+    fn foreground_pid(&self) -> Option<u32> {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return None;
         }
-        Ok(())
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        (pid != 0).then_some(pid)
+    }
+
+    fn window_at(&self, at: Point) -> Result<Option<(u64, u32)>> {
+        ensure_dpi_aware();
+        let pt = POINT {
+            x: at.x.round() as i32,
+            y: at.y.round() as i32,
+        };
+        let hit = unsafe { WindowFromPoint(pt) };
+        if hit.is_invalid() {
+            return Ok(None);
+        }
+        let top = unsafe { GetAncestor(hit, GA_ROOT) };
+        let top = if top.is_invalid() { hit } else { top };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(top, Some(&mut pid)) };
+        Ok(Some((top.0 as usize as u64, pid)))
     }
 
     async fn inspect_ui(

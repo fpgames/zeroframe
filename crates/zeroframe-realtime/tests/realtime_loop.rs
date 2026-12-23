@@ -54,10 +54,13 @@ async fn spawn_mock_realtime_server(kind: RealtimeProviderKind) -> String {
                 continue;
             }
             turn += 1;
-            let deltas: Vec<&str> = if turn == 1 {
-                vec!["click 500 ", "620\nhold w+shift 20\ncheckpoint \"rt_step1\"\n"]
-            } else {
-                vec!["aim 100 -10 2\ndone \"Realtime QA passed\"\n"]
+            let deltas: Vec<&str> = match turn {
+                1 => vec!["click 500 ", "620\nhold w+shift 20\ncheckpoint \"rt_step1\"\n"],
+                // `done` next to input is refused: its effect has not been seen yet.
+                2 => vec!["aim 100 -10 2\ndone \"too early\"\nclick 1 1\n"],
+                3 => vec!["done \"Realtime QA passed\"\n"],
+                // The reviewer turn.
+                _ => vec!["pass 1 \"gameplay loop visible\"\n"],
             };
             for d in deltas {
                 let payload = match kind {
@@ -126,7 +129,9 @@ async fn realtime_ws_loop_executes_streaming_dsl_across_all_vendor_codecs() {
             .expect("realtime ws run");
 
         assert!(report.passed, "failed for {kind:?}: {report:#?}");
-        assert_eq!(report.total_steps, 2);
+        assert_eq!(report.total_steps, 3);
+        assert_eq!(report.verification.len(), 1);
+        assert!(report.verification[0].passed());
         assert!(report.checkpoints.contains(&"rt_step1".to_string()));
         assert_eq!(report.summary, "Realtime QA passed");
 
@@ -135,6 +140,8 @@ async fn realtime_ws_loop_executes_streaming_dsl_across_all_vendor_codecs() {
         assert!(events.iter().any(|e| e.contains("Click {") && e.contains("Left, count: 1")));
         assert!(events.iter().any(|e| e.contains(r#"["w", "shift"], hold_ms: 20"#)));
         assert!(events.iter().any(|e| e.contains("dx: 100.0, dy: -10.0")));
+        // Nothing after the refused `done` ran.
+        assert_eq!(events.iter().filter(|e| e.contains("Click {")).count(), 1, "{events:?}");
 
         // Verify HTML timeline and JUnit XML were automatically generated.
         let trace_dir = std::path::PathBuf::from(report.trace_dir.unwrap());

@@ -224,6 +224,91 @@ static AXUIElementRef copy_ax_window(uint32_t pid, uint32_t windowId) {
 }
 
 // Raise exactly this window (not just any window of the app) and make its app frontmost.
+// --- Foreground checks ------------------------------------------------------------------------
+// Foreground input goes to the active app and to whatever window is under the real cursor, so it is
+// only sent after both are confirmed to be the target.
+
+// pid of the app that receives keyboard input now, 0 if unknown. NSWorkspace's frontmostApplication
+// goes stale in processes without a main run loop (CLI, MCP server), so ask Accessibility, and fall
+// back to the owner of the frontmost normal window.
+int zf_frontmost_pid(void) {
+    @autoreleasepool {
+        if (AXIsProcessTrusted()) {
+            AXUIElementRef sys = AXUIElementCreateSystemWide();
+            if (sys) {
+                AXUIElementSetMessagingTimeout(sys, 0.25f);
+                CFTypeRef focused = NULL;
+                pid_t pid = 0;
+                if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &focused) == kAXErrorSuccess
+                    && focused) {
+                    AXUIElementGetPid((AXUIElementRef)focused, &pid);
+                }
+                if (focused) CFRelease(focused);
+                CFRelease(sys);
+                if (pid > 0) return (int)pid;
+            }
+        }
+        NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        for (NSDictionary *info in list) {
+            if ([info[(id)kCGWindowLayer] intValue] != 0) continue;
+            NSNumber *alpha = info[(id)kCGWindowAlpha];
+            if (alpha && alpha.doubleValue <= 0.01) continue;
+            return [info[(id)kCGWindowOwnerPID] intValue];
+        }
+        return 0;
+    }
+}
+
+// Window that would take a click at a global point (top-left origin, points). Returns 1 and fills
+// the ids when found; windowId is 0 when only the owning app is known.
+// Accessibility hit-testing follows the same rules as a real click, including click-through
+// overlays (Notification Center and the Dock list full-screen windows that clicks pass through).
+// Without it, only normal, floating and panel window layers are considered.
+int zf_window_at(double x, double y, uint32_t *windowId, uint32_t *pid) {
+    @autoreleasepool {
+        if (AXIsProcessTrusted()) {
+            AXUIElementRef sys = AXUIElementCreateSystemWide();
+            if (sys) {
+                AXUIElementSetMessagingTimeout(sys, 0.25f);
+                AXUIElementRef hit = NULL;
+                AXError err = AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &hit);
+                CFRelease(sys);
+                pid_t owner = 0;
+                if (err == kAXErrorSuccess && hit) {
+                    AXUIElementGetPid(hit, &owner);
+                }
+                if (hit) CFRelease(hit);
+                if (owner > 0) {
+                    *windowId = 0;
+                    *pid = (uint32_t)owner;
+                    return 1;
+                }
+            }
+        }
+        NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        int maxLayer = (int)CGWindowLevelForKey(kCGUtilityWindowLevelKey);
+        CGPoint p = CGPointMake(x, y);
+        for (NSDictionary *info in list) {
+            int layer = [info[(id)kCGWindowLayer] intValue];
+            if (layer < 0 || layer > maxLayer) continue;
+            NSNumber *alpha = info[(id)kCGWindowAlpha];
+            if (alpha && alpha.doubleValue <= 0.01) continue;
+            if ([info[(id)kCGWindowOwnerName] isEqualToString:@"Window Server"]) continue;
+            CGRect r;
+            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &r)) {
+                continue;
+            }
+            if (!CGRectContainsPoint(r, p)) continue;
+            *windowId = [info[(id)kCGWindowNumber] unsignedIntValue];
+            *pid = [info[(id)kCGWindowOwnerPID] unsignedIntValue];
+            return 1;
+        }
+        return 0;
+    }
+}
+
 int zf_focus_window(uint32_t pid, uint32_t windowId) {
     @autoreleasepool {
         NSRunningApplication *run = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];

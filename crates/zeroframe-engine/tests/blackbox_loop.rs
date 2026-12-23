@@ -51,6 +51,8 @@ async fn streaming_game_smoke_test_executes_and_writes_trace() {
                 "ift 50\naim 100 -20 4\ncheckpoint \"lobby_entered\"\n",
             ],
             vec!["assert \"Player moved forward\"\ndone \"Black-box smoke test passed\"\n"],
+            // The reviewer, looking at a fresh screenshot.
+            vec!["pass 1 \"lobby visible, player further forward\"\n"],
         ],
         idx: AtomicUsize::new(0),
     });
@@ -73,10 +75,13 @@ async fn streaming_game_smoke_test_executes_and_writes_trace() {
         .await
         .expect("runner should succeed");
 
-    assert!(report.passed);
+    assert!(report.passed, "{report:#?}");
     assert_eq!(report.total_steps, 2);
     assert_eq!(report.checkpoints, vec!["lobby_entered"]);
     assert!(report.anomalies.is_empty());
+    assert_eq!(report.verification.len(), 1);
+    assert!(report.verification[0].passed());
+    assert_eq!(report.unverified_claims, vec!["Player moved forward"]);
 
     let events = platform.recorded_events();
     assert!(events.iter().any(|e| e.contains("click Leftx1 640 446")));
@@ -87,6 +92,13 @@ async fn streaming_game_smoke_test_executes_and_writes_trace() {
     let run_dir = std::path::PathBuf::from(report.trace_dir.expect("trace_dir"));
     assert!(run_dir.join("trace.jsonl").is_file());
     assert!(run_dir.join("report.json").is_file());
+    // The agent's own assert is kept, but never shown as a pass.
+    let trace = std::fs::read_to_string(run_dir.join("trace.jsonl")).unwrap();
+    assert!(trace.contains(r#""expectation":"Player moved forward","passed":false,"verified":false"#), "{trace}");
+    let html = std::fs::read_to_string(run_dir.join("report.html")).unwrap();
+    assert!(html.contains("UNVERIFIED CLAIM"));
+    let junit = std::fs::read_to_string(run_dir.join("junit.xml")).unwrap();
+    assert!(junit.contains("not verified") && junit.contains("Player moved forward"), "{junit}");
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 

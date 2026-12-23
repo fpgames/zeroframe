@@ -27,12 +27,15 @@ impl VisionProvider for FlakyAiProvider {
     fn auth_mode(&self) -> AuthMode {
         AuthMode::Local
     }
-    async fn stream(&self, _req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
-        let n = self.calls.fetch_add(1, Ordering::SeqCst);
-        let text = if n == 0 {
-            "fail \"transient loading glitch\"\n"
+    async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
+        let text = if req.system.contains("strict QA reviewer") {
+            "pass 1 \"shop dialog with items visible\"\n"
         } else {
-            "click 500 400\ncheckpoint \"ai_shop_open\"\ndone \"Shop dialog opened\"\n"
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => "fail \"transient loading glitch\"\n",
+                1 => "click 500 400\ncheckpoint \"ai_shop_open\"\n",
+                _ => "done \"Shop dialog opened\"\n",
+            }
         };
         Ok(Box::pin(stream::iter(vec![Ok(text.to_string())])))
     }
@@ -245,7 +248,15 @@ async fn plain_text_markdown_blackbox_cases_drive_ai_and_report_token_usage() {
                 req.user
             );
             assert!(req.user.contains("Expected outcomes"));
-            let out = "click 500 500\nhold w+shift 20\ncheckpoint \"verified\"\ndone \"Black-box case verified\"\n";
+            let out = if req.system.contains("strict QA reviewer") {
+                // The case's expectation is what gets checked.
+                assert!(req.user.contains("1. 大厅界面成功渲染") || req.user.contains("1. 画面流畅无卡死"), "{}", req.user);
+                "pass 1 \"seen on the screenshot\"\n"
+            } else if req.user.contains("Recent actions") {
+                "done \"Black-box case verified\"\n"
+            } else {
+                "click 500 500\nhold w+shift 20\n"
+            };
             Ok(Box::pin(stream::iter(vec![Ok(out.to_string())])))
         }
     }
@@ -270,7 +281,8 @@ async fn plain_text_markdown_blackbox_cases_drive_ai_and_report_token_usage() {
 
     assert!(report.passed, "expected pass: {report:#?}");
     assert_eq!(report.passed_cases, 2);
-    assert_eq!(report.token_usage.llm_turns, 2);
+    // Per case: act, then `done` on the new screen, then the reviewer's check.
+    assert_eq!(report.token_usage.llm_turns, 6);
     assert!(report.token_usage.input_image_tokens > 0);
     assert!(report.token_usage.input_text_tokens > 0);
     assert!(report.token_usage.output_tokens > 0);

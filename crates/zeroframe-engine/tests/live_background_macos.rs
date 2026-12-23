@@ -71,6 +71,7 @@ async fn act(platform: &Arc<dyn DesktopPlatform>, target: &CaptureTarget, script
         max_image_width: 1280,
         jpeg_quality: 75,
         mapping: frame.mapping,
+        watch: Default::default(),
     };
     let actions = parse_script(script).unwrap();
     let res = execute_batch(

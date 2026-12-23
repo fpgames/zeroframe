@@ -1,0 +1,339 @@
+//! Results must reflect what the screen really did: waits after input are not shortened, background
+//! animation is not mistaken for a reaction, `done` and `assert` are not passes by themselves, and
+//! foreground input never lands in another app.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures_util::stream;
+use zeroframe_core::{CaptureTarget, CoordSpace, ExecutionMode, Rect, WaitBudget};
+use zeroframe_dsl::{Action, parse_script};
+use zeroframe_engine::{AgentRunner, ExecutionContext, RunOptions, bind_target, execute_batch};
+use zeroframe_platform::DesktopPlatform;
+use zeroframe_platform::mock::MockPlatform;
+use zeroframe_providers::{AuthMode, TextStream, VisionProvider, VisionRequest};
+
+/// Replies to the agent and to the reviewer from separate scripts, and keeps every request.
+struct Scripted {
+    agent: Vec<&'static str>,
+    reviewer: Vec<&'static str>,
+    turns: Mutex<(usize, usize)>,
+    requests: Mutex<Vec<VisionRequest>>,
+}
+
+impl Scripted {
+    fn new(agent: Vec<&'static str>, reviewer: Vec<&'static str>) -> Arc<Self> {
+        Arc::new(Self {
+            agent,
+            reviewer,
+            turns: Mutex::new((0, 0)),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn agent_prompts(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !is_review(r))
+            .map(|r| r.user.clone())
+            .collect()
+    }
+
+    fn reviews(&self) -> usize {
+        self.requests.lock().unwrap().iter().filter(|r| is_review(r)).count()
+    }
+}
+
+fn is_review(r: &VisionRequest) -> bool {
+    r.system.contains("strict QA reviewer")
+}
+
+#[async_trait]
+impl VisionProvider for Scripted {
+    fn id(&self) -> &str {
+        "scripted"
+    }
+    fn model(&self) -> &str {
+        "scripted"
+    }
+    fn coord_space(&self) -> CoordSpace {
+        CoordSpace::Norm1000
+    }
+    fn auth_mode(&self) -> AuthMode {
+        AuthMode::Local
+    }
+    async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
+        let review = is_review(&req);
+        self.requests.lock().unwrap().push(req);
+        let reply = {
+            let mut t = self.turns.lock().unwrap();
+            let (script, i) = if review {
+                (&self.reviewer, &mut t.1)
+            } else {
+                (&self.agent, &mut t.0)
+            };
+            let r = script.get(*i).or(script.last()).copied().unwrap_or("");
+            *i += 1;
+            r
+        };
+        Ok(Box::pin(stream::iter([Ok(reply.to_string())])))
+    }
+}
+
+fn opts(task: &str) -> RunOptions {
+    RunOptions {
+        task: task.into(),
+        target: CaptureTarget::WindowTitle("DemoGame".into()),
+        max_steps: 8,
+        settle_timeout_ms: 100,
+        ..Default::default()
+    }
+}
+
+async fn context(platform: &Arc<dyn DesktopPlatform>, mode: ExecutionMode) -> ExecutionContext {
+    let target = bind_target(platform, &CaptureTarget::WindowTitle("DemoGame".into()), mode)
+        .await
+        .unwrap();
+    let frame = platform.capture(&target, 1280, 70).await.unwrap();
+    ExecutionContext {
+        mode,
+        coord_space: CoordSpace::Norm1000,
+        cursor_speed: zeroframe_core::CursorSpeed::Fast,
+        typing_interval_us: 0,
+        target,
+        max_image_width: 1280,
+        jpeg_quality: 70,
+        mapping: frame.mapping,
+        watch: Default::default(),
+    }
+}
+
+fn script(s: &str) -> Vec<Action> {
+    parse_script(s).unwrap()
+}
+
+#[tokio::test]
+async fn model_latency_never_shortens_a_wait_after_input() {
+    let platform: Arc<dyn DesktopPlatform> = Arc::new(MockPlatform::new());
+    let ctx = context(&platform, ExecutionMode::Background).await;
+    let stop = AtomicBool::new(false);
+
+    // 3 s of model latency was "spent" before these actions arrived.
+    let mut credit = WaitBudget::from_elapsed(Duration::from_millis(3000));
+    let started = Instant::now();
+    let res = execute_batch(&platform, &ctx, &script("click 500 500\nwait 300"), &mut credit, &stop, 1, None).await;
+    assert_eq!(res.outcomes[1].wait_saved_ms, 0, "{res:#?}");
+    assert!(started.elapsed() >= Duration::from_millis(300));
+
+    // Before any input the latency still covers the wait.
+    let mut credit = WaitBudget::from_elapsed(Duration::from_millis(3000));
+    let res = execute_batch(&platform, &ctx, &script("wait 300\nclick 500 500"), &mut credit, &stop, 1, None).await;
+    assert_eq!(res.outcomes[0].wait_saved_ms, 300, "{res:#?}");
+}
+
+#[tokio::test]
+async fn wait_change_ignores_background_animation() {
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_animated(true);
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Background).await;
+    let stop = AtomicBool::new(false);
+
+    // The click does nothing; only the title animation moves.
+    mock.set_frozen(true);
+    let mut credit = WaitBudget::zero();
+    let res = execute_batch(&platform, &ctx, &script("click 500 500\nwait_change 1200"), &mut credit, &stop, 1, None).await;
+    let wait = &res.outcomes[1];
+    assert!(wait.note.as_deref().unwrap().starts_with("TIMED OUT"), "{res:#?}");
+    assert!(wait.exec_ms >= 1100, "{res:#?}");
+    assert_eq!(res.screen_changed, Some(false), "{res:#?}");
+
+    // The click really changes the screen: seen quickly despite the animation.
+    mock.set_frozen(false);
+    let res = execute_batch(&platform, &ctx, &script("click 500 500\nwait_change 1200"), &mut credit, &stop, 1, None).await;
+    let wait = &res.outcomes[1];
+    assert!(wait.note.as_deref().unwrap().starts_with("screen changed"), "{res:#?}");
+    assert!(wait.exec_ms < 800, "{res:#?}");
+}
+
+#[tokio::test]
+async fn wait_stable_settles_on_a_looping_animation() {
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_animated(true);
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Background).await;
+    let stop = AtomicBool::new(false);
+    let mut credit = WaitBudget::zero();
+    let res = execute_batch(&platform, &ctx, &script("click 500 500\nwait_stable 3000"), &mut credit, &stop, 1, None).await;
+    let wait = &res.outcomes[1];
+    assert!(wait.note.as_deref().unwrap().starts_with("screen settled"), "{res:#?}");
+    assert!(wait.exec_ms < 2000, "{res:#?}");
+}
+
+#[tokio::test]
+async fn freeze_is_reported_when_input_stops_having_an_effect_on_an_animated_screen() {
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_animated(true);
+    mock.set_frozen(true);
+    let provider = Scripted::new(vec!["click 500 500\n"], vec![]);
+    let runner = AgentRunner::new(mock.clone(), provider.clone());
+    let report = runner
+        .run(
+            RunOptions {
+                freeze_threshold_steps: 3,
+                max_steps: 5,
+                ..opts("press start")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed);
+    assert!(report.anomalies.iter().any(|a| a.contains("freeze")), "{report:#?}");
+    assert!(provider.agent_prompts()[1].contains("reacted to your last inputs: NO"));
+
+    // The same animation with input that works is not a freeze.
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_animated(true);
+    let provider = Scripted::new(vec!["click 500 500\n"], vec![]);
+    let report = AgentRunner::new(mock, provider.clone())
+        .run(
+            RunOptions {
+                freeze_threshold_steps: 3,
+                max_steps: 5,
+                ..opts("press start")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.anomalies.iter().any(|a| a.contains("freeze")), "{report:#?}");
+    assert!(provider.agent_prompts()[1].contains("reacted to your last inputs: yes"));
+}
+
+#[tokio::test]
+async fn done_in_the_same_reply_as_input_is_refused() {
+    let mock = Arc::new(MockPlatform::new());
+    let provider = Scripted::new(
+        vec!["click 500 500\ndone \"settings saved\"\nclick 10 10\n", "done \"settings saved\"\n"],
+        vec!["pass 1 \"saved toast visible\"\n"],
+    );
+    let report = AgentRunner::new(mock.clone(), provider.clone())
+        .run(opts("save settings"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    assert_eq!(report.total_steps, 2);
+    assert_eq!(provider.reviews(), 1);
+    let second = &provider.agent_prompts()[1];
+    assert!(second.contains("REJECTED: the same reply sent input"), "{second}");
+    // Nothing after the refused `done` was executed.
+    let clicks = mock.recorded_events().iter().filter(|e| e.contains("Click {")).count();
+    assert_eq!(clicks, 1);
+}
+
+#[tokio::test]
+async fn every_expectation_must_be_confirmed_on_screen() {
+    let mock = Arc::new(MockPlatform::new());
+    let provider = Scripted::new(
+        vec!["done \"volume muted\"\n"],
+        // Expectation 2 is never confirmed.
+        vec!["pass 1 \"settings menu open\"\nfail 2 \"slider still at 80\"\n", "pass 1 \"menu open\"\n"],
+    );
+    let report = AgentRunner::new(mock, provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["Settings menu is open".into(), "Volume slider is at 0".into()],
+                ..opts("mute the game")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed, "{report:#?}");
+    assert_eq!(provider.reviews(), 3, "fails after three refused done claims");
+    assert!(report.summary.contains("Volume slider is at 0"), "{}", report.summary);
+    assert_eq!(report.verification.len(), 2);
+    assert!(report.verification[0].passed());
+    assert_eq!(report.verification[1].verdict, "unsure");
+    let prompts = provider.agent_prompts();
+    assert!(prompts[1].contains("REJECTED by the reviewer") && prompts[1].contains("slider still at 80"));
+    let junit = zeroframe_core::render_run_junit_xml(&report);
+    assert!(junit.contains("<failure") && junit.contains("Volume slider is at 0"), "{junit}");
+}
+
+#[tokio::test]
+async fn results_and_timeouts_reach_the_model() {
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_frozen(true);
+    let provider = Scripted::new(vec!["click 500 500\nwait_change 300\n", "fail \"stuck\"\n"], vec![]);
+    let _ = AgentRunner::new(mock, provider.clone())
+        .run(opts("open the map"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    let second = &provider.agent_prompts()[1];
+    assert!(second.contains("click 500 500 -> sent"), "{second}");
+    assert!(second.contains("wait_change 300 -> TIMED OUT"), "{second}");
+}
+
+#[tokio::test]
+async fn foreground_input_is_never_sent_to_another_app() {
+    let mock = Arc::new(MockPlatform::new());
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Foreground).await;
+    let stop = AtomicBool::new(false);
+    let mut credit = WaitBudget::zero();
+
+    // The user's chat app is in front and the OS refuses to switch.
+    mock.set_front_pid(Some(999));
+    mock.set_refuse_focus(true);
+    let res = execute_batch(&platform, &ctx, &script("type \"hello\""), &mut credit, &stop, 1, None).await;
+    let out = &res.outcomes[0];
+    assert!(out.blocked && !out.ok, "{res:#?}");
+    assert!(out.error.as_deref().unwrap().contains("not the active window"), "{res:#?}");
+    assert!(!mock.recorded_events().iter().any(|e| e.starts_with("type")));
+
+    // Switching works: input goes through.
+    mock.set_refuse_focus(false);
+    let res = execute_batch(&platform, &ctx, &script("type \"hello\""), &mut credit, &stop, 1, None).await;
+    assert!(res.outcomes[0].ok, "{res:#?}");
+    assert!(mock.recorded_events().iter().any(|e| e.starts_with("type")));
+
+    // Another window covers the left half: clicks there are refused, the right half is fine.
+    mock.set_cover(Some((Rect::new(0.0, 0.0, 640.0, 720.0), 77, 999)));
+    let res = execute_batch(&platform, &ctx, &script("click 100 500"), &mut credit, &stop, 1, None).await;
+    assert!(res.outcomes[0].blocked, "{res:#?}");
+    assert!(res.outcomes[0].error.as_deref().unwrap().contains("covered"), "{res:#?}");
+    let res = execute_batch(&platform, &ctx, &script("click 900 500"), &mut credit, &stop, 1, None).await;
+    assert!(res.outcomes[0].ok, "{res:#?}");
+    let clicks = mock.recorded_events().iter().filter(|e| e.starts_with("click")).count();
+    assert_eq!(clicks, 1);
+}
+
+#[tokio::test]
+async fn a_refused_foreground_input_stops_the_run() {
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_front_pid(Some(999));
+    mock.set_refuse_focus(true);
+    let provider = Scripted::new(vec!["click 500 500\n"], vec![]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let report = AgentRunner::new(mock.clone(), provider.clone())
+        .run(
+            RunOptions {
+                mode: ExecutionMode::Foreground,
+                ..opts("press start")
+            },
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed);
+    assert_eq!(report.total_steps, 1);
+    assert!(report.summary.starts_with("Stopped for safety"), "{}", report.summary);
+    assert!(!mock.recorded_events().iter().any(|e| e.starts_with("click")));
+    assert!(!stop.load(Ordering::Relaxed));
+}

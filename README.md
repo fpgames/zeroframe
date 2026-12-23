@@ -278,11 +278,12 @@ zeroframe realtime "完成新手战斗并返回主界面" --provider qwen-realti
 | `press` | `press esc`、`press ctrl+shift+r` | 单键或组合快捷键（前台模式下 Windows 走硬件 ScanCode） |
 | `hold` | `hold w+shift 1500` | **持续按住单键或组合键 N 毫秒**（跑动/疾跑/蓄力） |
 | `key_down` / `key_up` | `key_down w` / `key_up w` | 显式按下 / 抬起 |
-| `wait` | `wait 500` / `wait 0.5s` | 等待（AI 闭环内自动扣除本轮模型 RTT） |
-| `wait_change` | `wait_change 8000` | 等待画面变化（如加载条结束/界面切换） |
-| `wait_stable` | `wait_stable 3000` | 等待连续帧稳定（如弹窗/过场动画播完） |
+| `wait` | `wait 500` / `wait 0.5s` | 等待。AI 闭环里，本轮回复还没发出任何输入前的等待可抵扣模型思考时间；输入之后的等待一律按实际时长 |
+| `wait_change` | `wait_change 8000` | 等上一个输入真的让画面变了（如加载条结束/界面切换）；画面自己的背景动画不算，超时会明确报 `TIMED OUT` |
+| `wait_stable` | `wait_stable 3000` | 等过场/弹窗动画播完；一直循环的背景动画视为已稳定 |
 | `checkpoint` | `checkpoint "boss_room"` | 截取并保存带标签的 QA 关键帧 |
-| `assert` / `fail` / `done` | `done "冒烟通过"` | 断言记录或终止用例（成功/失败） |
+| `assert` | `assert "背包已打开"` | 只记录为「模型自述、未核验」，报告和 JUnit 里单独标出，**不算通过** |
+| `fail` / `done` | `done "冒烟通过"` | 结束用例。AI 闭环里的 `done` 不能和输入写在同一回复；收到后会用新截图逐条核对预期，全部看得到才算通过，否则把缺的项写回历史继续（3 次核对不过判失败） |
 
 ---
 
@@ -313,6 +314,7 @@ zeroframe realtime "完成新手战斗并返回主界面" --provider qwen-realti
   - 绑定后整个会话**锁定这一个窗口**（窗口 ID + 进程）：之后再开同名窗口不受影响；游戏自己重建窗口时只会跟随同一个进程；游戏退出则报「找不到窗口」，不会转去操作别的同名窗口。
   - 多开时用 `zeroframe windows` / `desktop_windows` 查 `window_id`，再用 `--window-id <id>` 或 `desktop_set_mode({ "window_id": <id> })` 绑定。
 - **什么时候需要前台模式？** 少数游戏只读硬件级输入（如 Windows Raw Input / DirectInput、部分反作弊），后台发送的输入它看不到。这时 `desktop_act` 会返回 `screen_changed: false` 和提示，改用 `--foreground` 或 `desktop_set_mode({ "mode": "foreground" })`：它会接管真实鼠标键盘并把游戏切到前台，运行期间请不要动鼠标。
+  - 前台模式每次输入前都会确认游戏窗口在最前、点击位置没被别的窗口挡住；系统拒绝切换或位置被挡时**不发送任何输入**，直接停下并报告（`Stopped for safety: input not sent …`），绝不会把按键打进别的程序。
 
 ### 5.3 高频排查
 

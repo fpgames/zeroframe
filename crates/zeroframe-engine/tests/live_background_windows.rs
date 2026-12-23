@@ -25,7 +25,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
+    CS_DBLCLKS, CreateWindowExW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowPos, DefWindowProcW, DispatchMessageW, GetClientRect,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, IDC_ARROW, IsIconic, LoadCursorW, MSG,
     PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SetCursorPos, SetForegroundWindow, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_CHAR, WM_DESTROY,
@@ -33,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW, WM_ACTIVATE,
 };
 use windows::core::{HSTRING, w};
-use zeroframe_core::{CaptureTarget, CoordSpace, CursorSpeed, ExecutionMode, WaitBudget};
+use zeroframe_core::{CaptureTarget, CoordSpace, CursorSpeed, ExecutionMode, Point, WaitBudget};
 use zeroframe_dsl::parse_script;
 use zeroframe_engine::{BatchOutcome, ExecutionContext, bind_target, execute_batch};
 use zeroframe_platform::{DesktopPlatform, PlatformError, native_platform};
@@ -324,9 +325,20 @@ fn foreground() -> u64 {
 }
 
 async fn act(platform: &Arc<dyn DesktopPlatform>, target: &CaptureTarget, script: &str) -> BatchOutcome {
+    let res = act_in(platform, target, script, ExecutionMode::Background).await;
+    assert!(res.outcomes.iter().all(|o| o.ok), "{res:?}");
+    res
+}
+
+async fn act_in(
+    platform: &Arc<dyn DesktopPlatform>,
+    target: &CaptureTarget,
+    script: &str,
+    mode: ExecutionMode,
+) -> BatchOutcome {
     let frame = platform.capture(target, 1280, 75).await.unwrap();
     let ctx = ExecutionContext {
-        mode: ExecutionMode::Background,
+        mode,
         coord_space: CoordSpace::Norm1000,
         cursor_speed: CursorSpeed::Fast,
         typing_interval_us: 250,
@@ -334,6 +346,7 @@ async fn act(platform: &Arc<dyn DesktopPlatform>, target: &CaptureTarget, script
         max_image_width: 1280,
         jpeg_quality: 75,
         mapping: frame.mapping,
+        watch: Default::default(),
     };
     let actions = parse_script(script).unwrap();
     let res = execute_batch(
@@ -346,7 +359,6 @@ async fn act(platform: &Arc<dyn DesktopPlatform>, target: &CaptureTarget, script
         None,
     )
     .await;
-    assert!(res.outcomes.iter().all(|o| o.ok), "{res:?}");
     println!("after `{}`: foreground {:#x}", script.replace('\n', " | "), foreground());
     res
 }
@@ -463,6 +475,35 @@ async fn covered_same_named_window_is_driven_without_disturbing_the_user() {
     assert_eq!(foreground(), user_front, "restoring took the foreground");
     assert_eq!(f(&game.read(), "real_activations"), 0.0, "restoring activated the game");
     assert_eq!(platform.cursor_position().unwrap(), user_cursor);
+
+    // Foreground mode: what the safety guard sees must match the real desktop.
+    let game_pid = platform
+        .list_windows()
+        .unwrap()
+        .into_iter()
+        .find(|w| w.window_id == id)
+        .unwrap()
+        .pid;
+    let me = std::process::id();
+    let inside = Point::new(bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0);
+    assert_eq!(platform.foreground_pid(), Some(me), "the user's window is in front");
+    assert_eq!(platform.window_at(inside).unwrap(), Some((user, me)), "the user's window covers the game");
+    let fg = act_in(&platform, &restored, "click 500 500", ExecutionMode::Foreground).await;
+    assert!(fg.outcomes[0].ok, "{fg:?}");
+    assert_eq!(platform.foreground_pid(), Some(game_pid), "foreground mode brings the game forward");
+    assert_eq!(platform.window_at(inside).unwrap(), Some((id, game_pid)));
+    assert_eq!(f(&game.read(), "clicks"), clicks_before + 2.0, "foreground click");
+    // Another window floats over the game: the click is refused and nothing is sent.
+    unsafe {
+        let _ = SetWindowPos(hwnd(user), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let blocked = act_in(&platform, &restored, "click 500 500", ExecutionMode::Foreground).await;
+    assert!(blocked.outcomes[0].blocked, "{blocked:?}");
+    assert_eq!(f(&game.read(), "clicks"), clicks_before + 2.0, "a covered click must not be sent");
+    unsafe {
+        let _ = SetWindowPos(hwnd(user), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
 
     // The bound game exits: the same-named twin must not inherit the session.
     drop(game);

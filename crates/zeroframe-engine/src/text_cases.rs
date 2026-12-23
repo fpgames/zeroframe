@@ -347,7 +347,7 @@ pub fn format_blackbox_case_prompt(
             out.push_str(&format!("- {}\n", exp.trim()));
         }
         out.push_str(
-            "\nRules: Execute EVERY numbered step in order. Never claim a step happened without emitting its action line first, and never emit `done` in the same turn as an unverified final step — observe the resulting screen first. Emit `checkpoint \"verified\"` then `done \"<summary>\"` only after all steps and expected outcomes are visually confirmed; if any expectation fails, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
+            "\nRules: Execute EVERY numbered step in order. Never claim a step happened without emitting its action line first. `done` is refused in a reply that also sends input: observe the resulting screen first. Send `done \"<summary>\"` alone once the current screen shows every expected outcome; a reviewer then checks each one on a fresh screenshot and the test continues if any is missing. If an expectation fails, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
         );
     }
     out

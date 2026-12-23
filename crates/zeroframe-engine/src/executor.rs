@@ -3,12 +3,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use zeroframe_core::{
-    BackgroundInput, CaptureMapping, CaptureTarget, CapturedFrame, CoordSpace, CursorSpeed,
-    ExecutionMode, LumaGrid, TargetWindow, TestTraceRecorder, TraceEvent, WaitBudget,
+    BackgroundInput, CaptureMapping, CaptureTarget, CapturedFrame, ChangeDetector, CoordSpace,
+    CursorSpeed, ExecutionMode, Point, StableDetector, TargetWindow, TestTraceRecorder, TraceEvent,
+    WaitBudget,
 };
 use zeroframe_dsl::Action;
 use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
 use serde::Serialize;
+
+use crate::screen::ScreenWatch;
 
 #[derive(Debug, Clone)]
 pub struct ExecutionContext {
@@ -20,6 +23,8 @@ pub struct ExecutionContext {
     pub max_image_width: u32,
     pub jpeg_quality: u8,
     pub mapping: CaptureMapping,
+    /// Screen before the latest input and its own animation; share one per target and session.
+    pub watch: ScreenWatch,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,7 +37,24 @@ pub struct ActionOutcome {
     pub note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Input was refused because it could have reached another app. The run must stop.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
 }
+
+impl ActionOutcome {
+    /// One line for the model: what was sent and what actually happened.
+    pub fn history_line(&self) -> String {
+        match (&self.error, &self.note) {
+            (Some(e), _) => format!("{} -> FAILED: {e}", self.dsl),
+            (None, Some(n)) => format!("{} -> {n}", self.dsl),
+            (None, None) => format!("{} -> ok", self.dsl),
+        }
+    }
+}
+
+/// Prefix of the error returned when foreground input was refused.
+pub const INPUT_BLOCKED: &str = "input not sent";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchOutcome {
@@ -105,13 +127,19 @@ pub async fn execute_batch(
     let mut failed_reason = None;
     let mut checkpoints = Vec::new();
 
-    let before = if ctx.mode == ExecutionMode::Background
-        && actions.iter().any(|a| background_input_for(ctx, a).is_some())
-    {
-        grab_luma(platform, ctx).await
-    } else {
-        None
-    };
+    let sends_input = actions.iter().any(Action::is_input) && is_live(ctx.mode);
+    if sends_input {
+        // Know what the screen looked like right before the input, and how it animates by itself,
+        // so waits and the reaction check below are not fooled by background animation.
+        let waits = actions
+            .iter()
+            .any(|a| matches!(a, Action::WaitChange { .. } | Action::WaitStable { .. }));
+        if waits && !ctx.watch.has_ambient() {
+            learn_animation(platform, ctx, 4).await;
+        } else if let Some(luma) = grab_luma(platform, ctx).await {
+            ctx.watch.saw(&luma);
+        }
+    }
 
     for action in actions {
         if stop.load(Ordering::Relaxed) {
@@ -148,22 +176,25 @@ pub async fn execute_batch(
         }
     }
 
-    let screen_changed = match before {
-        Some(before) if outcomes.iter().all(|o| o.ok) => {
-            let mut changed = false;
-            // Give the game a few frames to draw its reaction.
-            for _ in 0..4 {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                if let Some(after) = grab_luma(platform, ctx).await {
-                    changed = before.diff(&after, 1000, 1000, 6, 1).is_some();
-                    if changed {
-                        break;
-                    }
+    let screen_changed = if ctx.mode == ExecutionMode::Background
+        && sends_input
+        && outcomes.iter().all(|o| o.ok)
+    {
+        let mut changed = None;
+        // Give the game a few frames to draw its reaction.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            if let Some(after) = grab_luma(platform, ctx).await {
+                ctx.watch.saw(&after);
+                changed = ctx.watch.reacted(&after);
+                if changed == Some(true) {
+                    break;
                 }
             }
-            Some(changed)
         }
-        _ => None,
+        changed
+    } else {
+        None
     };
 
     BatchOutcome {
@@ -178,12 +209,106 @@ pub async fn execute_batch(
     }
 }
 
-async fn grab_luma(platform: &Arc<dyn DesktopPlatform>, ctx: &ExecutionContext) -> Option<LumaGrid> {
+async fn grab_luma(
+    platform: &Arc<dyn DesktopPlatform>,
+    ctx: &ExecutionContext,
+) -> Option<zeroframe_core::LumaGrid> {
     platform
         .capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality)
         .await
         .ok()
         .map(|f| f.luma)
+}
+
+fn is_live(mode: ExecutionMode) -> bool {
+    matches!(mode, ExecutionMode::Background | ExecutionMode::Foreground)
+}
+
+/// Watch the untouched screen for a moment to learn what it animates by itself.
+pub async fn learn_animation(platform: &Arc<dyn DesktopPlatform>, ctx: &ExecutionContext, frames: u32) {
+    for i in 0..frames {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let Some(luma) = grab_luma(platform, ctx).await else { return };
+        if i == 0 {
+            ctx.watch.begin(&luma);
+        } else {
+            ctx.watch.saw(&luma);
+        }
+    }
+}
+
+/// Fewest changed cells that count as a screen change. Whole-display captures include the mouse
+/// pointer, which alone changes a couple of dozen cells when it moves.
+fn min_change_cells(ctx: &ExecutionContext) -> usize {
+    if ctx.target.is_window() { 16 } else { 48 }
+}
+
+/// Points an action aims at, in global logical coordinates.
+fn pointer_targets(ctx: &ExecutionContext, action: &Action) -> Vec<Point> {
+    let at = |x: f64, y: f64| ctx.mapping.to_logical(x, y, ctx.coord_space);
+    match action {
+        Action::Click { x, y, .. } | Action::Move { x, y } => vec![at(*x, *y)],
+        Action::Drag { x1, y1, x2, y2, .. } => vec![at(*x1, *y1), at(*x2, *y2)],
+        Action::Scroll { at: Some((x, y)), .. } => vec![at(*x, *y)],
+        _ => Vec::new(),
+    }
+}
+
+fn describe_pid(platform: &Arc<dyn DesktopPlatform>, pid: Option<u32>) -> String {
+    let Some(pid) = pid else { return "an unknown window".into() };
+    platform
+        .list_windows()
+        .ok()
+        .and_then(|ws| ws.into_iter().find(|w| w.pid == pid))
+        .map_or_else(
+            || format!("pid {pid}"),
+            |w| format!("`{}` ({}, pid {pid})", w.title, w.app_name),
+        )
+}
+
+/// Foreground input goes to whatever is under the real cursor and to the active app. Before each
+/// input make sure that is the target window, otherwise refuse: typing into the user's chat window
+/// or clicking another program is far worse than stopping the test.
+async fn guard_foreground(
+    platform: &Arc<dyn DesktopPlatform>,
+    ctx: &ExecutionContext,
+    action: &Action,
+) -> Result<(), String> {
+    let Some(win) = resolve_target_window(platform.as_ref(), &ctx.target).map_err(|e| {
+        format!("{INPUT_BLOCKED}: the target window could not be found ({e})")
+    })?
+    else {
+        // A whole-display target has no window to protect.
+        return Ok(());
+    };
+    let mut front = platform.foreground_pid();
+    if front != Some(win.pid) {
+        let _ = platform.focus_window(win.window_id, win.pid).await;
+        front = platform.foreground_pid();
+    }
+    if front != Some(win.pid) {
+        return Err(format!(
+            "{INPUT_BLOCKED}: the target window `{}` is not the active window ({} is) and could not be brought to the front",
+            win.title,
+            describe_pid(platform, front)
+        ));
+    }
+    for p in pointer_targets(ctx, action) {
+        if let Ok(Some((id, pid))) = platform.window_at(p)
+            && id != win.window_id
+            && pid != win.pid
+        {
+            return Err(format!(
+                "{INPUT_BLOCKED}: point ({:.0}, {:.0}) of the target window is covered by {}",
+                p.x,
+                p.y,
+                describe_pid(platform, Some(pid))
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The window-level gesture for an action, or `None` if the action sends no input.
@@ -254,8 +379,33 @@ pub async fn execute_action(
     let dsl = action.to_dsl();
     let mut saved_ms = 0u64;
     let mut note = None;
+    let mut blocked = false;
+
+    let live_input = action.is_input() && is_live(ctx.mode);
+    if live_input {
+        if ctx.watch.is_learning() && !ctx.watch.has_ambient() {
+            // Nothing is known yet about how this screen animates by itself (the model answered
+            // before enough frames were seen). Watch it briefly before the input changes it.
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Some(luma) = grab_luma(platform, ctx).await {
+                    ctx.watch.saw(&luma);
+                }
+            }
+        }
+        ctx.watch.input();
+    }
+    let guard = if live_input && ctx.mode == ExecutionMode::Foreground {
+        guard_foreground(platform, ctx, action).await
+    } else {
+        Ok(())
+    };
 
     let res: Result<(), String> = match action {
+        _ if guard.is_err() => {
+            blocked = true;
+            guard.clone()
+        }
         Action::Wait { duration_ms } => {
             let (actual, covered) = credit.consume(Duration::from_millis(*duration_ms));
             saved_ms = covered.as_millis() as u64;
@@ -271,19 +421,24 @@ pub async fn execute_action(
             wait_for_screen_change(platform, ctx, Duration::from_millis(*timeout_ms), stop)
                 .await
                 .map(|changed| {
+                    let ms = started.elapsed().as_millis();
                     note = Some(if changed {
-                        "screen changed".into()
+                        format!("screen changed after {ms} ms")
                     } else {
-                        "wait_change timed out without change".into()
+                        format!("TIMED OUT after {ms} ms: the screen did not change (its own animation ignored)")
                     });
                 })
         }
         Action::WaitStable { timeout_ms } => {
-            wait_for_screen_stable(platform, ctx, Duration::from_millis(*timeout_ms), stop)
-                .await
-                .map(|_| {
-                    note = Some("screen settled".into());
-                })
+            let timeout = Duration::from_millis(*timeout_ms);
+            wait_for_screen_stable(platform, ctx, timeout, stop).await.map(|_| {
+                let ms = started.elapsed().as_millis();
+                note = Some(if started.elapsed() >= timeout {
+                    format!("TIMED OUT after {ms} ms: the screen kept changing")
+                } else {
+                    format!("screen settled after {ms} ms")
+                });
+            })
         }
         Action::Checkpoint { label } => {
             let mut shot_path = None;
@@ -306,15 +461,18 @@ pub async fn execute_action(
             Ok(())
         }
         Action::Assert { expectation } => {
+            // Only the agent's own statement. Nothing checks it here, so it never counts as a pass;
+            // expectations are verified against the screen before a run may pass.
             if let Some(rec) = trace.as_deref_mut() {
                 let _ = rec.record(&TraceEvent::Assertion {
                     step,
                     expectation: expectation.clone(),
-                    passed: true,
-                    detail: "asserted by agent".into(),
+                    passed: false,
+                    verified: false,
+                    detail: UNVERIFIED_CLAIM.into(),
                 });
             }
-            note = Some(format!("assert: {expectation}"));
+            note = Some("recorded as an unverified claim (not evidence)".into());
             Ok(())
         }
         Action::Inspect { at } => {
@@ -408,6 +566,13 @@ pub async fn execute_action(
             .map_err(|e| e.to_string()),
     };
 
+    if live_input {
+        // Model latency from before the reply cannot cover waiting for this input's effect.
+        credit.forfeit();
+        if res.is_ok() && note.is_none() {
+            note = Some("sent".into());
+        }
+    }
     let exec_ms = started.elapsed().as_millis() as u64;
     let (ok, error) = match res {
         Ok(()) => (true, None),
@@ -432,8 +597,12 @@ pub async fn execute_action(
         wait_saved_ms: saved_ms,
         note,
         error,
+        blocked,
     }
 }
+
+/// Detail recorded for an `assert` line: the agent said so, nothing checked it.
+pub const UNVERIFIED_CLAIM: &str = "model's own claim, not verified";
 
 async fn sleep_interruptible(dur: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + dur;
@@ -446,56 +615,62 @@ async fn sleep_interruptible(dur: Duration, stop: &AtomicBool) {
     }
 }
 
+/// Wait until the screen really changes compared with how it looked before the latest input (or
+/// now, if nothing was sent since), ignoring the screen's own animation.
 pub async fn wait_for_screen_change(
     platform: &Arc<dyn DesktopPlatform>,
     ctx: &ExecutionContext,
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<bool, String> {
-    let base = platform
-        .capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality)
-        .await
-        .map_err(|e| e.to_string())?;
+    let reference = ctx.watch.reference();
+    // Frames from here on may show a transition, which must not be learned as animation.
+    ctx.watch.stop_learning();
+    let ambient = ctx.watch.ambient();
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let next = platform
+    let mut detector = None;
+    loop {
+        let frame = platform
             .capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality)
             .await
             .map_err(|e| e.to_string())?;
-        if base.luma.diff(&next.luma, next.width, next.height, 6, 4).is_some() {
+        ctx.watch.saw(&frame.luma);
+        let det = detector.get_or_insert_with(|| {
+            let base = reference.clone().unwrap_or_else(|| frame.luma.clone());
+            ChangeDetector::new(base, ambient.as_ref(), min_change_cells(ctx))
+        });
+        if det.feed(&frame.luma) {
+            ctx.watch.rebase(&frame.luma);
             return Ok(true);
         }
+        if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Ok(false)
 }
 
-/// Adaptive settling: waits until two consecutive frames show no luma diff and returns
-/// the settled frame directly to avoid an extra capture round-trip.
+/// Adaptive settling: waits until nothing but the screen's own looping animation moves, and returns
+/// that frame directly to avoid an extra capture round-trip. Returns the last frame on timeout.
 pub async fn wait_for_screen_stable(
     platform: &Arc<dyn DesktopPlatform>,
     ctx: &ExecutionContext,
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<CapturedFrame, String> {
+    ctx.watch.stop_learning();
     let deadline = Instant::now() + timeout;
+    let mut detector = StableDetector::new(ctx.watch.ambient().as_ref(), min_change_cells(ctx));
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let mut prev = platform
-        .capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let curr = platform
+    loop {
+        let frame = platform
             .capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality)
             .await
             .map_err(|e| e.to_string())?;
-        let changed = prev.luma.diff(&curr.luma, curr.width, curr.height, 6, 3);
-        if changed.is_none() {
-            return Ok(curr);
+        ctx.watch.saw(&frame.luma);
+        if detector.feed(&frame.luma) || Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
+            return Ok(frame);
         }
-        prev = curr;
+        tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    Ok(prev)
 }

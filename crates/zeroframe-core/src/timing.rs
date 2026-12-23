@@ -95,6 +95,13 @@ impl WaitBudget {
     pub fn remaining(&self) -> Duration {
         self.remaining
     }
+
+    /// Drop all credit. Called after every input action: the credit is model latency that passed
+    /// *before* the reply, so it can only cover waits that come before any input. A `wait` after a
+    /// click must give the game the full time to react to that click.
+    pub fn forfeit(&mut self) {
+        self.remaining = Duration::ZERO;
+    }
 }
 
 #[cfg(test)]
@@ -118,5 +125,14 @@ mod tests {
         let (actual2, cov2) = credit.consume(Duration::from_millis(500));
         assert_eq!(actual2, Duration::from_millis(350));
         assert_eq!(cov2, Duration::from_millis(150));
+    }
+
+    #[test]
+    fn wait_after_input_is_never_deducted() {
+        let mut credit = WaitBudget::from_elapsed(Duration::from_millis(3000));
+        credit.forfeit();
+        let (actual, covered) = credit.consume(Duration::from_millis(800));
+        assert_eq!(actual, Duration::from_millis(800));
+        assert_eq!(covered, Duration::ZERO);
     }
 }

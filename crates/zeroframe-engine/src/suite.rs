@@ -29,8 +29,14 @@ use zeroframe_providers::{VisionProvider, ZeroFrameConfig, build_provider};
 
 use crate::executor::{
     BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused, execute_action,
+    learn_animation,
 };
 use crate::runner::{AgentRunner, RunOptions};
+use crate::screen::ScreenWatch;
+
+fn is_live_mode(mode: ExecutionMode) -> bool {
+    matches!(mode, ExecutionMode::Background | ExecutionMode::Foreground)
+}
 
 fn default_true() -> bool {
     true
@@ -430,6 +436,8 @@ impl SuiteRunner {
                 summary: "Aborted".into(),
                 trace_dir: None,
                 token_usage: TokenUsage::default(),
+                verification: Vec::new(),
+                unverified_claims: Vec::new(),
             });
             let passed = report.passed;
             case_reports.push(SuiteCaseReport {
@@ -605,10 +613,17 @@ impl SuiteRunner {
             max_image_width: spec.max_image_width,
             jpeg_quality: spec.jpeg_quality,
             mapping: baseline.mapping,
+            watch: ScreenWatch::default(),
         };
+        // Learn what the untouched screen animates by itself, so neither waits nor the freeze
+        // check mistake that animation for the game reacting.
+        if case_actions.iter().any(Action::is_input) && is_live_mode(mode) {
+            learn_animation(&self.platform, &ctx, 4).await;
+        }
 
         let mut credit = WaitBudget::zero();
         let mut step = 0u32;
+        let mut unverified_claims: Vec<String> = Vec::new();
 
         // Run before_each hook first (does not count toward case `min_actions`).
         for action in before_actions {
@@ -689,6 +704,7 @@ impl SuiteRunner {
 
                 match action {
                     Action::Checkpoint { label } => checkpoints.push(label.clone()),
+                    Action::Assert { expectation } => unverified_claims.push(expectation.clone()),
                     Action::Done { summary } => {
                         explicit_done = Some(summary.clone());
                         break;
@@ -705,6 +721,15 @@ impl SuiteRunner {
                     let err = outcome
                         .error
                         .unwrap_or_else(|| format!("action `{}` failed", outcome.dsl));
+                    if outcome.blocked
+                        && let Some(ref mut rec) = trace
+                    {
+                        let _ = rec.record(&TraceEvent::Anomaly {
+                            step,
+                            kind: AnomalyKind::InputBlocked,
+                            detail: err.clone(),
+                        });
+                    }
                     explicit_fail = Some(err.clone());
                     anomalies.push(err);
                     break;
@@ -720,8 +745,15 @@ impl SuiteRunner {
                     {
                         let delta = last_luma.diff(&frame.luma, frame.width, frame.height, 6, 3);
                         last_luma = frame.luma.clone();
-                        // Ignore cursor-only footprint (~10-28 cells when OS cursor moves over a frozen canvas).
-                        let meaningful_change = delta.is_some_and(|d| d.changed_cells > 32);
+                        // Compared with the screen right before this input, ignoring the screen's own
+                        // animation and the cursor footprint (~10-28 cells over a frozen canvas).
+                        ctx.watch.saw(&frame.luma);
+                        let meaningful_change = match ctx.watch.reacted(&frame.luma) {
+                            Some(reacted) => reacted,
+                            None => delta.is_some_and(|d| d.changed_cells > 32),
+                        };
+                        // The next input is judged against this frame.
+                        ctx.watch.observed(&frame.luma);
                         if meaningful_change {
                             saw_change = true;
                             unchanged_streak = 0;
@@ -839,6 +871,8 @@ impl SuiteRunner {
             summary: summary.clone(),
             trace_dir: trace.as_ref().map(|t| t.dir().display().to_string()),
             token_usage: TokenUsage::default(),
+            verification: Vec::new(),
+            unverified_claims,
         };
 
         if let Some(ref mut rec) = trace {
@@ -887,6 +921,7 @@ impl SuiteRunner {
                 max_image_width: spec.max_image_width,
                 jpeg_quality: spec.jpeg_quality,
                 mapping: frame.mapping,
+                watch: ScreenWatch::default(),
             };
             ensure_target_focused(&self.platform, frame.window.as_ref(), mode).await;
             let mut credit = WaitBudget::zero();
@@ -910,6 +945,7 @@ impl SuiteRunner {
         let runner = AgentRunner::new(Arc::clone(&self.platform), provider);
         let run_opts = RunOptions {
             task,
+            expectations: case.expected.clone(),
             target: target.clone(),
             mode,
             cursor_speed: spec.cursor_speed.unwrap_or(CursorSpeed::Fast),
@@ -978,6 +1014,7 @@ fn evaluate_expectations(
                 step,
                 expectation: "require_change".into(),
                 passed: false,
+                verified: true,
                 detail: detail.into(),
             });
         }
@@ -994,6 +1031,7 @@ fn evaluate_expectations(
                     step,
                     expectation: format!("checkpoint:{required_cp}"),
                     passed: false,
+                    verified: true,
                     detail,
                 });
             }
@@ -1002,6 +1040,7 @@ fn evaluate_expectations(
                 step,
                 expectation: format!("checkpoint:{required_cp}"),
                 passed: true,
+                verified: true,
                 detail: "Checkpoint reached".into(),
             });
         }
@@ -1018,6 +1057,7 @@ fn evaluate_expectations(
                     step,
                     expectation: format!("max_duration_ms<={max_ms}"),
                     passed: false,
+                    verified: true,
                     detail,
                 });
             }
@@ -1035,6 +1075,7 @@ fn evaluate_expectations(
                 step,
                 expectation: format!("min_actions>={min_act}"),
                 passed: false,
+                verified: true,
                 detail,
             });
         }

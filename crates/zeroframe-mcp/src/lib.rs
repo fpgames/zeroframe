@@ -23,8 +23,8 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::parse_script;
 use zeroframe_engine::{
-    AgentRunner, ExecutionContext, RunOptions, SuiteRunOptions, SuiteRunner, TestSuiteSpec,
-    ensure_target_focused, execute_batch,
+    AgentRunner, ExecutionContext, RunOptions, ScreenWatch, SuiteRunOptions, SuiteRunner,
+    TestSuiteSpec, ensure_target_focused, execute_batch,
     executor::{wait_for_screen_change, wait_for_screen_stable},
 };
 use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
@@ -53,6 +53,22 @@ pub struct SessionState {
     pub last_mapping: Option<zeroframe_core::CaptureMapping>,
     pub trace_dir: Option<PathBuf>,
     pub tasks: HashMap<String, TaskRecord>,
+    /// Screen before the latest input and its own animation, for the target it was seen on, so a
+    /// `desktop_wait_change` after `desktop_act` compares against the screen from before the input.
+    watch: Option<(CaptureTarget, ScreenWatch)>,
+}
+
+impl SessionState {
+    fn watch_for(&mut self, target: &CaptureTarget) -> ScreenWatch {
+        match &self.watch {
+            Some((t, w)) if t == target => w.clone(),
+            _ => {
+                let w = ScreenWatch::default();
+                self.watch = Some((target.clone(), w.clone()));
+                w
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -79,6 +95,7 @@ impl McpState {
                 last_mapping: None,
                 trace_dir,
                 tasks: HashMap::new(),
+                watch: None,
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -328,6 +345,8 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 let mut st = state.inner.lock().await;
                 st.last_target = Some(target.clone());
                 st.last_mapping = Some(frame.mapping);
+                // Nothing was sent since this frame: what moves from here on is the screen itself.
+                st.watch_for(&target).begin(&frame.luma);
             }
 
             let ui = if inspect {
@@ -372,10 +391,11 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
 
             let window = resolve_target_window(state.platform.as_ref(), &target)
                 .map_err(|e| e.to_string())?;
-            let (mode, mut cached_mapping) = {
-                let st = state.inner.lock().await;
+            let (mode, mut cached_mapping, watch) = {
+                let mut st = state.inner.lock().await;
                 let matched = st.last_target.as_ref() == Some(&target);
-                (st.mode, if matched { st.last_mapping } else { None })
+                let watch = st.watch_for(&target);
+                (st.mode, if matched { st.last_mapping } else { None }, watch)
             };
             // The window may have moved since the last screenshot.
             if let (Some(m), Some(w)) = (cached_mapping.as_mut(), window.as_ref()) {
@@ -405,6 +425,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 max_image_width: state.config.max_image_width,
                 jpeg_quality: state.config.jpeg_quality,
                 mapping,
+                watch,
             };
 
             let mut credit = WaitBudget::zero();
@@ -454,8 +475,12 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .capture(&target, state.config.max_image_width, state.config.jpeg_quality)
                 .await
                 .map_err(|e| e.to_string())?;
+            let (mode, watch) = {
+                let mut st = state.inner.lock().await;
+                (st.mode, st.watch_for(&target))
+            };
             let ctx = ExecutionContext {
-                mode: state.inner.lock().await.mode,
+                mode,
                 coord_space: CoordSpace::Norm1000,
                 cursor_speed: state.config.cursor_speed,
                 typing_interval_us: state.config.typing_interval_us,
@@ -463,6 +488,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 max_image_width: state.config.max_image_width,
                 jpeg_quality: state.config.jpeg_quality,
                 mapping: f0.mapping,
+                watch,
             };
 
             let (changed, frame) = if mode_s == "stable" {

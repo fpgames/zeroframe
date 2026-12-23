@@ -26,6 +26,14 @@ struct MockState {
     pub frozen: bool,
     pub windows: Vec<TargetWindow>,
     pub minimized: Vec<TargetWindow>,
+    /// Draw a band that moves on every frame, like an animated title screen.
+    animated: bool,
+    /// Process with keyboard focus; `None` means the window marked `is_focused`.
+    front_pid: Option<u32>,
+    /// `focus_window` fails and changes nothing, like Windows refusing `SetForegroundWindow`.
+    refuse_focus: bool,
+    /// Another app's window lying on top of this area.
+    cover: Option<(Rect, u64, u32)>,
 }
 
 impl Default for MockPlatform {
@@ -47,6 +55,10 @@ impl MockPlatform {
                 frozen: false,
                 windows: vec![Self::window(1001, 4242, "DemoGame - BlackBox Test Window")],
                 minimized: Vec::new(),
+                animated: false,
+                front_pid: None,
+                refuse_focus: false,
+                cover: None,
             }),
         }
     }
@@ -88,11 +100,39 @@ impl MockPlatform {
     pub fn bump_scene(&self, luma: u8) {
         self.state.lock().unwrap().screen_luma = luma;
     }
+
+    /// Keep a band across the top of the screen moving on every frame, input or not.
+    pub fn set_animated(&self, animated: bool) {
+        self.state.lock().unwrap().animated = animated;
+    }
+
+    /// Give keyboard focus to another process (e.g. the user's chat app).
+    pub fn set_front_pid(&self, pid: Option<u32>) {
+        self.state.lock().unwrap().front_pid = pid;
+    }
+
+    /// Make `focus_window` fail without changing which app is in front.
+    pub fn set_refuse_focus(&self, refuse: bool) {
+        self.state.lock().unwrap().refuse_focus = refuse;
+    }
+
+    /// Put another app's window `(window_id, pid)` over `area`.
+    pub fn set_cover(&self, cover: Option<(Rect, u64, u32)>) {
+        self.state.lock().unwrap().cover = cover;
+    }
 }
 
-fn encode_solid_jpeg(w: u32, h: u32, luma: u8, quality: u8) -> (Vec<u8>, LumaGrid) {
-    let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+fn encode_frame_jpeg(w: u32, h: u32, luma: u8, quality: u8, band_phase: Option<u64>) -> (Vec<u8>, LumaGrid) {
+    let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> =
         ImageBuffer::from_pixel(w, h, Rgb([luma, luma.saturating_add(10), luma]));
+    if let Some(phase) = band_phase {
+        for y in 0..h / 5 {
+            for x in 0..w {
+                let v = (((x as u64 + phase * 37) / 20 % 2) * 180 + 40) as u8;
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+    }
     let grid = LumaGrid::from_rgb(img.as_raw(), w, h);
     let mut buf = Vec::with_capacity(8192);
     let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
@@ -170,7 +210,7 @@ impl DesktopPlatform for MockPlatform {
             Some(w) => Some(w),
             None => self.state.lock().unwrap().windows.first().cloned(),
         };
-        let w = max_width.min(1280).max(320);
+        let w = max_width.clamp(320, 1280);
         let h = (w * 9 / 16).max(180);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let ts = SystemTime::now()
@@ -179,7 +219,8 @@ impl DesktopPlatform for MockPlatform {
             .as_millis() as u64;
 
         let mut st = self.state.lock().unwrap();
-        let (jpeg, luma) = encode_solid_jpeg(w, h, st.screen_luma, jpeg_quality);
+        let phase = st.animated.then_some(seq);
+        let (jpeg, luma) = encode_frame_jpeg(w, h, st.screen_luma, jpeg_quality, phase);
         let dirty = st.gate.feed(luma.clone(), w, h);
 
         Ok(CapturedFrame {
@@ -304,9 +345,41 @@ impl DesktopPlatform for MockPlatform {
         Ok(())
     }
 
+    fn foreground_pid(&self) -> Option<u32> {
+        let st = self.state.lock().unwrap();
+        st.front_pid
+            .or_else(|| st.windows.iter().find(|w| w.is_focused).map(|w| w.pid))
+    }
+
+    fn window_at(&self, at: Point) -> Result<Option<(u64, u32)>> {
+        let st = self.state.lock().unwrap();
+        if let Some((area, id, pid)) = st.cover
+            && area.contains(at)
+        {
+            return Ok(Some((id, pid)));
+        }
+        Ok(st
+            .windows
+            .iter()
+            .find(|w| w.bounds.contains(at))
+            .map(|w| (w.window_id, w.pid)))
+    }
+
     async fn focus_window(&self, window_id: u64, pid: u32) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         st.events.push(format!("focus win={window_id} pid={pid}"));
+        if st.refuse_focus {
+            return Err(crate::PlatformError::InputFailed(format!(
+                "refused to bring window_id={window_id} to the front"
+            )));
+        }
+        if st.front_pid.is_some() {
+            st.front_pid = Some(pid);
+        } else {
+            for w in &mut st.windows {
+                w.is_focused = w.window_id == window_id;
+            }
+        }
         Ok(())
     }
 

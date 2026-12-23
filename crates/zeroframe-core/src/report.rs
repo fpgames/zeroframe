@@ -112,6 +112,30 @@ pub fn render_run_html(
         body.push_str("</ul></section>");
     }
 
+    if !report.verification.is_empty() {
+        body.push_str(r#"<section class="card"><h2>Expectations Checked on Screen</h2><ul>"#);
+        for c in &report.verification {
+            let cls = if c.passed() { "pass" } else { "fail" };
+            let _ = write!(
+                body,
+                r#"<li><span class="tag {cls}">{}</span> {} — {}</li>"#,
+                html_escape(&c.verdict.to_uppercase()),
+                html_escape(&c.expectation),
+                html_escape(&c.evidence)
+            );
+        }
+        body.push_str("</ul></section>");
+    }
+    if !report.unverified_claims.is_empty() {
+        body.push_str(
+            r#"<section class="card"><h2>Model's Own Claims (not verified, not counted as passes)</h2><ul>"#,
+        );
+        for c in &report.unverified_claims {
+            let _ = write!(body, r#"<li><span class="tag claim">CLAIM</span> {}</li>"#, html_escape(c));
+        }
+        body.push_str("</ul></section>");
+    }
+
     body.push_str(r#"<section class="card"><h2>Execution Timeline</h2>"#);
     render_timeline_html(&mut body, events, trace_dir);
     body.push_str("</section>");
@@ -301,10 +325,14 @@ fn render_timeline_html(out: &mut String, events: &[TraceEvent], trace_dir: Opti
                 step,
                 expectation,
                 passed,
+                verified,
                 detail,
             } => {
-                let cls = if *passed { "pass" } else { "fail" };
-                let lbl = if *passed { "ASSERT PASS" } else { "ASSERT FAIL" };
+                let (cls, lbl) = match (*verified, *passed) {
+                    (false, _) => ("claim", "UNVERIFIED CLAIM"),
+                    (true, true) => ("pass", "ASSERT PASS"),
+                    (true, false) => ("fail", "ASSERT FAIL"),
+                };
                 let _ = write!(
                     out,
                     r#"<div class="ev ev-assert {cls}"><div class="ev-head"><span class="tag {cls}">{lbl}</span><strong>Step {step}</strong><span>{}</span></div><div class="ev-body">{}</div></div>"#,
@@ -429,6 +457,7 @@ details.case-item > summary {{ cursor: pointer; padding: 13px 16px; display: fle
 .tag.obs {{ background: rgba(56,189,248,.16); color: #7dd3fc; }}
 .tag.act {{ background: rgba(245,158,11,.16); color: #fcd34d; }}
 .tag.cp {{ background: rgba(168,85,247,.18); color: #d8b4fe; }}
+.tag.claim {{ background: rgba(148,163,184,.16); color: #cbd5e1; border: 1px dashed rgba(148,163,184,.5); }}
 .pill {{ font-size: 11px; padding: 1px 8px; border-radius: 999px; background: rgba(255,255,255,.06); color: var(--muted); }}
 .pill.saved {{ background: rgba(34,197,94,.16); color: #86efac; }}
 .meta {{ font-size: 12px; color: var(--muted); }}
@@ -524,8 +553,16 @@ fn append_junit_testcase(
         xml_escape(name),
     );
     if !report.passed {
+        let unmet: Vec<String> = report
+            .verification
+            .iter()
+            .filter(|c| !c.passed())
+            .map(|c| format!("expectation not met ({}): {} - {}", c.verdict, c.expectation, c.evidence))
+            .collect();
         let msg = if !report.anomalies.is_empty() {
             report.anomalies.join("; ")
+        } else if !unmet.is_empty() {
+            unmet.join("; ")
         } else {
             report.summary.clone()
         };
@@ -536,14 +573,20 @@ fn append_junit_testcase(
             xml_escape(&report.summary),
         );
     }
-    let _ = writeln!(
-        xml,
-        r#"      <system-out>summary={} | steps={} | actions={} | checkpoints=[{}]</system-out>"#,
-        xml_escape(&report.summary),
+    let mut out = format!(
+        "summary={} | steps={} | actions={} | checkpoints=[{}]",
+        report.summary,
         report.total_steps,
         report.total_actions,
-        xml_escape(&report.checkpoints.join(", ")),
+        report.checkpoints.join(", "),
     );
+    for c in &report.verification {
+        let _ = write!(out, "\nverified {}: {} - {}", c.verdict, c.expectation, c.evidence);
+    }
+    for claim in &report.unverified_claims {
+        let _ = write!(out, "\nmodel's own claim, not verified: {claim}");
+    }
+    let _ = writeln!(xml, r#"      <system-out>{}</system-out>"#, xml_escape(&out));
     if !report.anomalies.is_empty() {
         let _ = writeln!(
             xml,
@@ -604,6 +647,8 @@ mod tests {
             summary: "FAIL: frozen on loading".into(),
             trace_dir: None,
             token_usage: TokenUsage::default(),
+            verification: Vec::new(),
+            unverified_claims: Vec::new(),
         };
         let events = vec![
             TraceEvent::Observe {

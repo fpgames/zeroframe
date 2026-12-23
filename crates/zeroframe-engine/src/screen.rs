@@ -1,0 +1,179 @@
+//! What the screen looked like before the latest input, and how it animates by itself.
+//!
+//! Shared by everything that runs actions against one target, so `wait_change`, `wait_stable` and
+//! the "did the input do anything" check all compare against the screen from before the input and
+//! ignore the screen's own animation.
+
+use std::sync::{Arc, Mutex};
+
+use zeroframe_core::{AmbientModel, ChangeDetector, LumaGrid, changed_beyond_animation};
+
+#[derive(Clone, Default)]
+pub struct ScreenWatch(Arc<Mutex<WatchState>>);
+
+impl std::fmt::Debug for ScreenWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenWatch")
+            .field("has_ambient", &self.has_ambient())
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct WatchState {
+    /// Animation learned from frames taken while no input was sent.
+    ambient: AmbientModel,
+    /// The model from the previous observation, used until the new one has seen enough frames.
+    previous: Option<AmbientModel>,
+    learning: bool,
+    latest: Option<LumaGrid>,
+    /// A frame was captured after the latest input.
+    seen_since_input: bool,
+    /// The screen right before the latest input that followed a captured frame.
+    before_input: Option<LumaGrid>,
+    /// Whether the inputs since the last observation changed the screen, judged over the frames
+    /// captured since.
+    reaction: Option<Reaction>,
+}
+
+struct Reaction {
+    reference: LumaGrid,
+    detector: ChangeDetector,
+    frames: u32,
+    seen: bool,
+}
+
+/// Fewest changed cells (outside animation) that count as the window reacting.
+pub const MIN_REACTION_CELLS: usize = 32;
+
+impl WatchState {
+    fn ambient(&self) -> Option<&AmbientModel> {
+        if self.ambient.is_ready() {
+            Some(&self.ambient)
+        } else {
+            self.previous.as_ref()
+        }
+    }
+
+    fn observed(&mut self, frame: &LumaGrid) {
+        self.latest = Some(frame.clone());
+        self.seen_since_input = true;
+        self.before_input = None;
+        self.reaction = None;
+    }
+}
+
+impl ScreenWatch {
+    fn with<T>(&self, f: impl FnOnce(&mut WatchState) -> T) -> T {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A new observation starts: no input has been sent since `frame`. Until the next input, every
+    /// frame seen teaches what the screen does by itself.
+    pub fn begin(&self, frame: &LumaGrid) {
+        self.with(|s| {
+            let old = std::mem::take(&mut s.ambient);
+            if old.is_ready() {
+                s.previous = Some(old);
+            }
+            s.ambient.learn(frame);
+            s.learning = true;
+            s.observed(frame);
+        });
+    }
+
+    /// Like [`begin`](Self::begin), but right after input, while the screen may still be
+    /// changing: keep the animation already learned instead of learning from these frames.
+    pub fn observed(&self, frame: &LumaGrid) {
+        self.with(|s| {
+            s.learning = false;
+            s.observed(frame);
+        });
+    }
+
+    /// A frame was captured.
+    pub fn saw(&self, frame: &LumaGrid) {
+        self.with(|s| {
+            if s.learning {
+                s.ambient.learn(frame);
+            }
+            s.latest = Some(frame.clone());
+            s.seen_since_input = true;
+            if let Some(r) = s.reaction.as_mut() {
+                r.frames += 1;
+                if r.detector.feed(frame) {
+                    r.seen = true;
+                }
+            }
+        });
+    }
+
+    /// Frames from now on may show a transition; do not learn them as animation.
+    pub fn stop_learning(&self) {
+        self.with(|s| s.learning = false);
+    }
+
+    pub fn is_learning(&self) -> bool {
+        self.with(|s| s.learning)
+    }
+
+    /// An input is about to be sent.
+    pub fn input(&self) {
+        self.with(|s| {
+            if s.seen_since_input || s.before_input.is_none() {
+                s.before_input = s.latest.clone();
+            }
+            if s.reaction.is_none()
+                && let Some(reference) = s.latest.clone()
+            {
+                let detector = ChangeDetector::new(reference.clone(), s.ambient(), MIN_REACTION_CELLS);
+                s.reaction = Some(Reaction {
+                    reference,
+                    detector,
+                    frames: 0,
+                    seen: false,
+                });
+            }
+            s.seen_since_input = false;
+            s.learning = false;
+        });
+    }
+
+    /// The screen before the latest input, if input was sent since the last observation.
+    pub fn reference(&self) -> Option<LumaGrid> {
+        self.with(|s| s.before_input.clone())
+    }
+
+    /// A change was seen: further waits look for a change from this frame on.
+    pub fn rebase(&self, frame: &LumaGrid) {
+        self.with(|s| {
+            if s.before_input.is_some() {
+                s.before_input = Some(frame.clone());
+            }
+        });
+    }
+
+    pub fn ambient(&self) -> Option<AmbientModel> {
+        self.with(|s| s.ambient().cloned())
+    }
+
+    pub fn has_ambient(&self) -> bool {
+        self.with(|s| s.ambient().is_some())
+    }
+
+    /// Whether the screen changed, beyond its own animation, after the input sent since the last
+    /// observation. `None` when nothing was sent. Judged over the frames captured since; with
+    /// fewer than two such frames, `frame` is compared directly.
+    pub fn reacted(&self, frame: &LumaGrid) -> Option<bool> {
+        self.with(|s| {
+            let r = s.reaction.as_ref()?;
+            if r.seen {
+                return Some(true);
+            }
+            if r.frames >= 2 {
+                return Some(false);
+            }
+            Some(changed_beyond_animation(&r.reference, frame, s.ambient(), MIN_REACTION_CELLS))
+        })
+    }
+}

@@ -155,6 +155,23 @@ impl Action {
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Done { .. } | Self::Fail { .. })
     }
+
+    /// Actions that send mouse or keyboard input to the target.
+    pub fn is_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Click { .. }
+                | Self::Move { .. }
+                | Self::MoveRel { .. }
+                | Self::Drag { .. }
+                | Self::Scroll { .. }
+                | Self::Type { .. }
+                | Self::Press { .. }
+                | Self::KeyDown { .. }
+                | Self::KeyUp { .. }
+                | Self::Hold { .. }
+        )
+    }
 }
 
 const KEYWORDS: &[&str] = &[

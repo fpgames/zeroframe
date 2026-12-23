@@ -15,6 +15,12 @@ pub enum AnomalyKind {
     ActionTimeout,
     AssertionFailed,
     ModelError,
+    /// Input was refused because the target window was not in front or the point was covered.
+    InputBlocked,
+}
+
+fn checked() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +58,9 @@ pub enum TraceEvent {
         step: u32,
         expectation: String,
         passed: bool,
+        /// `false` for the agent's own `assert` lines, which nothing checked.
+        #[serde(default = "checked")]
+        verified: bool,
         detail: String,
     },
     Anomaly {
@@ -161,6 +170,27 @@ pub struct TestReport {
     pub trace_dir: Option<String>,
     #[serde(default)]
     pub token_usage: TokenUsage,
+    /// Each expectation checked against a fresh screenshot before the run was allowed to pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification: Vec<ExpectationCheck>,
+    /// `assert` lines the agent wrote. Nothing checked them, so they are not evidence of a pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_claims: Vec<String>,
+}
+
+/// Verdict on one expectation, judged from a screenshot taken after the agent said it was done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectationCheck {
+    pub expectation: String,
+    /// `pass`, `fail` or `unsure`. Only `pass` counts.
+    pub verdict: String,
+    pub evidence: String,
+}
+
+impl ExpectationCheck {
+    pub fn passed(&self) -> bool {
+        self.verdict == "pass"
+    }
 }
 
 /// Writes structured JSONL test traces and keyframe screenshots for black-box game QA replay.

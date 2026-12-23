@@ -256,11 +256,12 @@ All absolute coordinates default to **`0..1000` window-normalized** space (indep
 | `press` | `press esc`, `press ctrl+shift+r` | Key tap or chord (hardware ScanCode on Windows in foreground mode) |
 | `hold` | `hold w+shift 1500` | **Hold key/chord for `ms`** (sprint / movement / charge) |
 | `key_down` / `key_up` | `key_down w` / `key_up w` | Explicit press / release |
-| `wait` | `wait 500` / `wait 0.5s` | Sleep (automatically deducts model RTT via `WaitBudget`) |
-| `wait_change` | `wait_change 8000` | Block until 256×160 luma grid detects visual change |
-| `wait_stable` | `wait_stable 3000` | Block until consecutive frames settle |
+| `wait` | `wait 500` / `wait 0.5s` | Sleep. In AI runs, model latency covers waits only until the reply sends its first input; waits after an input always run in full |
+| `wait_change` | `wait_change 8000` | Block until the last input really changes the screen; the screen's own background animation does not count, and a timeout is reported as `TIMED OUT` |
+| `wait_stable` | `wait_stable 3000` | Block until transitions finish; endlessly looping background animation counts as settled |
 | `checkpoint` | `checkpoint "boss_room"` | Capture labeled QA screenshot into trace |
-| `assert` / `fail` / `done` | `done "Smoke test passed"` | Record assertion or finish with pass/fail status |
+| `assert` | `assert "Inventory is open"` | Recorded as the model's own claim, not verified; listed separately in reports and JUnit and **never counted as a pass** |
+| `fail` / `done` | `done "Smoke test passed"` | Finish the case. In AI runs `done` is refused when the same reply sends input; otherwise every expectation is checked on a fresh screenshot and the run passes only if all are visible, else the missing ones go back into the history and the run continues (fails after 3 rejected `done`s) |
 
 ---
 
@@ -291,6 +292,7 @@ Run `zeroframe providers` to inspect all 21+ providers, or `zeroframe init` to s
   - Once bound, the session is **locked to that one window** (window id + process). Same-named windows opened later are ignored; if the game recreates its window, only the same process is followed; if the game exits you get "target not found", never a different same-named window.
   - With several clients open, find the `window_id` with `zeroframe windows` / `desktop_windows` and bind with `--window-id <id>` or `desktop_set_mode({ "window_id": <id> })`.
 - **When is foreground mode needed?** A few games only read hardware-level input (e.g. Windows Raw Input / DirectInput, some anti-cheat) and cannot see background input. `desktop_act` then returns `screen_changed: false` with a hint. Switch with `--foreground` or `desktop_set_mode({ "mode": "foreground" })`: it takes over the real mouse and keyboard and brings the game to the front, so leave the mouse alone while it runs.
+  - Before every input, foreground mode confirms the game window is in front and that the click point is not covered by another window. If the OS refuses to switch or the point is covered, **no input is sent**: the run stops and reports `Stopped for safety: input not sent …`, so keystrokes never land in another program.
 
 ### 5.3 Common Troubleshooting
 

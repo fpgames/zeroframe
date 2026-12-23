@@ -36,6 +36,8 @@ unsafe extern "C" {
     fn zf_sck_preflight_permission() -> i32;
     fn zf_sck_is_hot_active() -> i32;
     fn zf_focus_window(pid: u32, window_id: u32) -> i32;
+    fn zf_frontmost_pid() -> i32;
+    fn zf_window_at(x: f64, y: f64, window_id: *mut u32, pid: *mut u32) -> i32;
     fn zf_list_minimized_windows_json() -> *mut c_char;
     fn zf_restore_window_quietly(pid: u32, window_id: u32) -> i32;
     fn zf_sck_list_windows_json() -> *mut c_char;
@@ -445,11 +447,30 @@ impl DesktopPlatform for MacPlatform {
 
     async fn focus_window(&self, window_id: u64, pid: u32) -> Result<()> {
         let ok = unsafe { zf_focus_window(pid, window_id as u32) != 0 };
-        if ok {
-            Ok(())
-        } else {
-            Err(PlatformError::TargetNotFound(format!("pid={pid}")))
+        if !ok {
+            return Err(PlatformError::TargetNotFound(format!("pid={pid}")));
         }
+        // Activation is asynchronous; confirm it really happened.
+        for _ in 0..10 {
+            if self.foreground_pid() == Some(pid) {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(PlatformError::InputFailed(format!(
+            "macOS did not bring pid={pid} to the front"
+        )))
+    }
+
+    fn foreground_pid(&self) -> Option<u32> {
+        let pid = unsafe { zf_frontmost_pid() };
+        (pid > 0).then_some(pid as u32)
+    }
+
+    fn window_at(&self, at: Point) -> Result<Option<(u64, u32)>> {
+        let (mut id, mut pid) = (0u32, 0u32);
+        let found = unsafe { zf_window_at(at.x, at.y, &mut id, &mut pid) } == 1;
+        Ok(found.then_some((id as u64, pid)))
     }
 
     async fn inspect_ui(

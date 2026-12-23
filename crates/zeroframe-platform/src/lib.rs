@@ -88,7 +88,25 @@ pub trait DesktopPlatform: Send + Sync {
     async fn key_down(&self, key: &str) -> Result<()>;
     async fn key_up(&self, key: &str) -> Result<()>;
     async fn press_keys(&self, keys: &[String], hold_ms: u64) -> Result<()>;
+    /// Bring a window to the front. Errors when the OS refused, so callers never type into
+    /// whatever else is in front.
     async fn focus_window(&self, window_id: u64, pid: u32) -> Result<()>;
+
+    /// Process owning the window that receives keyboard input right now, if known.
+    fn foreground_pid(&self) -> Option<u32> {
+        self.list_windows()
+            .ok()?
+            .into_iter()
+            .find(|w| w.is_focused)
+            .map(|w| w.pid)
+    }
+
+    /// Top-level window that would receive a click at a global logical point, as
+    /// `(window_id, pid)`; `window_id` is 0 when only the owning process is known. `None` when the
+    /// platform cannot tell.
+    fn window_at(&self, _at: Point) -> Result<Option<(u64, u32)>> {
+        Ok(None)
+    }
     async fn inspect_ui(
         &self,
         target: &CaptureTarget,

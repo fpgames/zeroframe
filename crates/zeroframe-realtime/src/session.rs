@@ -11,13 +11,16 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 use zeroframe_core::{
-    AnomalyKind, CaptureTarget, CoordSpace, CursorSpeed, ExecutionMode, TestReport,
-    TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget,
+    AnomalyKind, CaptureTarget, CoordSpace, CursorSpeed, ExecutionMode, ExpectationCheck,
+    TestReport, TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget,
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
+use zeroframe_engine::prompt::{
+    HISTORY_LINES, build_verify_system_prompt, build_verify_user_prompt, parse_verdicts,
+};
 use zeroframe_engine::{
-    ExecutionContext, bind_target, build_system_prompt, build_user_prompt, ensure_target_focused,
-    execute_action, executor::wait_for_screen_stable,
+    ExecutionContext, ScreenWatch, bind_target, build_system_prompt, build_user_prompt,
+    ensure_target_focused, execute_action, executor::wait_for_screen_stable,
 };
 use zeroframe_platform::DesktopPlatform;
 
@@ -35,6 +38,8 @@ pub struct RealtimeRunOptions {
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub task: String,
+    /// What the screen must show for the run to pass; empty means the task itself.
+    pub expectations: Vec<String>,
     pub target: CaptureTarget,
     pub mode: ExecutionMode,
     pub coord_space: CoordSpace,
@@ -58,6 +63,7 @@ impl Default for RealtimeRunOptions {
             model: None,
             api_key: None,
             task: String::new(),
+            expectations: Vec::new(),
             target: CaptureTarget::PrimaryDisplay,
             mode: ExecutionMode::default(),
             coord_space: CoordSpace::Norm1000,
@@ -171,6 +177,25 @@ impl RealtimeAgentRunner {
         let mut summary = String::new();
         let mut cached_frame = None;
         let mut last_step = 0u32;
+        let watch = ScreenWatch::default();
+        let mut prev_step_inputs = 0u32;
+        let mut last_reacted: Option<bool> = None;
+        let mut unverified_claims: Vec<String> = Vec::new();
+        let mut verification: Vec<ExpectationCheck> = Vec::new();
+        let mut rejected_done = 0u32;
+        let expectations: Vec<String> = {
+            let listed: Vec<String> = opts
+                .expectations
+                .iter()
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if listed.is_empty() {
+                vec![format!("The task is complete: {}", opts.task.trim())]
+            } else {
+                listed
+            }
+        };
 
         for step in 1..=opts.max_turns {
             last_step = step;
@@ -203,11 +228,15 @@ impl RealtimeAgentRunner {
             let cap_t0 = Instant::now();
             let frame = match cached_frame.take() {
                 Some(f) => f,
-                None => self
-                    .platform
-                    .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
-                    .await
-                    .map_err(|e| RealtimeError::Platform(e.to_string()))?,
+                None => {
+                    let f = self
+                        .platform
+                        .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
+                        .await
+                        .map_err(|e| RealtimeError::Platform(e.to_string()))?;
+                    watch.saw(&f.luma);
+                    f
+                }
             };
             ensure_target_focused(&self.platform, frame.window.as_ref(), opts.mode).await;
             let capture_ms = cap_t0.elapsed().as_millis() as u64;
@@ -218,12 +247,20 @@ impl RealtimeAgentRunner {
                 bound_pid = Some(win.pid);
             }
 
-            if step > 1 {
-                if !frame.dirty_rect.is_some_and(|d| d.changed_cells > 32) {
-                    unchanged_streak += 1;
-                } else {
-                    unchanged_streak = 0;
-                }
+            // Did the previous turn's input do anything visible, beyond the screen's own animation?
+            let reacted = if prev_step_inputs > 0 {
+                watch.reacted(&frame.luma)
+            } else {
+                None
+            };
+            watch.begin(&frame.luma);
+            match reacted {
+                Some(false) => unchanged_streak += 1,
+                Some(true) => unchanged_streak = 0,
+                None => {}
+            }
+            if reacted.is_some() {
+                last_reacted = reacted;
             }
 
             if let Some(ref mut rec) = trace {
@@ -244,7 +281,7 @@ impl RealtimeAgentRunner {
 
             if opts.freeze_threshold_steps > 0 && unchanged_streak >= opts.freeze_threshold_steps {
                 let msg = format!(
-                    "Possible game freeze: screen unchanged for {unchanged_streak} consecutive turns"
+                    "Possible game freeze: input had no visible effect for {unchanged_streak} consecutive turns (screen's own animation ignored)"
                 );
                 anomalies.push(msg.clone());
                 if let Some(ref mut rec) = trace {
@@ -265,9 +302,11 @@ impl RealtimeAgentRunner {
                 max_image_width: opts.max_image_width,
                 jpeg_quality: opts.jpeg_quality,
                 mapping: frame.mapping,
+                watch: watch.clone(),
             };
 
-            let user_prompt = build_user_prompt(&opts.task, step, &frame, &history);
+            let user_prompt =
+                build_user_prompt(&opts.task, step, &frame, opts.coord_space, reacted, &history);
 
             // Push fresh JPEG frame + turn trigger over the open persistent WebSocket.
             let req_started = Instant::now();
@@ -280,8 +319,12 @@ impl RealtimeAgentRunner {
             let mut credit = WaitBudget::zero();
             let mut first_delta_seen = false;
             let mut step_actions = 0u32;
+            let mut step_inputs = 0u32;
             let mut step_output = String::new();
             let mut finished_run = false;
+            // After `done`/`fail` the rest of the reply is read but not executed.
+            let mut ignore_rest = false;
+            let mut claimed_done: Option<String> = None;
             let turn_deadline = Instant::now() + Duration::from_millis(opts.turn_timeout_ms);
 
             loop {
@@ -330,7 +373,7 @@ impl RealtimeAgentRunner {
                     }
                 };
 
-                match decode_server_message(opts.provider, &incoming) {
+                let (actions, turn_complete) = match decode_server_message(opts.provider, &incoming) {
                     RealtimeServerEvent::SessionReady | RealtimeServerEvent::Ignored => continue,
                     RealtimeServerEvent::Error(err) => {
                         let msg = format!("Realtime server error: {err}");
@@ -352,78 +395,78 @@ impl RealtimeAgentRunner {
                             first_delta_seen = true;
                             credit = WaitBudget::from_since(req_started);
                         }
-                        for action in parser.feed(&delta) {
-                            step_actions += 1;
-                            total_actions += 1;
-                            let outcome = execute_action(
-                                &self.platform,
-                                &ctx,
-                                &action,
-                                &mut credit,
-                                &stop,
-                                step,
-                                trace.as_mut(),
-                            )
-                            .await;
-                            token_usage.wait_saved_ms += outcome.wait_saved_ms;
-                            history.push(outcome.dsl.clone());
-                            match action {
-                                Action::Checkpoint { label } => checkpoints.push(label),
-                                Action::Done { summary: s } => {
-                                    passed = true;
-                                    summary = s;
-                                    finished_run = true;
-                                    break;
-                                }
-                                Action::Fail { reason } => {
-                                    passed = false;
-                                    summary = format!("FAIL: {reason}");
-                                    anomalies.push(summary.clone());
-                                    finished_run = true;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        if finished_run {
-                            break;
-                        }
+                        (parser.feed(&delta), false)
                     }
-                    RealtimeServerEvent::TurnComplete => {
-                        for action in parser.finish() {
-                            step_actions += 1;
-                            total_actions += 1;
-                            let outcome = execute_action(
-                                &self.platform,
-                                &ctx,
-                                &action,
-                                &mut credit,
-                                &stop,
-                                step,
-                                trace.as_mut(),
-                            )
-                            .await;
-                            history.push(outcome.dsl.clone());
-                            match action {
-                                Action::Checkpoint { label } => checkpoints.push(label),
-                                Action::Done { summary: s } => {
-                                    passed = true;
-                                    summary = s;
-                                    finished_run = true;
-                                    break;
-                                }
-                                Action::Fail { reason } => {
-                                    passed = false;
-                                    summary = format!("FAIL: {reason}");
-                                    anomalies.push(summary.clone());
-                                    finished_run = true;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
+                    RealtimeServerEvent::TurnComplete => (parser.finish(), true),
+                };
+
+                for action in actions {
+                    if ignore_rest || stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    if let Action::Done { summary: s } = &action {
+                        if step_inputs > 0 {
+                            history.push(format!(
+                                "done \"{s}\" -> REJECTED: the same reply sent input. Look at the new screen first."
+                            ));
+                        } else {
+                            claimed_done = Some(s.clone());
+                        }
+                        ignore_rest = true;
+                        break;
+                    }
+                    step_actions += 1;
+                    total_actions += 1;
+                    let outcome = execute_action(
+                        &self.platform,
+                        &ctx,
+                        &action,
+                        &mut credit,
+                        &stop,
+                        step,
+                        trace.as_mut(),
+                    )
+                    .await;
+                    token_usage.wait_saved_ms += outcome.wait_saved_ms;
+                    if action.is_input() {
+                        step_inputs += 1;
+                    }
+                    history.push(outcome.history_line());
+                    if outcome.blocked {
+                        let msg = format!(
+                            "Stopped for safety: {}",
+                            outcome.error.as_deref().unwrap_or("input refused")
+                        );
+                        anomalies.push(msg.clone());
+                        if let Some(ref mut rec) = trace {
+                            let _ = rec.record(&TraceEvent::Anomaly {
+                                step,
+                                kind: AnomalyKind::InputBlocked,
+                                detail: msg.clone(),
+                            });
+                        }
+                        passed = false;
+                        summary = msg;
+                        finished_run = true;
+                        ignore_rest = true;
+                        break;
+                    }
+                    match action {
+                        Action::Checkpoint { label } => checkpoints.push(label),
+                        Action::Assert { expectation } => unverified_claims.push(expectation),
+                        Action::Fail { reason } => {
+                            passed = false;
+                            summary = format!("FAIL: {reason}");
+                            anomalies.push(summary.clone());
+                            finished_run = true;
+                            ignore_rest = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if turn_complete || (finished_run && ignore_rest) {
+                    break;
                 }
             }
 
@@ -437,6 +480,107 @@ impl RealtimeAgentRunner {
                 frame.jpeg.len(),
                 &step_output,
             );
+            prev_step_inputs = step_inputs;
+
+            if let Some(claim) = claimed_done.filter(|_| !finished_run) {
+                let fresh = self
+                    .platform
+                    .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
+                    .await
+                    .map_err(|e| RealtimeError::Platform(e.to_string()))?;
+                if let Some(ref mut rec) = trace {
+                    let shot = rec
+                        .save_screenshot(&format!("step_{step}_verify"), &fresh.jpeg)
+                        .ok()
+                        .map(|p| p.display().to_string());
+                    let _ = rec.record(&TraceEvent::Checkpoint {
+                        step,
+                        label: "verify".into(),
+                        screenshot_path: shot,
+                    });
+                }
+                let mut facts = vec![format!("Actions run: {total_actions}")];
+                if let Some(r) = last_reacted {
+                    facts.push(format!(
+                        "Screen reacted to the latest inputs: {}",
+                        if r { "yes" } else { "no" }
+                    ));
+                }
+                if !checkpoints.is_empty() {
+                    facts.push(format!("Checkpoints recorded: {}", checkpoints.join(", ")));
+                }
+                for h in history.iter().rev().take(HISTORY_LINES).rev() {
+                    facts.push(format!("Action: {h}"));
+                }
+                // The session's instructions are the agent's; this turn carries the reviewer's own.
+                let prompt = format!(
+                    "{}\n\n{}",
+                    build_verify_system_prompt(),
+                    build_verify_user_prompt(&opts.task, &expectations, &claim, &facts)
+                );
+                let reply = self
+                    .realtime_reply(transport, opts.provider, &fresh.jpeg, &prompt, opts.turn_timeout_ms)
+                    .await;
+                token_usage.record_turn(
+                    "",
+                    &prompt,
+                    fresh.width,
+                    fresh.height,
+                    fresh.jpeg.len(),
+                    reply.as_deref().unwrap_or(""),
+                );
+                let checks = match reply {
+                    Ok(text) => parse_verdicts(&text, &expectations),
+                    Err(e) => expectations
+                        .iter()
+                        .map(|x| ExpectationCheck {
+                            expectation: x.clone(),
+                            verdict: "unsure".into(),
+                            evidence: format!("the reviewer request failed: {e}"),
+                        })
+                        .collect(),
+                };
+                if let Some(ref mut rec) = trace {
+                    for c in &checks {
+                        let _ = rec.record(&TraceEvent::Assertion {
+                            step,
+                            expectation: c.expectation.clone(),
+                            passed: c.passed(),
+                            verified: true,
+                            detail: format!("{}: {}", c.verdict, c.evidence),
+                        });
+                    }
+                }
+                let all_pass = !checks.is_empty() && checks.iter().all(ExpectationCheck::passed);
+                verification = checks;
+                if all_pass {
+                    passed = true;
+                    summary = claim;
+                    break;
+                }
+                rejected_done += 1;
+                let unmet: Vec<String> = verification
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !c.passed())
+                    .map(|(i, c)| format!("{}. {} - {}: {}", i + 1, c.expectation, c.verdict, c.evidence))
+                    .collect();
+                history.push(format!(
+                    "done \"{claim}\" -> REJECTED by the reviewer: {}",
+                    unmet.join("; ")
+                ));
+                if rejected_done >= 3 {
+                    passed = false;
+                    summary = format!(
+                        "FAIL: expectations not shown on screen after {rejected_done} done claims: {}",
+                        unmet.join("; ")
+                    );
+                    anomalies.push(summary.clone());
+                    break;
+                }
+                cached_frame = Some(fresh);
+                continue;
+            }
 
             if finished_run {
                 break;
@@ -457,7 +601,7 @@ impl RealtimeAgentRunner {
 
         if summary.is_empty() {
             summary = format!(
-                "Reached max_turns ({}) without terminal done/fail",
+                "Reached max_turns ({}) without a verified done/fail",
                 opts.max_turns
             );
         }
@@ -475,6 +619,8 @@ impl RealtimeAgentRunner {
             summary: summary.clone(),
             trace_dir: trace.as_ref().map(|t| t.dir().display().to_string()),
             token_usage,
+            verification,
+            unverified_claims,
         };
 
         if let Some(ref mut rec) = trace {
@@ -491,5 +637,39 @@ impl RealtimeAgentRunner {
         }
 
         Ok(report)
+    }
+
+    /// Send one frame + prompt as a turn and collect the reply text until the turn completes.
+    async fn realtime_reply<T: RealtimeTransport + ?Sized>(
+        &self,
+        transport: &mut T,
+        provider: RealtimeProviderKind,
+        jpeg: &[u8],
+        prompt: &str,
+        timeout_ms: u64,
+    ) -> std::result::Result<String, String> {
+        for outbound in encode_frame_and_turn(provider, jpeg, prompt, true) {
+            transport.send_text(outbound).await.map_err(|e| e.to_string())?;
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut text = String::new();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!("no reply within {timeout_ms} ms"));
+            }
+            let raw = match tokio::time::timeout(rem, transport.recv_text()).await {
+                Ok(Ok(Some(raw))) => raw,
+                Ok(Ok(None)) => return Err("connection closed".into()),
+                Ok(Err(e)) => return Err(e.to_string()),
+                Err(_) => return Err(format!("no reply within {timeout_ms} ms")),
+            };
+            match decode_server_message(provider, &raw) {
+                RealtimeServerEvent::TextDelta(d) => text.push_str(&d),
+                RealtimeServerEvent::TurnComplete => return Ok(text),
+                RealtimeServerEvent::Error(e) => return Err(e),
+                RealtimeServerEvent::SessionReady | RealtimeServerEvent::Ignored => {}
+            }
+        }
     }
 }
