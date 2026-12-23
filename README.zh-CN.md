@@ -70,8 +70,8 @@ ZeroFrame 从操作系统底层重新设计整条「看屏 → 决策 → 操控
 需要 Rust 1.88+ 工具链（`rustup`）。
 
 ```bash
-git clone https://github.com/fpgames/ZeroFrame.git
-cd ZeroFrame
+git clone https://github.com/fpgames/zeroframe.git
+cd zeroframe
 cargo build --release -p zeroframe-cli
 
 # 编译产物路径：

@@ -1,4 +1,4 @@
-# Contributing to ZeroFrame (`fpgames/ZeroFrame`)
+# Contributing to ZeroFrame (`fpgames/zeroframe`)
 
 Thank you for helping build an ultra-fast, open-source black-box game testing & desktop automation engine!
 

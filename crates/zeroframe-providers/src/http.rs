@@ -98,7 +98,7 @@ impl VisionProvider for OpenAiCompatProvider {
         }
         if self.resolved.id == "openrouter" {
             builder = builder
-                .header("HTTP-Referer", "https://github.com/fpgames/ZeroFrame")
+                .header("HTTP-Referer", "https://github.com/fpgames/zeroframe")
                 .header("X-Title", "ZeroFrame");
         }
 

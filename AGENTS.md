@@ -1,7 +1,7 @@
 # AGENTS.md — ZeroFrame Development Guide
 
 ## Project Mission
-**ZeroFrame** (`github.com/fpgames/ZeroFrame`) is an ultra-fast, clean-room Rust desktop & black-box game testing engine (dual-licensed `MIT OR Apache-2.0`).
+**ZeroFrame** (`github.com/fpgames/zeroframe`) is an ultra-fast, clean-room Rust desktop & black-box game testing engine (dual-licensed `MIT OR Apache-2.0`).
 
 Core goals:
 1. **Millisecond capture & input latency** on macOS and Windows (persistent hot capture stream, zero-suppression HID input, streaming action-line execution, RTT-compensated `WaitBudget`).

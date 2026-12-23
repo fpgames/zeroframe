@@ -70,8 +70,8 @@ Run `zeroframe bench` on your own machine to verify live numbers. Measured on Ap
 Requires Rust 1.88+ (`rustup`).
 
 ```bash
-git clone https://github.com/fpgames/ZeroFrame.git
-cd ZeroFrame
+git clone https://github.com/fpgames/zeroframe.git
+cd zeroframe
 cargo build --release -p zeroframe-cli
 
 # Single binary produced at:
