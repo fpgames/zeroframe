@@ -448,6 +448,7 @@ async fn covered_same_named_window_is_driven_without_disturbing_the_user() {
     assert_eq!(t["typed"], "");
 
     // A minimized game is restored behind the user's window when a session binds to it.
+    let clicks_before = f(&game.read(), "clicks");
     unsafe {
         let _ = ShowWindow(hwnd(id), SW_SHOWMINNOACTIVE);
     }
@@ -458,7 +459,7 @@ async fn covered_same_named_window_is_driven_without_disturbing_the_user() {
         .unwrap();
     assert!(!unsafe { IsIconic(hwnd(id)) }.as_bool(), "window was not restored");
     act(&platform, &restored, "click 500 500").await;
-    assert_eq!(f(&game.read(), "clicks"), 4.0);
+    assert_eq!(f(&game.read(), "clicks"), clicks_before + 1.0, "click after restore");
     assert_eq!(foreground(), user_front, "restoring took the foreground");
     assert_eq!(f(&game.read(), "real_activations"), 0.0, "restoring activated the game");
     assert_eq!(platform.cursor_position().unwrap(), user_cursor);
