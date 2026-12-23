@@ -25,26 +25,29 @@
 
 ZeroFrame 从操作系统底层重新设计整条「看屏 → 决策 → 操控 → 取证」链路：
 
-- **毫秒级常驻热流抓屏**：进程内保持系统级采集流常驻，热取帧 + 256×160 Luma 脏区检测在 Apple Silicon 上实测 **p50 仅 2.35 ms**（告别每次截屏 300–500 ms 的冷启动）。
+- **毫秒级双端常驻热流抓屏**：
+  - **macOS**：进程内保持 `ScreenCaptureKit`（120Hz）常驻，热取帧 + 256×160 Luma 脏区检测在 Apple Silicon 上实测 **p50 仅 2.08 ms**（告别每次截屏 300–500 ms 的冷启动）。
+  - **Windows**：常驻 `Windows.Graphics.Capture`（`Direct3D11CaptureFramePool::CreateFreeThreaded`）+ Direct3D 11 Staging Readback，支持 DirectX / Vulkan / 无边框游戏不黑屏，支持 `WDA_EXCLUDEFROMCAPTURE` 叠加层隐藏，并在无 GPU / CI 环境下自动兜底 GDI `BitBlt`。
 - **原生游戏级 HID 输入**：
   - **macOS**：基于 Apple 公开 CoreGraphics API，设置 `localEventsSuppressionInterval = 0.0` 消除系统默认 250 ms 鼠标跳转静默期，支持 0.25 ms 极速 Unicode/中文键入、临界阻尼平滑移动与 3D 相对鼠标增量。
   - **Windows**：开启 `PerMonitorAwareV2` 高分屏感知，通过 **硬件 ScanCode (`KEYEVENTF_SCANCODE`) `SendInput`** 确保 DirectInput / RawInput / Unity / Unreal 游戏稳定接收按键，并支持纯相对 `MOUSEEVENTF_MOVE` 3D 视角控制。
 - **窗口级隔离与分辨率无关坐标**：按标题 / `window_id` / `pid` 绑定目标游戏窗口，默认采用 `0..1000` 窗口归一化坐标，无惧 Retina 2x、Windows 150% DPI 或窗口尺寸变化。
-- **游戏黑盒 QA 自动取证与异常检测**：内置**进程崩溃监测**（每轮检测目标 PID 存活）、**画面冻帧检测**（连续无脏区变化告警）、`checkpoint` 关键帧留档、`trace.jsonl` 全链路日志与结构化 `report.json`。
-- **流式纯文本动作 DSL**：大模型边流式输出边逐行解析执行（不等完整 JSON 闭合），配合 `WaitBudget` 自动抵扣模型推理耗时，以及 `wait_change` / `wait_stable` 自适应等待加载完成。
+- **黑盒 QA 测试套件与可视化报告**：支持 YAML 多用例测试套件（`zeroframe suite`，含 `before_each`、DSL/AI 混合用例、失败重试、断言校验、崩溃/冻帧自动判失败），自动生成单文件 **HTML 可视化时间线报告**（内嵌关键帧截图）和 CI 友好的 **JUnit XML**。
+- **按需无障碍检查（`inspect_ui`）**：提供按需触发的 macOS `AXUIElement` 与 Windows `UIAutomation` 查询（`zeroframe inspect` / MCP `desktop_inspect`），常规游戏抓帧零开销。
+- **流式动作 DSL + 原生实时多模态通道**：大模型边流式输出边逐行执行，配合 `WaitBudget` 抵扣推理耗时，并内置 `zeroframe-realtime` 原生实时 WebSocket/WebRTC 通道（兼容 **OpenAI Realtime**、**Gemini Live**、**豆包 Seed-Realtime**、**阿里 Qwen-Omni-Realtime**）。
 - **免 API Key 即可上手 + 兼容国内外 21+ 主流模型**：支持 MCP 零 Key 直连、个人订阅 CLI 复用（`claude` / `codex` / `gemini`）、本地 Ollama，以及火山方舟豆包、阿里百炼通义千问、智谱、Kimi、DeepSeek、OpenAI、Anthropic、Gemini 等一键切换。
 
 ---
 
 ## 本机实测延迟数据
 
-可随时运行 `zeroframe bench` 在你自己的机器上复测。以下为 Apple Silicon macOS（Release 5.0 MB 单二进制）实测结果：
+可随时运行 `zeroframe bench` 在你自己的机器上复测。以下为 Apple Silicon macOS（Release 5.9 MB 单二进制）实测结果：
 
 | 指标 | 实测耗时 |
 |---|---:|
-| ScreenCaptureKit 热流取帧（1252×938 JPEG + 256×160 亮度网格） | **2.35 ms** (p50) / **2.63 ms** (p95) |
-| 首帧冷启动（初始化 `SCStream`） | 156 ms |
-| 256×160 Luma 脏区变化比对 | **13.1 µs** / 帧 |
+| ScreenCaptureKit 热流取帧（1252×938 JPEG + 256×160 亮度网格） | **2.08 ms** (p50) / **2.42 ms** (p95) |
+| 首帧冷启动（初始化 `SCStream`） | 136 ms |
+| 256×160 Luma 脏区变化比对 | **12.38 µs** / 帧 |
 | 流式 DSL 动作行解析 | **0.19 µs** / 条 |
 
 ---
@@ -242,10 +245,28 @@ typing_interval_us = 250
 
 ---
 
+### 5. YAML 多用例测试套件与原生 Realtime 通道
+
+```bash
+# 运行多用例 YAML 游戏黑盒 QA 套件，自动产出单文件 HTML 可视化时间线与 JUnit XML
+zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/qa --junit runs/junit.xml
+
+# 使用原生实时多模态通道驱动极速闭环（支持豆包 / 通义千问 / Gemini Live / OpenAI Realtime）
+zeroframe realtime "完成新手战斗并返回主界面" --provider doubao-realtime --window "MyGame"
+zeroframe realtime "完成新手战斗并返回主界面" --provider qwen-realtime --window "MyGame"
+zeroframe realtime "完成新手战斗并返回主界面" --provider gemini-live --window "MyGame"
+zeroframe realtime "完成新手战斗并返回主界面" --provider openai-realtime --window "MyGame"
+
+# 按需查询前台或指定窗口的 AX / UIA 控件树（常规游戏帧零开销）
+zeroframe inspect --window "MyApp"
+```
+
+---
+
 ## 平台支持
 
-- **macOS（Apple Silicon / Intel，macOS 14+）**：原生 `ScreenCaptureKit` 常驻热流 + ImageIO 硬件 JPEG + CoreGraphics 零静默期 HID 输入。
-- **Windows（Windows 10/11）**：`PerMonitorAwareV2`、硬件 ScanCode `SendInput`、3D 相对视角移动、进程存活崩溃监测。（下一阶段将升级 Direct3D11 + `Windows.Graphics.Capture` 常驻 GPU 热流，进一步覆盖独占全屏 DX12/Vulkan 游戏。）
+- **macOS（Apple Silicon / Intel，macOS 14+）**：原生 `ScreenCaptureKit` 常驻热流 + ImageIO 硬件 JPEG + CoreGraphics 零静默期 HID 输入 + 按需 `AXUIElement` 检查。
+- **Windows（Windows 10/11）**：常驻 `Windows.Graphics.Capture` + Direct3D 11 Staging Readback（支持 `WDA_EXCLUDEFROMCAPTURE` 与自动 GDI `BitBlt` 兜底）、`PerMonitorAwareV2`、硬件 ScanCode `SendInput`、3D 相对视角移动、进程存活崩溃监测与按需 `UIAutomation` 检查。
 
 ## 开源许可
 

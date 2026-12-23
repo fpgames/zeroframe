@@ -25,26 +25,29 @@ Traditional UI test frameworks and desktop agents rely on DOM or Accessibility t
 
 ZeroFrame solves this from the OS layer up:
 
-- **Millisecond Hot-Stream Capture**: Keeps a persistent native screen stream warm so grabbing a fresh frame + 256×160 luma dirty-rect diff takes **~2.35 ms** (p50 on Apple Silicon), not 300–500 ms.
+- **Millisecond Hot-Stream Capture**:
+  - **macOS**: Keeps a persistent native `ScreenCaptureKit` stream warm (`120 Hz`) so grabbing a fresh frame + 256×160 luma dirty-rect diff takes **~2.08 ms** (p50 on Apple Silicon), not 300–500 ms.
+  - **Windows**: Persistent `Windows.Graphics.Capture` (`Direct3D11CaptureFramePool::CreateFreeThreaded`) + D3D11 staging readback (capturing DirectX/Vulkan/borderless games without GDI black frames, plus `WDA_EXCLUDEFROMCAPTURE` overlay exclusion and automatic GDI `BitBlt` fallback).
 - **Game-Ready HID Input**:
   - **macOS**: Public CoreGraphics HID injection with `localEventsSuppressionInterval = 0.0` (eliminating macOS's default 250 ms post-warp stall), 0.25 ms Unicode typing, critically damped cursor easing, and 3D relative mouse deltas.
   - **Windows**: `PerMonitorAwareV2` DPI handling, **hardware ScanCode (`KEYEVENTF_SCANCODE`) `SendInput`** compatible with DirectInput/RawInput/Unity/Unreal games, and pure relative `MOUSEEVENTF_MOVE` 3D aiming.
 - **Window-Scoped & Resolution-Independent**: Lock onto any game window by title, `window_id`, or `pid` (even occluded windows on macOS) and operate in normalized `0..1000` window coordinates across Retina / High-DPI displays.
-- **Built-in Black-Box QA Telemetry**: Automatic **crash detection** (target PID liveness check), **freeze detection** (consecutive zero-diff frame tracking), `checkpoint` keyframe screenshots, `trace.jsonl` event logs, and structured `report.json` summaries.
-- **Streaming Plain-Text Action DSL**: Executes each action line the instant `\n` arrives from a streaming LLM, with latency-compensated `WaitBudget` (deducting model RTT from explicit `wait` calls) and adaptive `wait_change` / `wait_stable` screen settling.
+- **Built-in Black-Box QA Suites & Visual Reports**: Multi-case YAML suites (`zeroframe suite`) with `before_each` hooks, mixed DSL & AI autonomous cases, retries, declarative assertions, automatic **crash detection** (PID liveness) and **freeze detection** (consecutive zero-diff tracking), single-file **HTML visual timeline reports** (inline base64 keyframes), and CI-ready **JUnit XML** export.
+- **On-Demand UI Inspection (`inspect_ui`)**: Opt-in macOS `AXUIElement` and Windows `UIAutomation` queries (`zeroframe inspect` / MCP `desktop_inspect`) that incur **0 ms overhead** on regular GPU game frames.
+- **Streaming Plain-Text Action DSL & Native Realtime Channels**: Executes each action line the instant `\n` arrives from a streaming LLM or persistent realtime WebSocket (`zeroframe realtime` supporting **OpenAI Realtime**, **Gemini Live**, **Doubao Seed-Realtime**, and **Qwen-Omni-Realtime**), with RTT-compensated `WaitBudget` and adaptive `wait_change` / `wait_stable` screen settling.
 - **Zero-API-Key Friendly**: Plug directly into external AI agents via MCP, reuse your existing paid CLI subscriptions (`claude`, `codex`, `gemini`), run local vision models (`ollama`, `lmstudio`), or switch across **21+ domestic & overseas API providers** with a single flag.
 
 ---
 
 ## Measured Local Micro-Benchmarks
 
-Run `zeroframe bench` on your own machine to verify live numbers. Measured on Apple Silicon macOS (release build, 5.0 MB binary):
+Run `zeroframe bench` on your own machine to verify live numbers. Measured on Apple Silicon macOS (release build, 5.9 MB single binary):
 
 | Operation | Measured Latency |
 |---|---:|
-| Warm ScreenCaptureKit frame grab (1252×938 JPEG + 256×160 luma) | **2.35 ms** p50 / **2.63 ms** p95 |
-| Cold first frame (initializing `SCStream`) | 156 ms |
-| 256×160 luma dirty-rect diff | **13.1 µs** / frame |
+| Warm ScreenCaptureKit frame grab (1252×938 JPEG + 256×160 luma) | **2.08 ms** p50 / **2.42 ms** p95 |
+| Cold first frame (initializing `SCStream`) | 136 ms |
+| 256×160 luma dirty-rect diff | **12.38 µs** / frame |
 | Streaming DSL parser | **0.19 µs** / action |
 
 ---
@@ -242,21 +245,38 @@ typing_interval_us = 250
 
 ```text
 crates/
-├── zeroframe-core       # Coordinates (NORM1000 / 28px-patch), 256×160 Luma FrameGate, WaitBudget, JSONL Trace
+├── zeroframe-core       # Coordinates (NORM1000 / 28px-patch), 256×160 Luma FrameGate, WaitBudget, JSONL Trace, HTML Timeline & JUnit XML
 ├── zeroframe-dsl        # Fault-tolerant SSE streaming action-line parser (desktop + game primitives)
-├── zeroframe-platform   # macOS ScreenCaptureKit + zero-suppression CGEvent; Windows ScanCode SendInput + DPI; MockPlatform
+├── zeroframe-platform   # macOS ScreenCaptureKit + zero-suppression CGEvent + AXUIElement; Windows WGC D3D11 + ScanCode SendInput + UIA; MockPlatform
 ├── zeroframe-providers  # 21+ providers: Subscription CLIs (Claude/Codex/Gemini), Ollama, CN & Global APIs
-├── zeroframe-engine     # Streaming turn executor, adaptive screen settling, crash/freeze anomaly detector
+├── zeroframe-engine     # Streaming turn executor, YAML QA suite runner, adaptive settling, crash/freeze anomaly detector
+├── zeroframe-realtime   # Native realtime multimodal WebSocket/WebRTC channel (OpenAI Realtime, Gemini Live, Doubao Seed-Realtime, Qwen-Omni-Realtime)
 ├── zeroframe-mcp        # MCP Server (stdio + Bearer Streamable HTTP, 11 tools)
-└── zeroframe-cli        # Single `zeroframe` binary (init, doctor, providers, windows, observe, act, exec, run, mcp, bench)
+└── zeroframe-cli        # Single `zeroframe` binary (init, doctor, providers, windows, observe, inspect, act, exec, suite, run, realtime, mcp, bench)
 ```
 
 See [docs/architecture.md](docs/architecture.md) for architecture diagrams and design details.
 
+### Run Multi-Case YAML QA Suites & Realtime Sessions
+
+```bash
+# Run a multi-case YAML black-box QA suite with HTML visual timeline & JUnit XML reports
+zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/qa --junit runs/junit.xml
+
+# Run a native low-latency realtime multimodal session
+zeroframe realtime "Complete tutorial combat and verify lobby returns" --provider qwen-realtime --window "MyGame"
+zeroframe realtime "Complete tutorial combat and verify lobby returns" --provider gemini-live --window "MyGame"
+zeroframe realtime "Complete tutorial combat and verify lobby returns" --provider doubao-realtime --window "MyGame"
+zeroframe realtime "Complete tutorial combat and verify lobby returns" --provider openai-realtime --window "MyGame"
+
+# On-demand Accessibility / UIAutomation inspection (0 ms overhead on regular game runs)
+zeroframe inspect --window "MyApp"
+```
+
 ## Platform Support
 
-- **macOS (Apple Silicon / Intel, macOS 14+)**: Native `ScreenCaptureKit` persistent hot stream + ImageIO JPEG + CoreGraphics zero-suppression HID input.
-- **Windows (Windows 10/11)**: `PerMonitorAwareV2`, hardware ScanCode `SendInput`, relative 3D mouse deltas, process liveness crash detection. *(Persistent Direct3D11 / `Windows.Graphics.Capture` GPU hot-stream upgrade is next on the roadmap for exclusive-fullscreen DX12/Vulkan titles.)*
+- **macOS (Apple Silicon / Intel, macOS 14+)**: Native `ScreenCaptureKit` persistent hot stream + ImageIO JPEG + CoreGraphics zero-suppression HID input + on-demand `AXUIElement` inspection.
+- **Windows (Windows 10/11)**: Persistent `Windows.Graphics.Capture` + Direct3D 11 staging readback (with `WDA_EXCLUDEFROMCAPTURE` and automatic GDI `BitBlt` fallback), `PerMonitorAwareV2` DPI, hardware ScanCode `SendInput`, relative 3D mouse deltas, process liveness crash detection, and on-demand `UIAutomation` inspection.
 
 ## License
 

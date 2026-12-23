@@ -8,39 +8,44 @@ ZeroFrame is designed around a single principle: **treat desktop and game contro
 flowchart LR
     subgraph Callers["Callers & Integrations"]
         MCP_AGENT["External AI Agents<br/>Claude Code / Codex / Cursor / Windsurf"]
-        CLI_USER["QA Engineers & CI<br/>zeroframe exec / run / bench"]
+        CLI_USER["QA Engineers & CI<br/>zeroframe exec / suite / run / realtime / bench"]
     end
 
     subgraph Core["ZeroFrame Single Binary (Rust)"]
         MCP["zeroframe-mcp<br/>stdio + Streamable HTTP"]
-        ENGINE["zeroframe-engine<br/>Streaming Loop · Adaptive Settling · WaitBudget<br/>Crash & Freeze Anomaly Detector"]
+        ENGINE["zeroframe-engine<br/>Streaming Loop · YAML QA Suite Runner<br/>Adaptive Settling · WaitBudget · Crash & Freeze Detector"]
+        REALTIME["zeroframe-realtime<br/>OpenAI Realtime · Gemini Live<br/>Doubao Seed-Realtime · Qwen-Omni-Realtime"]
         DSL["zeroframe-dsl<br/>Incremental Plain-Text Action Parser"]
         PROV["zeroframe-providers<br/>Subscription CLIs · Local Ollama · 21+ APIs"]
-        ZCORE["zeroframe-core<br/>NORM1000 / 28px Patch Mapping<br/>256×160 Luma FrameGate · JSONL Trace"]
+        ZCORE["zeroframe-core<br/>NORM1000 / 28px Patch Mapping<br/>256×160 Luma FrameGate · Trace · HTML & JUnit"]
     end
 
     subgraph OS["zeroframe-platform (Native OS Layer)"]
-        MAC["macOS<br/>Persistent ScreenCaptureKit (120Hz)<br/>ImageIO JPEG · Zero-Suppression CGEvent"]
-        WIN["Windows<br/>PerMonitorAwareV2 · Hardware ScanCode SendInput<br/>Relative 3D Mouse · Process Liveness"]
+        MAC["macOS<br/>Persistent ScreenCaptureKit (120Hz)<br/>ImageIO JPEG · Zero-Suppression CGEvent · On-Demand AX"]
+        WIN["Windows<br/>Persistent WGC + D3D11 Staging (+ GDI Fallback)<br/>WDA_EXCLUDEFROMCAPTURE · ScanCode SendInput · On-Demand UIA"]
         MOCK["MockPlatform<br/>Deterministic In-Memory Test Harness"]
     end
 
     MCP_AGENT -->|JSON-RPC 2.0| MCP
     CLI_USER --> ENGINE
+    CLI_USER --> REALTIME
     MCP --> ENGINE
     ENGINE --> PROV
     PROV -->|SSE / stream-json deltas| DSL
+    REALTIME -->|Persistent WebSocket / WebRTC| DSL
     DSL -->|Line-by-line Actions| ENGINE
     ENGINE --> ZCORE
+    REALTIME --> ZCORE
     ENGINE --> OS
+    REALTIME --> OS
 ```
 
 ## Key Latency & Game-Testing Design Choices
 
-1. **Persistent Hot Capture Stream**
+1. **Persistent Hot Capture Stream (macOS & Windows)**
    - Initializing a screen capture session per turn costs 150–400 ms on macOS and Windows.
-   - ZeroFrame keeps a native `SCStream` (`1/120s` interval, `queueDepth = 8`) alive in-process and retains the latest `CVPixelBufferRef` under an `os_unfair_lock`.
-   - Warm frame grabs compute the 256×160 BT.601 luma grid and hardware-encoded ImageIO JPEG directly from the pixel buffer (~2.35 ms p50 on Apple Silicon).
+   - **macOS**: Keeps a native `SCStream` (`1/120s` interval, `queueDepth = 8`) alive in-process and retains the latest `CVPixelBufferRef` under an `os_unfair_lock`. Warm frame grabs compute the 256×160 BT.601 luma grid and hardware-encoded ImageIO JPEG directly (~2.08 ms p50 on Apple Silicon).
+   - **Windows**: Keeps a persistent `Windows.Graphics.Capture` (`Direct3D11CaptureFramePool::CreateFreeThreaded` + `GraphicsCaptureSession`) alive in-process. `FrameArrived` drains to the latest frame and performs a zero-CPU-readback GPU-to-GPU copy into a persistent `DEFAULT` texture; `grab_frame()` copies into a reusable `STAGING` texture for single-pass BGRA→RGBA + 256×160 luma readback. DirectX/Vulkan/borderless games capture without GDI black frames, overlays can opt out via `WDA_EXCLUDEFROMCAPTURE`, and headless/CI sessions seamlessly fall back to GDI `BitBlt`.
 
 2. **Zero-Suppression & Hardware-ScanCode Input**
    - **macOS**: `CGWarpMouseCursorPosition` triggers a 250 ms local event suppression delay by default. ZeroFrame temporarily sets `CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0)` using Apple's public CoreGraphics API, restoring the original value on drop.

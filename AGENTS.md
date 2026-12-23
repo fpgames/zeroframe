@@ -14,26 +14,28 @@ Core goals:
 ## Architecture & Performance Invariants
 - **macOS Capture (`crates/zeroframe-platform/src/macos/sck_bridge.m`)**: keep `SCStream` persistent with `minimumFrameInterval = CMTimeMake(1, 120)` and `queueDepth = 8`. Warm frame grab + 256×160 Luma grid + ImageIO JPEG should stay `< 5 ms` p50.
 - **macOS Input (`crates/zeroframe-platform/src/macos/input.rs`)**: always set `CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0)` around `CGWarpMouseCursorPosition` (eliminates macOS's default 250 ms post-warp suppression delay), default `250 µs` typing interval, critically damped spring ease, and keep AX inspection strictly opt-in off the hot path.
-- **Windows Platform (`crates/zeroframe-platform/src/windows/mod.rs`)**: keep `PerMonitorAwareV2`, `KEYEVENTF_SCANCODE` for DirectInput/Unity/Unreal games, relative `MOUSEEVENTF_MOVE` for 3D camera, and `dwExtraInfo` event tag.
+- **Windows Platform (`crates/zeroframe-platform/src/windows/`)**: keep persistent `Windows.Graphics.Capture` (`wgc.rs`, `Direct3D11CaptureFramePool::CreateFreeThreaded` + D3D11 staging readback + `WDA_EXCLUDEFROMCAPTURE` + automatic GDI `BitBlt` fallback), `PerMonitorAwareV2`, `KEYEVENTF_SCANCODE` for DirectInput/Unity/Unreal games, relative `MOUSEEVENTF_MOVE` for 3D camera, `dwExtraInfo` event tag, and opt-in `UIAutomation` (`uia.rs`) strictly off the hot path.
 - **Vision Coordinate Accuracy**: align downscaled images to 28 px patches (`<= 1568` patches, `<= 1568` px long edge); disable chain-of-thought (`enable_thinking: false`) for Qwen3-VL / Bailian.
-- **Streaming Execution**: parse plain-text action lines incrementally during SSE generation and deduct request RTT via `WaitBudget`.
+- **Streaming Execution & Realtime Channels**: parse plain-text action lines incrementally during SSE or WebSocket (`zeroframe-realtime`) generation and deduct request RTT via `WaitBudget`.
 - **Clean-Room Hygiene**: 100% original `MIT OR Apache-2.0` code using documented public OS and vendor APIs only. Never copy code from non-commercial or copyleft repositories.
 
 ## Verification Commands
 ```bash
-# Unit + integration tests (MockPlatform, works on any OS)
+# Unit + integration tests (MockPlatform + loopback realtime WebSocket, works on any OS)
 cargo test --workspace
 
 # Cross-check Windows platform crate from macOS
-cargo check --target x86_64-pc-windows-msvc -p zeroframe-core -p zeroframe-dsl -p zeroframe-platform
+cargo check --target x86_64-pc-windows-msvc --tests -p zeroframe-core -p zeroframe-dsl -p zeroframe-platform
 
-# Release binary + live diagnostics & micro-benchmarks
+# Release binary + live diagnostics, micro-benchmarks & YAML suite smoke test
 cargo build --release -p zeroframe-cli
 ./target/release/zeroframe doctor
 ./target/release/zeroframe bench
+./target/release/zeroframe --mock suite examples/game-qa-suite.yaml --trace-dir /tmp/zf-smoke
 ```
 
-## Roadmap
-- **Phase 3A — Windows GPU Hot Stream**: Add persistent `Windows.Graphics.Capture` (`Direct3D11CaptureFramePool` + D3D11 staging readback + `WDA_EXCLUDEFROMCAPTURE`) so DirectX/Vulkan/borderless games capture at `< 5 ms` warm without GDI black frames.
-- **Phase 3B — Native WebRTC & Realtime Streams**: Add optional `zeroframe-realtime` crate for native realtime multimodal endpoints (OpenAI Realtime, Gemini Live, Doubao Realtime, Qwen Omni Realtime).
-- **Phase 3C — Game QA Test Suites & CI Reporting**: Multi-case YAML test suite runner, visual assertion verifier, HTML visual timeline report, and JUnit XML export for CI.
+## Completed Milestones
+- **Phase 3A — Windows GPU Hot Stream**: Persistent `Windows.Graphics.Capture` (`Direct3D11CaptureFramePool::CreateFreeThreaded` + D3D11 staging readback + `WDA_EXCLUDEFROMCAPTURE` + GDI fallback).
+- **Phase 3B — Game QA Test Suites, Visual Reports & On-Demand Inspection**: Multi-case YAML suite runner (`zeroframe suite`), standalone HTML visual timeline reports, JUnit XML export, and opt-in macOS `AXUIElement` / Windows `UIAutomation` `inspect_ui`.
+- **Phase 3C — Native Realtime Channels**: `zeroframe-realtime` crate for OpenAI Realtime, Gemini Live, Doubao Seed-Realtime, and Qwen-Omni-Realtime sharing ZeroFrame's hot frame stream and streaming DSL executor.
+- **Phase 3D — Release Automation**: `.github/workflows/release.yml` building & publishing macOS arm64 (`.tar.gz`) and Windows x64 (`.zip`) single binaries with SHA256 checksums.
