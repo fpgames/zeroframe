@@ -13,7 +13,7 @@ use zeroframe_core::{
 use zeroframe_dsl::{StreamingActionParser, parse_script};
 use zeroframe_engine::{
     AgentRunner, ExecutionContext, RunOptions, SuiteRunOptions, SuiteRunner, TestSuiteSpec,
-    execute_batch,
+    ensure_target_focused, execute_batch,
 };
 use zeroframe_mcp::{McpState, serve_http, serve_stdio};
 use zeroframe_platform::{DesktopPlatform, mock::MockPlatform, native_platform};
@@ -350,12 +350,14 @@ async fn main() -> Result<()> {
             let frame = platform
                 .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
                 .await?;
+            let mode = if dry_run {
+                ExecutionMode::DryRun
+            } else {
+                cfg.mode
+            };
+            ensure_target_focused(&platform, &frame, mode).await;
             let ctx = ExecutionContext {
-                mode: if dry_run {
-                    ExecutionMode::DryRun
-                } else {
-                    cfg.mode
-                },
+                mode,
                 coord_space: coord.into(),
                 cursor_speed: cfg.cursor_speed,
                 typing_interval_us: cfg.typing_interval_us,
@@ -387,12 +389,14 @@ async fn main() -> Result<()> {
             let frame = platform
                 .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
                 .await?;
+            let mode = if dry_run {
+                ExecutionMode::DryRun
+            } else {
+                cfg.mode
+            };
+            ensure_target_focused(&platform, &frame, mode).await;
             let ctx = ExecutionContext {
-                mode: if dry_run {
-                    ExecutionMode::DryRun
-                } else {
-                    cfg.mode
-                },
+                mode,
                 coord_space: coord.into(),
                 cursor_speed: cfg.cursor_speed,
                 typing_interval_us: cfg.typing_interval_us,

@@ -157,9 +157,8 @@ pub fn cursor_position() -> Result<Point> {
     }
 }
 
-pub fn move_mouse(to: Point, speed: CursorSpeed) -> Result<()> {
+fn move_mouse_with_source(src: &ZeroSuppressionSource, to: Point, speed: CursorSpeed) {
     let from = cursor_position().unwrap_or(to);
-    let src = ZeroSuppressionSource::new()?;
     let path = plan_cursor_path(from, to, speed);
     for (pt, dt) in path {
         src.warp(pt);
@@ -168,6 +167,11 @@ pub fn move_mouse(to: Point, speed: CursorSpeed) -> Result<()> {
             thread::sleep(dt);
         }
     }
+}
+
+pub fn move_mouse(to: Point, speed: CursorSpeed) -> Result<()> {
+    let src = ZeroSuppressionSource::new()?;
+    move_mouse_with_source(&src, to, speed);
     Ok(())
 }
 
@@ -189,6 +193,7 @@ pub fn move_mouse_relative(dx: f64, dy: f64, steps: u16) -> Result<()> {
         acc_y -= iy as f64;
         cur.x += ix as f64;
         cur.y += iy as f64;
+        src.warp(cur);
         unsafe {
             let ev = CGEventCreateMouseEvent(
                 src.src,
@@ -212,8 +217,8 @@ pub fn move_mouse_relative(dx: f64, dy: f64, steps: u16) -> Result<()> {
 }
 
 pub fn click(at: Point, button: MouseButton, count: u8, speed: CursorSpeed) -> Result<()> {
-    move_mouse(at, speed)?;
     let src = ZeroSuppressionSource::new()?;
+    move_mouse_with_source(&src, at, speed);
     let (down_ty, up_ty, btn) = match button {
         MouseButton::Left => (
             K_CG_EVENT_LEFT_MOUSE_DOWN,
@@ -244,8 +249,8 @@ pub fn click(at: Point, button: MouseButton, count: u8, speed: CursorSpeed) -> R
 }
 
 pub fn drag(from: Point, to: Point, duration_ms: u64, speed: CursorSpeed) -> Result<()> {
-    move_mouse(from, speed)?;
     let src = ZeroSuppressionSource::new()?;
+    move_mouse_with_source(&src, from, speed);
     src.post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, from, K_CG_MOUSE_BUTTON_LEFT, 1);
     let steps = ((duration_ms / 8) as usize).clamp(4, 120);
     let dt = Duration::from_millis((duration_ms / steps as u64).max(4));
@@ -261,10 +266,10 @@ pub fn drag(from: Point, to: Point, duration_ms: u64, speed: CursorSpeed) -> Res
 }
 
 pub fn scroll(dx: i32, dy: i32, at: Option<Point>) -> Result<()> {
-    if let Some(p) = at {
-        move_mouse(p, CursorSpeed::Fast)?;
-    }
     let src = ZeroSuppressionSource::new()?;
+    if let Some(p) = at {
+        move_mouse_with_source(&src, p, CursorSpeed::Fast);
+    }
     unsafe {
         let ev = CGEventCreateScrollWheelEvent2(
             src.src,
@@ -332,16 +337,27 @@ pub fn press_keys(keys: &[String], hold_ms: u64) -> Result<()> {
     }
     let src = ZeroSuppressionSource::new()?;
     let mut flags = 0u64;
-    let mut codes = Vec::with_capacity(keys.len());
+    let mut mod_codes = Vec::new();
+    let mut main_codes = Vec::new();
     for k in keys {
         let kl = k.to_ascii_lowercase();
-        flags |= modifier_flag(&kl);
+        let flag = modifier_flag(&kl);
         let code = mac_keycode(&kl)
             .ok_or_else(|| PlatformError::InputFailed(format!("unknown key `{k}`")))?;
-        codes.push(code);
+        if flag != 0 {
+            flags |= flag;
+            mod_codes.push(code);
+        } else {
+            main_codes.push(code);
+        }
     }
+    // Always press modifiers first, then regular keys; release in reverse order so chords
+    // like `hold w+shift 1500` or `press ctrl+shift+r` consistently register modifiers.
+    let mut ordered = Vec::with_capacity(mod_codes.len() + main_codes.len());
+    ordered.extend(mod_codes);
+    ordered.extend(main_codes);
 
-    for &code in &codes {
+    for &code in &ordered {
         unsafe {
             let ev = CGEventCreateKeyboardEvent(src.src, code, true);
             if !ev.is_null() {
@@ -358,7 +374,7 @@ pub fn press_keys(keys: &[String], hold_ms: u64) -> Result<()> {
     let hold = Duration::from_millis(hold_ms.max(12));
     thread::sleep(hold);
 
-    for &code in codes.iter().rev() {
+    for &code in ordered.iter().rev() {
         unsafe {
             let ev = CGEventCreateKeyboardEvent(src.src, code, false);
             if !ev.is_null() {

@@ -13,7 +13,9 @@ use zeroframe_providers::{VisionProvider, VisionRequest};
 use futures_util::StreamExt;
 use uuid::Uuid;
 
-use crate::executor::{ExecutionContext, execute_action, wait_for_screen_stable};
+use crate::executor::{
+    ExecutionContext, ensure_target_focused, execute_action, wait_for_screen_stable,
+};
 use crate::prompt::{build_system_prompt, build_user_prompt};
 
 #[derive(Debug, Clone)]
@@ -126,16 +128,18 @@ impl AgentRunner {
                     .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
                     .await?,
             };
+            if step == 1 {
+                ensure_target_focused(&self.platform, &frame, opts.mode).await;
+            }
             let capture_ms = cap_start.elapsed().as_millis() as u64;
 
             if bound_pid.is_none()
                 && let Some(ref win) = frame.window
             {
                 bound_pid = Some(win.pid);
-                let _ = self.platform.focus_window(win.window_id, win.pid).await;
             }
 
-            if frame.dirty_rect.is_none() && step > 1 {
+            if !frame.dirty_rect.is_some_and(|d| d.changed_cells > 32) && step > 1 {
                 unchanged_streak += 1;
                 if unchanged_streak >= opts.freeze_threshold_steps {
                     let msg = format!(

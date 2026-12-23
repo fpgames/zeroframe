@@ -23,7 +23,8 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::parse_script;
 use zeroframe_engine::{
-    AgentRunner, ExecutionContext, RunOptions, execute_batch,
+    AgentRunner, ExecutionContext, RunOptions, SuiteRunOptions, SuiteRunner, TestSuiteSpec,
+    ensure_target_focused, execute_batch,
     executor::{wait_for_screen_change, wait_for_screen_stable},
 };
 use zeroframe_platform::DesktopPlatform;
@@ -46,6 +47,7 @@ pub struct McpState {
 pub struct SessionState {
     pub mode: ExecutionMode,
     pub target: CaptureTarget,
+    pub last_target: Option<CaptureTarget>,
     pub last_mapping: Option<zeroframe_core::CaptureMapping>,
     pub trace_dir: Option<PathBuf>,
     pub tasks: HashMap<String, TaskRecord>,
@@ -70,6 +72,7 @@ impl McpState {
             inner: Arc::new(Mutex::new(SessionState {
                 mode,
                 target: CaptureTarget::PrimaryDisplay,
+                last_target: None,
                 last_mapping: None,
                 trace_dir,
                 tasks: HashMap::new(),
@@ -193,6 +196,21 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "desktop_suite",
+            "description": "Run a multi-case YAML black-box QA test suite and generate standalone HTML visual timeline + CI JUnit XML reports.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["suite_path"],
+                "properties": {
+                    "suite_path": { "type": "string", "description": "Path to a ZeroFrame YAML test suite file." },
+                    "window_title": { "type": "string", "description": "Optional target window title override." },
+                    "trace_dir": { "type": "string", "description": "Optional output directory for trace, suite-report.html, and junit.xml." },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "fail_fast": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
             "name": "desktop_stop",
             "description": "Emergency kill-switch: immediately stop any active action batch or autonomous test task.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -298,7 +316,11 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .await
                 .map_err(|e| e.to_string())?;
             let capture_ms = started.elapsed().as_millis() as u64;
-            state.inner.lock().await.last_mapping = Some(frame.mapping);
+            {
+                let mut st = state.inner.lock().await;
+                st.last_target = Some(target.clone());
+                st.last_mapping = Some(frame.mapping);
+            }
 
             let ui = if inspect {
                 state.platform.inspect_ui(&target, None).await.ok()
@@ -341,24 +363,26 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             let target = target_from_args(&args, &state.inner).await;
 
             // Ensure we have up-to-date mapping for the target window/display.
-            let mapping = {
+            let (mode, cached_mapping) = {
                 let st = state.inner.lock().await;
-                st.last_mapping
+                let matched = st.last_target.as_ref() == Some(&target);
+                (st.mode, if matched { st.last_mapping } else { None })
             };
-            let mapping = match mapping {
-                Some(m) if args.get("window_title").is_none() => m,
-                _ => {
+            let mapping = match cached_mapping {
+                Some(m) => m,
+                None => {
                     let f = state
                         .platform
                         .capture(&target, state.config.max_image_width, state.config.jpeg_quality)
                         .await
                         .map_err(|e| e.to_string())?;
-                    state.inner.lock().await.last_mapping = Some(f.mapping);
+                    ensure_target_focused(&state.platform, &f, mode).await;
+                    let mut st = state.inner.lock().await;
+                    st.last_target = Some(target.clone());
+                    st.last_mapping = Some(f.mapping);
                     f.mapping
                 }
             };
-
-            let mode = state.inner.lock().await.mode;
             let ctx = ExecutionContext {
                 mode,
                 coord_space,
@@ -526,10 +550,12 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 } else {
                     CaptureTarget::WindowTitle(title.to_string())
                 };
+                st.last_target = None;
                 st.last_mapping = None;
             }
             if let Some(wid) = args.get("window_id").and_then(Value::as_u64) {
                 st.target = CaptureTarget::WindowId(wid);
+                st.last_target = None;
                 st.last_mapping = None;
             }
             if let Some(dir) = args.get("trace_dir").and_then(Value::as_str) {
@@ -643,6 +669,64 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
+        }
+        "desktop_suite" => {
+            let suite_path = args
+                .get("suite_path")
+                .and_then(Value::as_str)
+                .ok_or("missing `suite_path`")?;
+            let path = PathBuf::from(suite_path);
+            let spec = TestSuiteSpec::from_file(&path).map_err(|e| e.to_string())?;
+            let base_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let window_override = args
+                .get("window_title")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let dry_run = args
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let fail_fast = args
+                .get("fail_fast")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let trace_dir = args
+                .get("trace_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .or_else(|| state.config.trace_dir.as_ref().map(PathBuf::from))
+                .or_else(|| Some(PathBuf::from("runs")));
+
+            let mode_override = if dry_run {
+                Some(ExecutionMode::DryRun)
+            } else {
+                Some(state.inner.lock().await.mode)
+            };
+            state.stop_flag.store(false, Ordering::Relaxed);
+            let runner = SuiteRunner::new(state.platform.clone());
+            let report = runner
+                .run(
+                    &spec,
+                    base_dir,
+                    SuiteRunOptions {
+                        window_override,
+                        model_override: None,
+                        mode_override,
+                        fail_fast_override: fail_fast,
+                        output_dir: trace_dir,
+                        html_path: None,
+                        junit_path: None,
+                        config: state.config.clone(),
+                        provider_override: None,
+                    },
+                    state.stop_flag.clone(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(serde_json::to_string_pretty(&report).unwrap()))
         }
         "desktop_stop" => {
             state.stop_flag.store(true, Ordering::Relaxed);

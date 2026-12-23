@@ -26,7 +26,7 @@ use zeroframe_dsl::{Action, parse_script};
 use zeroframe_platform::DesktopPlatform;
 use zeroframe_providers::{VisionProvider, ZeroFrameConfig, build_provider};
 
-use crate::executor::{ExecutionContext, execute_action};
+use crate::executor::{ExecutionContext, ensure_target_focused, execute_action};
 use crate::runner::{AgentRunner, RunOptions};
 
 fn default_true() -> bool {
@@ -483,6 +483,7 @@ impl SuiteRunner {
             .platform
             .capture(target, spec.max_image_width, spec.jpeg_quality)
             .await?;
+        ensure_target_focused(&self.platform, &baseline, mode).await;
         let bound_pid = baseline.window.as_ref().map(|w| w.pid);
         let mut last_luma = baseline.luma.clone();
 
@@ -629,7 +630,9 @@ impl SuiteRunner {
                     {
                         let delta = last_luma.diff(&frame.luma, frame.width, frame.height, 6, 3);
                         last_luma = frame.luma.clone();
-                        if delta.is_some() {
+                        // Ignore cursor-only footprint (~10-28 cells when OS cursor moves over a frozen canvas).
+                        let meaningful_change = delta.is_some_and(|d| d.changed_cells > 32);
+                        if meaningful_change {
                             saw_change = true;
                             unchanged_streak = 0;
                         } else {

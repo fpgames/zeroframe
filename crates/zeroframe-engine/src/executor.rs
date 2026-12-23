@@ -44,6 +44,24 @@ pub struct BatchOutcome {
     pub checkpoints: Vec<String>,
 }
 
+/// Ensure a resolved target window is brought to the foreground before HID input injection.
+/// No-op in DryRun/Guide/Background modes or when the target window is already focused (0 ms overhead).
+pub async fn ensure_target_focused(
+    platform: &Arc<dyn DesktopPlatform>,
+    frame: &CapturedFrame,
+    mode: ExecutionMode,
+) {
+    if mode != ExecutionMode::Foreground {
+        return;
+    }
+    if let Some(ref win) = frame.window
+        && !win.is_focused
+        && platform.focus_window(win.window_id, win.pid).await.is_ok()
+    {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
 pub async fn execute_batch(
     platform: &Arc<dyn DesktopPlatform>,
     ctx: &ExecutionContext,

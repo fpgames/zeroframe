@@ -536,12 +536,20 @@ impl DesktopPlatform for WindowsPlatform {
     }
 
     async fn press_keys(&self, keys: &[String], hold_ms: u64) -> Result<()> {
-        let mut vks = Vec::with_capacity(keys.len());
+        let mut mod_vks = Vec::new();
+        let mut main_vks = Vec::new();
         for k in keys {
             let vk = win_vk(k)
                 .ok_or_else(|| PlatformError::InputFailed(format!("unknown key `{k}`")))?;
-            vks.push(vk);
+            if matches!(vk, 0xA0..=0xA5 | 0x5B | 0x5C) {
+                mod_vks.push(vk);
+            } else {
+                main_vks.push(vk);
+            }
         }
+        let mut vks = Vec::with_capacity(mod_vks.len() + main_vks.len());
+        vks.extend(mod_vks);
+        vks.extend(main_vks);
         tokio::task::spawn_blocking(move || {
             let downs: Vec<INPUT> = vks.iter().map(|&vk| make_scancode_key(vk, false)).collect();
             unsafe { SendInput(&downs, size_of::<INPUT>() as i32) };

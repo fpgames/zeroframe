@@ -12,6 +12,7 @@ pub use protocol::{
 pub use session::{RealtimeAgentRunner, RealtimeRunOptions};
 pub use transport::{
     RealtimeTransport, WebRtcEphemeralSession, WebSocketTransport, create_webrtc_ephemeral_session,
+    exchange_webrtc_sdp,
 };
 
 #[derive(Debug, Error)]

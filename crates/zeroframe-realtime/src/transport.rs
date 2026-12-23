@@ -151,3 +151,39 @@ pub async fn create_webrtc_ephemeral_session(
         model: model.to_string(),
     })
 }
+
+/// Exchange an SDP offer for a remote SDP answer with a Realtime WebRTC endpoint
+/// (for example `https://api.openai.com/v1/realtime?model=...`) using an ephemeral client secret.
+pub async fn exchange_webrtc_sdp(
+    realtime_http_url: &str,
+    ephemeral_secret: &str,
+    model: &str,
+    sdp_offer: &str,
+) -> Result<String> {
+    let url = if model.is_empty() || realtime_http_url.contains("model=") {
+        realtime_http_url.to_string()
+    } else {
+        let sep = if realtime_http_url.contains('?') { '&' } else { '?' };
+        format!("{realtime_http_url}{sep}model={model}")
+    };
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {ephemeral_secret}"))
+        .header("Content-Type", "application/sdp")
+        .body(sdp_offer.to_string())
+        .send()
+        .await
+        .map_err(|e| RealtimeError::Transport(format!("WebRTC SDP exchange HTTP failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(RealtimeError::Protocol(format!(
+            "WebRTC SDP exchange returned HTTP {status}: {body}"
+        )));
+    }
+    resp.text()
+        .await
+        .map_err(|e| RealtimeError::Protocol(format!("failed reading SDP answer: {e}")))
+}

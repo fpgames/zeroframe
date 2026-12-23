@@ -143,3 +143,42 @@ async fn realtime_ws_loop_executes_streaming_dsl_across_all_vendor_codecs() {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+#[tokio::test]
+async fn realtime_ws_loop_detects_game_process_crash_between_turns() {
+    let ws_url = spawn_mock_realtime_server(RealtimeProviderKind::OpenAiRealtime).await;
+    let platform = Arc::new(MockPlatform::new());
+    let killer = platform.clone();
+
+    // Simulate the game crashing after turn 1 actions begin.
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        killer.set_alive(false);
+    });
+
+    let runner = RealtimeAgentRunner::new(platform);
+    let report = runner
+        .run_ws(
+            RealtimeRunOptions {
+                provider: RealtimeProviderKind::OpenAiRealtime,
+                ws_url: Some(ws_url),
+                api_key: Some("test-key".into()),
+                task: "Crash detection realtime test".into(),
+                target: CaptureTarget::WindowTitle("DemoGame".into()),
+                max_turns: 4,
+                settle_timeout_ms: 150,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("realtime crash run");
+
+    assert!(!report.passed);
+    assert!(
+        report
+            .anomalies
+            .iter()
+            .any(|a| a.contains("exited unexpectedly"))
+    );
+}

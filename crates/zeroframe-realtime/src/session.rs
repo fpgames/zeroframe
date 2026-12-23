@@ -16,8 +16,8 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_engine::{
-    ExecutionContext, build_system_prompt, build_user_prompt, execute_action,
-    executor::wait_for_screen_stable,
+    ExecutionContext, build_system_prompt, build_user_prompt, ensure_target_focused,
+    execute_action, executor::wait_for_screen_stable,
 };
 use zeroframe_platform::DesktopPlatform;
 
@@ -205,6 +205,9 @@ impl RealtimeAgentRunner {
                     .await
                     .map_err(|e| RealtimeError::Platform(e.to_string()))?,
             };
+            if step == 1 {
+                ensure_target_focused(&self.platform, &frame, opts.mode).await;
+            }
             let capture_ms = cap_t0.elapsed().as_millis() as u64;
 
             if bound_pid.is_none()
@@ -214,7 +217,7 @@ impl RealtimeAgentRunner {
             }
 
             if step > 1 {
-                if frame.dirty_rect.is_none() {
+                if !frame.dirty_rect.is_some_and(|d| d.changed_cells > 32) {
                     unchanged_streak += 1;
                 } else {
                     unchanged_streak = 0;

@@ -360,6 +360,21 @@ static int start_or_reuse_stream(uint32_t targetKind, uint64_t targetId, uint32_
         targetRect = matched.frame;
     }
 
+    // Resolve backing scale factor from the actual display containing targetRect (supports mixed-DPI setups).
+    CGPoint centerPt = CGPointMake(CGRectGetMidX(targetRect), CGRectGetMidY(targetRect));
+    CGDirectDisplayID hitDisplays[4];
+    uint32_t hitCount = 0;
+    if (CGGetDisplaysWithPoint(centerPt, 4, hitDisplays, &hitCount) == kCGErrorSuccess && hitCount > 0) {
+        CGRect dBounds = CGDisplayBounds(hitDisplays[0]);
+        size_t pxW = CGDisplayPixelsWide(hitDisplays[0]);
+        if (dBounds.size.width > 0.0 && pxW > 0) {
+            double computed = (double)pxW / dBounds.size.width;
+            if (computed >= 1.0) {
+                scaleFactor = computed;
+            }
+        }
+    }
+
     uint32_t srcW = (uint32_t)llround(targetRect.size.width * scaleFactor);
     uint32_t srcH = (uint32_t)llround(targetRect.size.height * scaleFactor);
     uint32_t outW = 0, outH = 0;

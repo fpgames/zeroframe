@@ -11,7 +11,7 @@
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-informational.svg)](#平台支持)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#1-作为-mcp-工具接入任意-ai-agent完全不需要-api-key)
 
-**[English](README.md)** · 简体中文 · [架构文档](docs/architecture.md) · [贡献指南](CONTRIBUTING.md)
+**[English](README.md)** · 简体中文 · [架构文档](docs/architecture.md) · **[横向对比（vs Computer Use / Skydive）](docs/comparison.md)** · [贡献指南](CONTRIBUTING.md)
 
 </div>
 
@@ -39,16 +39,17 @@ ZeroFrame 从操作系统底层重新设计整条「看屏 → 决策 → 操控
 
 ---
 
-## 本机实测延迟数据
+## 本机实测延迟与横向对比
 
-可随时运行 `zeroframe bench` 在你自己的机器上复测。以下为 Apple Silicon macOS（Release 5.9 MB 单二进制）实测结果：
+可随时运行 `zeroframe bench` 复测。以下为 Apple Silicon macOS（Release 5.9 MB 单二进制）实测结果，完整对比（含同机 `cua-driver 0.73.7` Computer Use 与 OpenAI Skydive 分析）见 [docs/comparison.md](docs/comparison.md)：
 
 | 指标 | 实测耗时 |
 |---|---:|
-| ScreenCaptureKit 热流取帧（1252×938 JPEG + 256×160 亮度网格） | **2.08 ms** (p50) / **2.42 ms** (p95) |
-| 首帧冷启动（初始化 `SCStream`） | 136 ms |
-| 256×160 Luma 脏区变化比对 | **12.38 µs** / 帧 |
-| 流式 DSL 动作行解析 | **0.19 µs** / 条 |
+| 原生纯画布游戏窗口（1000×600）热流 MCP `desktop_observe` | **1.45 ms** (p50) / **3.35 ms** (p95)（较单次 CUA PNG+AX 快 **51×**） |
+| 全屏 ScreenCaptureKit 热流取帧（1252×938 JPEG + 256×160 亮度网格） | **2.24 ms** (p50) / **2.59 ms** (p95) |
+| 同机 Safari 窗口（1324×940）热流 MCP `desktop_observe` | **3.36 ms** (p50)（同窗口 `cua-driver` 为 73.88 ms，快 **22×**） |
+| 256×160 Luma 脏区变化比对 | **12.40 µs** / 帧 |
+| 流式 DSL 动作行解析 | **0.20 µs** / 条 |
 
 ---
 

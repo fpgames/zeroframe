@@ -11,7 +11,7 @@
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-informational.svg)](#platform-support)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#1-use-as-an-mcp-tool-for-any-ai-agent-zero-api-key)
 
-English · **[简体中文](README.zh-CN.md)** · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
+English · **[简体中文](README.zh-CN.md)** · [Architecture](docs/architecture.md) · **[Comparison (vs Computer Use & Skydive)](docs/comparison.md)** · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -41,14 +41,15 @@ ZeroFrame solves this from the OS layer up:
 
 ## Measured Local Micro-Benchmarks
 
-Run `zeroframe bench` on your own machine to verify live numbers. Measured on Apple Silicon macOS (release build, 5.9 MB single binary):
+Run `zeroframe bench` on your own machine to verify live numbers. Measured on Apple Silicon macOS (release build, 5.9 MB single binary) — see [docs/comparison.md](docs/comparison.md) for the full same-machine comparison against Computer Use (`cua-driver 0.73.7`) and OpenAI Skydive:
 
 | Operation | Measured Latency |
 |---|---:|
-| Warm ScreenCaptureKit frame grab (1252×938 JPEG + 256×160 luma) | **2.08 ms** p50 / **2.42 ms** p95 |
-| Cold first frame (initializing `SCStream`) | 136 ms |
-| 256×160 luma dirty-rect diff | **12.38 µs** / frame |
-| Streaming DSL parser | **0.19 µs** / action |
+| Pure-Canvas game window (`1000×600`) warm MCP `desktop_observe` | **1.45 ms** p50 / **3.35 ms** p95 (**51×** faster than per-call CUA PNG+AX) |
+| Full display ScreenCaptureKit warm grab (`1252×938` JPEG + 256×160 luma) | **2.24 ms** p50 / **2.59 ms** p95 |
+| Live Safari window (`1324×940`) warm MCP `desktop_observe` | **3.36 ms** p50 (**22×** faster than `cua-driver` 73.88 ms on the same window) |
+| 256×160 luma dirty-rect diff | **12.40 µs** / frame |
+| Streaming DSL parser | **0.20 µs** / action |
 
 ---
 
@@ -251,7 +252,7 @@ crates/
 ├── zeroframe-providers  # 21+ providers: Subscription CLIs (Claude/Codex/Gemini), Ollama, CN & Global APIs
 ├── zeroframe-engine     # Streaming turn executor, YAML QA suite runner, adaptive settling, crash/freeze anomaly detector
 ├── zeroframe-realtime   # Native realtime multimodal WebSocket/WebRTC channel (OpenAI Realtime, Gemini Live, Doubao Seed-Realtime, Qwen-Omni-Realtime)
-├── zeroframe-mcp        # MCP Server (stdio + Bearer Streamable HTTP, 11 tools)
+├── zeroframe-mcp        # MCP Server (stdio + Bearer Streamable HTTP, 12 tools incl. desktop_suite)
 └── zeroframe-cli        # Single `zeroframe` binary (init, doctor, providers, windows, observe, inspect, act, exec, suite, run, realtime, mcp, bench)
 ```
 
