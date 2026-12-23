@@ -1,0 +1,29 @@
+pub mod protocol;
+pub mod session;
+pub mod transport;
+
+use thiserror::Error;
+
+pub use protocol::{
+    RealtimeProviderKind, RealtimeProviderSpec, RealtimeServerEvent, build_ws_endpoint,
+    decode_server_message, encode_frame_and_turn, encode_session_setup, find_realtime_spec,
+    list_realtime_specs,
+};
+pub use session::{RealtimeAgentRunner, RealtimeRunOptions};
+pub use transport::{
+    RealtimeTransport, WebRtcEphemeralSession, WebSocketTransport, create_webrtc_ephemeral_session,
+};
+
+#[derive(Debug, Error)]
+pub enum RealtimeError {
+    #[error("missing API credentials for `{provider}` (set env var `{env_key}`)")]
+    MissingCredentials { provider: String, env_key: String },
+    #[error("realtime transport error: {0}")]
+    Transport(String),
+    #[error("realtime protocol error: {0}")]
+    Protocol(String),
+    #[error("platform error: {0}")]
+    Platform(String),
+}
+
+pub type Result<T> = std::result::Result<T, RealtimeError>;

@@ -1,0 +1,28 @@
+[package]
+name = "zeroframe-realtime"
+description = "Low-latency native realtime multimodal channel (OpenAI Realtime, Gemini Live, Doubao Seed-Realtime, Qwen-Omni-Realtime) sharing ZeroFrame's hot frame stream and streaming DSL executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroframe-core.workspace = true
+zeroframe-dsl.workspace = true
+zeroframe-engine.workspace = true
+zeroframe-platform.workspace = true
+zeroframe-providers.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }

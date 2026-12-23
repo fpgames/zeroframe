@@ -6,6 +6,7 @@ members = [
     "crates/zeroframe-platform",
     "crates/zeroframe-providers",
     "crates/zeroframe-engine",
+    "crates/zeroframe-realtime",
     "crates/zeroframe-mcp",
     "crates/zeroframe-cli",
 ]
@@ -39,6 +40,7 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -49,6 +51,7 @@ zeroframe-dsl = { path = "crates/zeroframe-dsl" }
 zeroframe-platform = { path = "crates/zeroframe-platform" }
 zeroframe-providers = { path = "crates/zeroframe-providers" }
 zeroframe-engine = { path = "crates/zeroframe-engine" }
+zeroframe-realtime = { path = "crates/zeroframe-realtime" }
 zeroframe-mcp = { path = "crates/zeroframe-mcp" }
 
 [profile.release]

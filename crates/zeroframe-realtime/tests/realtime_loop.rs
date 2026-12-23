@@ -1,0 +1,145 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+use zeroframe_core::CaptureTarget;
+use zeroframe_platform::mock::MockPlatform;
+use zeroframe_realtime::{
+    RealtimeAgentRunner, RealtimeProviderKind, RealtimeRunOptions,
+};
+
+async fn spawn_mock_realtime_server(kind: RealtimeProviderKind) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        // Expect setup message first
+        let setup_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let setup_json: Value = serde_json::from_str(&setup_raw).unwrap();
+        match kind {
+            RealtimeProviderKind::GeminiLive => {
+                assert!(setup_json.get("setup").is_some());
+                ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                assert_eq!(setup_json["type"], "session.update");
+                ws.send(Message::Text(
+                    json!({ "type": "session.updated" }).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+
+        // Handle turns until client disconnects
+        let mut turn = 0u32;
+        while let Some(Ok(msg)) = ws.next().await {
+            if !msg.is_text() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+            let is_trigger = match kind {
+                RealtimeProviderKind::GeminiLive => v.get("clientContent").is_some(),
+                _ => v.get("type").and_then(Value::as_str) == Some("response.create"),
+            };
+            if !is_trigger {
+                continue;
+            }
+            turn += 1;
+            let deltas: Vec<&str> = if turn == 1 {
+                vec!["click 500 ", "620\nhold w+shift 20\ncheckpoint \"rt_step1\"\n"]
+            } else {
+                vec!["aim 100 -10 2\ndone \"Realtime QA passed\"\n"]
+            };
+            for d in deltas {
+                let payload = match kind {
+                    RealtimeProviderKind::GeminiLive => json!({
+                        "serverContent": {
+                            "modelTurn": { "parts": [{ "text": d }] }
+                        }
+                    }),
+                    RealtimeProviderKind::QwenOmniRealtime => json!({
+                        "type": "response.audio_transcript.delta",
+                        "delta": d
+                    }),
+                    _ => json!({
+                        "type": "response.text.delta",
+                        "delta": d
+                    }),
+                };
+                ws.send(Message::Text(payload.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            let done_payload = match kind {
+                RealtimeProviderKind::GeminiLive => json!({
+                    "serverContent": { "turnComplete": true }
+                }),
+                _ => json!({ "type": "response.done" }),
+            };
+            ws.send(Message::Text(done_payload.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+
+    format!("ws://{addr}/v1/realtime")
+}
+
+#[tokio::test]
+async fn realtime_ws_loop_executes_streaming_dsl_across_all_vendor_codecs() {
+    for kind in [
+        RealtimeProviderKind::OpenAiRealtime,
+        RealtimeProviderKind::GeminiLive,
+        RealtimeProviderKind::DoubaoRealtime,
+        RealtimeProviderKind::QwenOmniRealtime,
+    ] {
+        let ws_url = spawn_mock_realtime_server(kind).await;
+        let platform = Arc::new(MockPlatform::new());
+        let runner = RealtimeAgentRunner::new(platform.clone());
+        let tmp = std::env::temp_dir().join(format!("zf-rt-test-{}", uuid::Uuid::new_v4()));
+
+        let report = runner
+            .run_ws(
+                RealtimeRunOptions {
+                    provider: kind,
+                    ws_url: Some(ws_url),
+                    api_key: Some("test-key".into()),
+                    task: format!("Verify realtime gameplay loop for {kind:?}"),
+                    target: CaptureTarget::WindowTitle("DemoGame".into()),
+                    max_turns: 4,
+                    settle_timeout_ms: 150,
+                    trace_dir: Some(tmp.clone()),
+                    ..Default::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("realtime ws run");
+
+        assert!(report.passed, "failed for {kind:?}: {report:#?}");
+        assert_eq!(report.total_steps, 2);
+        assert!(report.checkpoints.contains(&"rt_step1".to_string()));
+        assert_eq!(report.summary, "Realtime QA passed");
+
+        let events = platform.recorded_events();
+        assert!(events.iter().any(|e| e.contains("click Leftx1")));
+        assert!(events.iter().any(|e| e.contains("press w+shift hold=20ms")));
+        assert!(events.iter().any(|e| e.contains("move_rel 100 -10")));
+
+        // Verify HTML timeline and JUnit XML were automatically generated.
+        let trace_dir = std::path::PathBuf::from(report.trace_dir.unwrap());
+        assert!(trace_dir.join("report.html").exists());
+        assert!(trace_dir.join("junit.xml").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

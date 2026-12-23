@@ -20,6 +20,9 @@ use zeroframe_platform::{DesktopPlatform, mock::MockPlatform, native_platform};
 use zeroframe_providers::{
     AuthMode, ZeroFrameConfig, build_provider, config::starter_config_toml, detect_available_providers,
 };
+use zeroframe_realtime::{
+    RealtimeAgentRunner, RealtimeRunOptions, find_realtime_spec, list_realtime_specs,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
@@ -148,6 +151,26 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Run a native low-latency realtime multimodal session (OpenAI Realtime, Gemini Live, Doubao Seed-Realtime, Qwen-Omni-Realtime)
+    Realtime {
+        task: String,
+        /// Realtime provider ID (openai-realtime | gemini-live | doubao-realtime | qwen-realtime | custom-realtime)
+        #[arg(long, default_value = "openai-realtime")]
+        provider: String,
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional WebSocket endpoint URL override (e.g. ws://127.0.0.1:8765/v1/realtime)
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        max_turns: u32,
+        #[arg(long)]
+        trace_dir: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Start the MCP server (stdio by default, or Streamable HTTP with --http)
     Mcp {
         /// Listen on loopback HTTP (e.g. 127.0.0.1:8766) instead of stdio
@@ -256,6 +279,26 @@ async fn main() -> Result<()> {
                 };
                 let st = if d.ready { "READY" } else { "-" };
                 println!("{:<14} {:<16} {:<8} {}", d.id, auth, st, d.detail);
+            }
+            println!("\n=== Native Realtime Multimodal Channels (`zeroframe realtime`) ===");
+            println!(
+                "{:<18} {:<8} {:<18} {}",
+                "REALTIME PROVIDER", "STATUS", "ENV KEY", "DEFAULT MODEL"
+            );
+            println!("{}", "-".repeat(86));
+            for rt in list_realtime_specs() {
+                let ready = rt.env_key.is_empty()
+                    || std::env::var(rt.env_key)
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty());
+                println!(
+                    "{:<18} {:<8} {:<18} {} ({})",
+                    rt.id,
+                    if ready { "READY" } else { "-" },
+                    rt.env_key,
+                    rt.default_model,
+                    rt.display_name
+                );
             }
         }
         Command::Windows => {
@@ -514,6 +557,55 @@ async fn main() -> Result<()> {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let report = runner.run(opts, stop).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Realtime {
+            task,
+            provider,
+            model,
+            url,
+            window,
+            max_turns,
+            trace_dir,
+            dry_run,
+        } => {
+            let spec = find_realtime_spec(&provider).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown realtime provider `{provider}` (expected openai-realtime | gemini-live | doubao-realtime | qwen-realtime | custom-realtime)"
+                )
+            })?;
+            eprintln!(
+                "[ZeroFrame Realtime] provider={} model={} url={}",
+                spec.id,
+                model.as_deref().unwrap_or(spec.default_model),
+                url.as_deref().unwrap_or(spec.default_ws_url)
+            );
+            let runner = RealtimeAgentRunner::new(platform);
+            let opts = RealtimeRunOptions {
+                provider: spec.kind,
+                ws_url: url,
+                model,
+                api_key: None,
+                task,
+                target: match window {
+                    Some(t) => CaptureTarget::WindowTitle(t),
+                    None => CaptureTarget::PrimaryDisplay,
+                },
+                mode: if dry_run {
+                    ExecutionMode::DryRun
+                } else {
+                    cfg.mode
+                },
+                cursor_speed: cfg.cursor_speed,
+                typing_interval_us: cfg.typing_interval_us,
+                max_image_width: cfg.max_image_width,
+                jpeg_quality: cfg.jpeg_quality,
+                max_turns,
+                trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
+                ..Default::default()
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let report = runner.run_ws(opts, stop).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Mcp { http, token } => {
