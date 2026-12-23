@@ -1,0 +1,24 @@
+[package]
+name = "zeroframe-engine"
+description = "Streaming execution loop, adaptive screen settling, WaitBudget, freeze/crash detection, and black-box game test runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+zeroframe-core.workspace = true
+zeroframe-dsl.workspace = true
+zeroframe-platform.workspace = true
+zeroframe-providers.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "zeroframe-core"
+description = "Core types, coordinate mapping, luma dirty-rect detection, WaitBudget, and black-box game test tracing for ZeroFrame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

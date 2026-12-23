@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.swp
+.DS_Store
+.env
+.env.local
+zeroframe.local.toml
+runs/
+traces/
+*.jpg
+*.png
+!docs/**/*.png

@@ -1,0 +1,756 @@
+//! MCP Server exposing ZeroFrame as a pluggable high-speed desktop & game black-box testing tool.
+//! Supports both `stdio` (zero-config for Claude Code / Codex / Cursor / Windsurf / OpenClaw) and
+//! Bearer-authenticated `Streamable HTTP` on loopback.
+//!
+//! Zero-API-key by default: atomic/batch tools (`desktop_observe`, `desktop_act`, `desktop_windows`,
+//! `desktop_wait_change`, `desktop_checkpoint`) require NO model API key — the host agent uses its
+//! own brain & subscription!
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::Engine;
+use zeroframe_core::{
+    CaptureTarget, CoordSpace, ExecutionMode, WaitBudget, TestReport, TestTraceRecorder,
+};
+use zeroframe_dsl::parse_script;
+use zeroframe_engine::{
+    AgentRunner, ExecutionContext, RunOptions, execute_batch,
+    executor::{wait_for_screen_change, wait_for_screen_stable},
+};
+use zeroframe_platform::DesktopPlatform;
+use zeroframe_providers::{ZeroFrameConfig, build_provider, detect_available_providers};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+#[derive(Clone)]
+pub struct McpState {
+    pub platform: Arc<dyn DesktopPlatform>,
+    pub config: ZeroFrameConfig,
+    pub inner: Arc<Mutex<SessionState>>,
+    pub stop_flag: Arc<AtomicBool>,
+}
+
+pub struct SessionState {
+    pub mode: ExecutionMode,
+    pub target: CaptureTarget,
+    pub last_mapping: Option<zeroframe_core::CaptureMapping>,
+    pub trace_dir: Option<PathBuf>,
+    pub tasks: HashMap<String, TaskRecord>,
+}
+
+#[derive(Clone)]
+pub struct TaskRecord {
+    pub task_id: String,
+    pub task: String,
+    pub status: String, // "running" | "done" | "failed" | "stopped"
+    pub report: Option<TestReport>,
+    pub error: Option<String>,
+}
+
+impl McpState {
+    pub fn new(platform: Arc<dyn DesktopPlatform>, config: ZeroFrameConfig) -> Self {
+        let mode = config.mode;
+        let trace_dir = config.trace_dir.as_ref().map(PathBuf::from);
+        Self {
+            platform,
+            config,
+            inner: Arc::new(Mutex::new(SessionState {
+                mode,
+                target: CaptureTarget::PrimaryDisplay,
+                last_mapping: None,
+                trace_dir,
+                tasks: HashMap::new(),
+            })),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+pub fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "desktop_status",
+            "description": "Check ZeroFrame permissions, hot-stream status, active mode/window target, and auto-detected model/subscription providers without capturing a frame.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "desktop_windows",
+            "description": "List visible desktop and game windows (window_id, pid, app_name, title, bounds) so you can bind ZeroFrame to a specific game window.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "desktop_observe",
+            "description": "Grab the latest frame from the persistent hot stream (<5ms warm) as a JPEG image plus coordinate mapping, dirty rect diff, and optional on-demand UI inspection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window_title": { "type": "string", "description": "Optional game/app window title or app name substring to capture." },
+                    "window_id": { "type": "integer", "description": "Optional exact OS window ID." },
+                    "max_width": { "type": "integer", "default": 1280 },
+                    "quality": { "type": "integer", "default": 75 },
+                    "inspect_ui": { "type": "boolean", "default": false, "description": "Opt-in on-demand AX/UIA probe (skip for GPU games)." }
+                }
+            }
+        },
+        {
+            "name": "desktop_act",
+            "description": "Execute one or multiple plain-text DSL action lines in a single zero-stall batch. Supports desktop & game primitives: click, double, right, move, drag, aim/move_rel (3D camera), scroll, type, press, key_down, key_up, hold <key> <ms>, wait, wait_change, wait_stable, checkpoint.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["actions"],
+                "properties": {
+                    "actions": { "type": "string", "description": "Newline-separated DSL commands, e.g. `click 500 620\\nwait_change 3000\\nhold w+shift 1200`." },
+                    "coord_space": { "type": "string", "enum": ["norm1000", "image_pixels", "logical_points"], "default": "norm1000" },
+                    "window_title": { "type": "string", "description": "Optional window title to bind coordinates against." },
+                    "observe_after": { "type": "boolean", "default": false, "description": "If true, wait briefly for screen settle and return the updated screenshot." }
+                }
+            }
+        },
+        {
+            "name": "desktop_wait_change",
+            "description": "Wait efficiently using 256x160 luma diff until the game/app screen changes (e.g. loading screen finishes) or settles, returning the fresh screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["change", "stable"], "default": "change" },
+                    "timeout_ms": { "type": "integer", "default": 5000 }
+                }
+            }
+        },
+        {
+            "name": "desktop_inspect",
+            "description": "On-demand Accessibility / UI Automation inspection (zero overhead on normal frames).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "desktop_checkpoint",
+            "description": "Save a labeled black-box QA screenshot checkpoint into the active trace directory.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["label"],
+                "properties": {
+                    "label": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "desktop_set_mode",
+            "description": "Switch execution mode (foreground | background | dry_run | guide) and/or bind a persistent game window target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["foreground", "background", "dry_run", "guide"] },
+                    "window_title": { "type": "string", "description": "Bind all future observe/act calls to this window (empty string resets to PrimaryDisplay)." },
+                    "window_id": { "type": "integer" },
+                    "trace_dir": { "type": "string", "description": "Optional folder for JSONL test traces and checkpoint screenshots." }
+                }
+            }
+        },
+        {
+            "name": "desktop_run_task",
+            "description": "Delegate an autonomous black-box game test or desktop task to ZeroFrame's streaming visual loop (uses configured provider or zero-key subscription CLI).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task"],
+                "properties": {
+                    "task": { "type": "string" },
+                    "model": { "type": "string", "description": "Optional provider:model override (e.g. claude-cli:sonnet, qwen:qwen3-vl-plus, doubao:doubao-seed-2-2-turbo, ollama:qwen3-vl:8b)." },
+                    "window_title": { "type": "string" },
+                    "max_steps": { "type": "integer", "default": 20 },
+                    "trace_dir": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "desktop_task_status",
+            "description": "Read status, report, checkpoints, and detected anomalies of an autonomous task. Optionally wait up to `wait_seconds` for completion.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "wait_seconds": { "type": "integer", "default": 0 }
+                }
+            }
+        },
+        {
+            "name": "desktop_stop",
+            "description": "Emergency kill-switch: immediately stop any active action batch or autonomous test task.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }
+    ])
+}
+
+/// Handle a single JSON-RPC 2.0 MCP message. Returns `None` for notifications without `id`.
+pub async fn handle_rpc(state: &McpState, req: Value) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "zeroframe",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        })),
+        "notifications/initialized" | "ping" => {
+            if id.is_none() {
+                return None;
+            }
+            Ok(json!({}))
+        }
+        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Ok(call_tool(state, name, args).await)
+        }
+        other => Err((-32601, format!("method not found: {other}"))),
+    };
+
+    let id = id?;
+    Some(match result {
+        Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message }
+        }),
+    })
+}
+
+async fn call_tool(state: &McpState, name: &str, args: Value) -> Value {
+    match dispatch_tool(state, name, args).await {
+        Ok(val) => val,
+        Err(err) => json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": err }]
+        }),
+    }
+}
+
+async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Value, String> {
+    match name {
+        "desktop_status" => {
+            let caps = state.platform.capabilities();
+            let displays = state.platform.list_displays().unwrap_or_default();
+            let detected = detect_available_providers(&state.config);
+            let ready: Vec<_> = detected.into_iter().filter(|d| d.ready).collect();
+            let st = state.inner.lock().await;
+            let body = json!({
+                "mode": st.mode,
+                "target": st.target,
+                "configured_model": state.config.model,
+                "capabilities": caps,
+                "displays": displays,
+                "ready_providers": ready
+            });
+            Ok(text_result(serde_json::to_string_pretty(&body).unwrap()))
+        }
+        "desktop_windows" => {
+            let wins = state.platform.list_windows().map_err(|e| e.to_string())?;
+            Ok(text_result(serde_json::to_string_pretty(&wins).unwrap()))
+        }
+        "desktop_observe" => {
+            let target = target_from_args(&args, &state.inner).await;
+            let max_w = args
+                .get("max_width")
+                .and_then(Value::as_u64)
+                .unwrap_or(state.config.max_image_width as u64) as u32;
+            let quality = args
+                .get("quality")
+                .and_then(Value::as_u64)
+                .unwrap_or(state.config.jpeg_quality as u64) as u8;
+            let inspect = args
+                .get("inspect_ui")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let started = Instant::now();
+            let frame = state
+                .platform
+                .capture(&target, max_w, quality)
+                .await
+                .map_err(|e| e.to_string())?;
+            let capture_ms = started.elapsed().as_millis() as u64;
+            state.inner.lock().await.last_mapping = Some(frame.mapping);
+
+            let ui = if inspect {
+                state.platform.inspect_ui(&target, None).await.ok()
+            } else {
+                None
+            };
+
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+            let meta = json!({
+                "seq": frame.seq,
+                "capture_ms": capture_ms,
+                "width": frame.width,
+                "height": frame.height,
+                "dirty_rect": frame.dirty_rect,
+                "mapping": frame.mapping,
+                "window": frame.window,
+                "ui_elements": ui
+            });
+
+            Ok(json!({
+                "content": [
+                    { "type": "image", "data": b64, "mimeType": "image/jpeg" },
+                    { "type": "text", "text": serde_json::to_string_pretty(&meta).unwrap() }
+                ]
+            }))
+        }
+        "desktop_act" => {
+            state.stop_flag.store(false, Ordering::Relaxed);
+            let script = args
+                .get("actions")
+                .and_then(Value::as_str)
+                .ok_or("missing `actions` string")?;
+            let actions = parse_script(script)
+                .map_err(|(line, err)| format!("DSL parse error at line {line}: {err}"))?;
+            let coord_space = match args.get("coord_space").and_then(Value::as_str) {
+                Some("image_pixels") => CoordSpace::ImagePixels,
+                Some("logical_points") => CoordSpace::LogicalPoints,
+                _ => CoordSpace::Norm1000,
+            };
+            let target = target_from_args(&args, &state.inner).await;
+
+            // Ensure we have up-to-date mapping for the target window/display.
+            let mapping = {
+                let st = state.inner.lock().await;
+                st.last_mapping
+            };
+            let mapping = match mapping {
+                Some(m) if args.get("window_title").is_none() => m,
+                _ => {
+                    let f = state
+                        .platform
+                        .capture(&target, state.config.max_image_width, state.config.jpeg_quality)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    state.inner.lock().await.last_mapping = Some(f.mapping);
+                    f.mapping
+                }
+            };
+
+            let mode = state.inner.lock().await.mode;
+            let ctx = ExecutionContext {
+                mode,
+                coord_space,
+                cursor_speed: state.config.cursor_speed,
+                typing_interval_us: state.config.typing_interval_us,
+                target: target.clone(),
+                max_image_width: state.config.max_image_width,
+                jpeg_quality: state.config.jpeg_quality,
+                mapping,
+            };
+
+            let mut credit = WaitBudget::zero();
+            let batch = execute_batch(
+                &state.platform,
+                &ctx,
+                &actions,
+                &mut credit,
+                &state.stop_flag,
+                1,
+                None,
+            )
+            .await;
+
+            let observe_after = args
+                .get("observe_after")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if observe_after
+                && let Ok(frame) =
+                    wait_for_screen_stable(&state.platform, &ctx, Duration::from_millis(900), &state.stop_flag)
+                        .await
+            {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+                return Ok(json!({
+                    "content": [
+                        { "type": "text", "text": serde_json::to_string_pretty(&batch).unwrap() },
+                        { "type": "image", "data": b64, "mimeType": "image/jpeg" }
+                    ]
+                }));
+            }
+
+            Ok(text_result(serde_json::to_string_pretty(&batch).unwrap()))
+        }
+        "desktop_wait_change" => {
+            let mode_s = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("change");
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000);
+            let target = target_from_args(&args, &state.inner).await;
+            let f0 = state
+                .platform
+                .capture(&target, state.config.max_image_width, state.config.jpeg_quality)
+                .await
+                .map_err(|e| e.to_string())?;
+            let ctx = ExecutionContext {
+                mode: state.inner.lock().await.mode,
+                coord_space: CoordSpace::Norm1000,
+                cursor_speed: state.config.cursor_speed,
+                typing_interval_us: state.config.typing_interval_us,
+                target: target.clone(),
+                max_image_width: state.config.max_image_width,
+                jpeg_quality: state.config.jpeg_quality,
+                mapping: f0.mapping,
+            };
+
+            let (changed, frame) = if mode_s == "stable" {
+                let f = wait_for_screen_stable(
+                    &state.platform,
+                    &ctx,
+                    Duration::from_millis(timeout_ms),
+                    &state.stop_flag,
+                )
+                .await?;
+                (true, f)
+            } else {
+                let changed = wait_for_screen_change(
+                    &state.platform,
+                    &ctx,
+                    Duration::from_millis(timeout_ms),
+                    &state.stop_flag,
+                )
+                .await?;
+                let f = state
+                    .platform
+                    .capture(&target, state.config.max_image_width, state.config.jpeg_quality)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (changed, f)
+            };
+
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+            Ok(json!({
+                "content": [
+                    { "type": "image", "data": b64, "mimeType": "image/jpeg" },
+                    { "type": "text", "text": serde_json::to_string_pretty(&json!({
+                        "changed": changed,
+                        "seq": frame.seq,
+                        "dirty_rect": frame.dirty_rect
+                    })).unwrap() }
+                ]
+            }))
+        }
+        "desktop_inspect" => {
+            let target = target_from_args(&args, &state.inner).await;
+            let pt = match (
+                args.get("x").and_then(Value::as_f64),
+                args.get("y").and_then(Value::as_f64),
+            ) {
+                (Some(x), Some(y)) => Some(zeroframe_core::Point::new(x, y)),
+                _ => None,
+            };
+            let elems = state
+                .platform
+                .inspect_ui(&target, pt)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(serde_json::to_string_pretty(&elems).unwrap()))
+        }
+        "desktop_checkpoint" => {
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("checkpoint");
+            let target = target_from_args(&args, &state.inner).await;
+            let frame = state
+                .platform
+                .capture(&target, state.config.max_image_width, state.config.jpeg_quality)
+                .await
+                .map_err(|e| e.to_string())?;
+            let dir = state
+                .inner
+                .lock()
+                .await
+                .trace_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("runs"));
+            let rec = TestTraceRecorder::create(&dir, "mcp-checkpoints")
+                .map_err(|e| e.to_string())?;
+            let path = rec
+                .save_screenshot(label, &frame.jpeg)
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(
+                json!({ "label": label, "saved_path": path.display().to_string(), "seq": frame.seq })
+                    .to_string(),
+            ))
+        }
+        "desktop_set_mode" => {
+            let mut st = state.inner.lock().await;
+            if let Some(m) = args.get("mode").and_then(Value::as_str) {
+                st.mode = match m {
+                    "dry_run" => ExecutionMode::DryRun,
+                    "guide" => ExecutionMode::Guide,
+                    "background" => ExecutionMode::Background,
+                    "foreground" => ExecutionMode::Foreground,
+                    other => return Err(format!("unknown mode `{other}`")),
+                };
+            }
+            if let Some(title) = args.get("window_title").and_then(Value::as_str) {
+                st.target = if title.trim().is_empty() {
+                    CaptureTarget::PrimaryDisplay
+                } else {
+                    CaptureTarget::WindowTitle(title.to_string())
+                };
+                st.last_mapping = None;
+            }
+            if let Some(wid) = args.get("window_id").and_then(Value::as_u64) {
+                st.target = CaptureTarget::WindowId(wid);
+                st.last_mapping = None;
+            }
+            if let Some(dir) = args.get("trace_dir").and_then(Value::as_str) {
+                st.trace_dir = Some(PathBuf::from(dir));
+            }
+            Ok(text_result(
+                json!({ "mode": st.mode, "target": st.target }).to_string(),
+            ))
+        }
+        "desktop_run_task" => {
+            let task = args
+                .get("task")
+                .and_then(Value::as_str)
+                .ok_or("missing `task`")?
+                .to_string();
+            let model_override = args.get("model").and_then(Value::as_str);
+            let resolved = state
+                .config
+                .resolve_provider(model_override)
+                .map_err(|e| e.to_string())?;
+            let provider = build_provider(resolved).map_err(|e| e.to_string())?;
+            let target = target_from_args(&args, &state.inner).await;
+            let max_steps = args
+                .get("max_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(20) as u32;
+            let trace_dir = args
+                .get("trace_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .or_else(|| state.config.trace_dir.as_ref().map(PathBuf::from));
+
+            let task_id = format!("task-{}", &Uuid::new_v4().to_string()[..8]);
+            let mode = state.inner.lock().await.mode;
+            state.stop_flag.store(false, Ordering::Relaxed);
+            state.inner.lock().await.tasks.insert(
+                task_id.clone(),
+                TaskRecord {
+                    task_id: task_id.clone(),
+                    task: task.clone(),
+                    status: "running".into(),
+                    report: None,
+                    error: None,
+                },
+            );
+
+            let runner = AgentRunner::new(state.platform.clone(), provider);
+            let opts = RunOptions {
+                task,
+                target,
+                mode,
+                cursor_speed: state.config.cursor_speed,
+                typing_interval_us: state.config.typing_interval_us,
+                max_image_width: state.config.max_image_width,
+                jpeg_quality: state.config.jpeg_quality,
+                max_steps,
+                trace_dir,
+                ..Default::default()
+            };
+            let st_clone = state.inner.clone();
+            let stop_clone = state.stop_flag.clone();
+            let tid_clone = task_id.clone();
+            tokio::spawn(async move {
+                let res = runner.run(opts, stop_clone).await;
+                let mut guard = st_clone.lock().await;
+                if let Some(rec) = guard.tasks.get_mut(&tid_clone) {
+                    match res {
+                        Ok(rep) => {
+                            rec.status = if rep.passed { "done" } else { "failed" }.into();
+                            rec.report = Some(rep);
+                        }
+                        Err(e) => {
+                            rec.status = "failed".into();
+                            rec.error = Some(e.to_string());
+                        }
+                    }
+                }
+            });
+
+            Ok(text_result(
+                json!({ "task_id": task_id, "status": "running" }).to_string(),
+            ))
+        }
+        "desktop_task_status" => {
+            let task_id = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .ok_or("missing `task_id`")?;
+            let wait_s = args
+                .get("wait_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(120);
+            let deadline = Instant::now() + Duration::from_secs(wait_s);
+            loop {
+                let snap = state.inner.lock().await.tasks.get(task_id).cloned();
+                let Some(rec) = snap else {
+                    return Err(format!("unknown task_id `{task_id}`"));
+                };
+                if rec.status != "running" || Instant::now() >= deadline {
+                    return Ok(text_result(
+                        serde_json::to_string_pretty(&json!({
+                            "task_id": rec.task_id,
+                            "task": rec.task,
+                            "status": rec.status,
+                            "report": rec.report,
+                            "error": rec.error
+                        }))
+                        .unwrap(),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        "desktop_stop" => {
+            state.stop_flag.store(true, Ordering::Relaxed);
+            Ok(text_result(json!({ "stopped": true }).to_string()))
+        }
+        other => Err(format!("unknown tool `{other}`")),
+    }
+}
+
+async fn target_from_args(args: &Value, inner: &Mutex<SessionState>) -> CaptureTarget {
+    if let Some(wid) = args.get("window_id").and_then(Value::as_u64) {
+        return CaptureTarget::WindowId(wid);
+    }
+    if let Some(title) = args.get("window_title").and_then(Value::as_str)
+        && !title.trim().is_empty()
+    {
+        return CaptureTarget::WindowTitle(title.to_string());
+    }
+    inner.lock().await.target.clone()
+}
+
+fn text_result(text: String) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }] })
+}
+
+/// Serve MCP over stdio (JSON-RPC 2.0, newline-delimited).
+pub async fn serve_stdio(state: McpState) -> anyhow::Result<()> {
+    let stdin = BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+    let mut lines = stdin.lines();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                });
+                stdout
+                    .write_all((err.to_string() + "\n").as_bytes())
+                    .await?;
+                stdout.flush().await?;
+                continue;
+            }
+        };
+        if let Some(resp) = handle_rpc(&state, req).await {
+            stdout
+                .write_all((resp.to_string() + "\n").as_bytes())
+                .await?;
+            stdout.flush().await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct HttpCtx {
+    mcp: McpState,
+    token: Option<String>,
+}
+
+/// Serve MCP over loopback Streamable HTTP (`POST /mcp`).
+/// Optional Bearer token via `ZEROFRAME_MCP_TOKEN`.
+pub async fn serve_http(state: McpState, addr: SocketAddr, token: Option<String>) -> anyhow::Result<()> {
+    let ctx = HttpCtx { mcp: state, token };
+    let app = Router::new()
+        .route("/mcp", post(http_mcp_handler))
+        .with_state(ctx);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("ZeroFrame MCP HTTP listening on http://{addr}/mcp");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn http_mcp_handler(
+    State(ctx): State<HttpCtx>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    if let Some(ref expected) = ctx.token {
+        let provided = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+    match handle_rpc(&ctx.mcp, payload).await {
+        Some(resp) => Ok(Json(resp)),
+        None => Ok(Json(json!({}))),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}

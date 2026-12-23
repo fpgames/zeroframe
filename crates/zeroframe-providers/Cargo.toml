@@ -1,0 +1,22 @@
+[package]
+name = "zeroframe-providers"
+description = "Unified multi-provider model router supporting zero-key CLI subscriptions (Claude Code, Codex, Gemini), local Ollama, and domestic/overseas VLM APIs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+zeroframe-core.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true

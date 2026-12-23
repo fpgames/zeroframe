@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zeroframe-core",
+    "crates/zeroframe-dsl",
+    "crates/zeroframe-platform",
+    "crates/zeroframe-providers",
+    "crates/zeroframe-engine",
+    "crates/zeroframe-mcp",
+    "crates/zeroframe-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/fpgames/ZeroFrame"
+homepage = "https://github.com/fpgames/ZeroFrame"
+authors = ["fpgames contributors"]
+keywords = ["game-testing", "computer-use", "mcp", "automation", "black-box-testing"]
+categories = ["command-line-utilities", "development-tools::testing", "multimedia"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+cc = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+zeroframe-core = { path = "crates/zeroframe-core" }
+zeroframe-dsl = { path = "crates/zeroframe-dsl" }
+zeroframe-platform = { path = "crates/zeroframe-platform" }
+zeroframe-providers = { path = "crates/zeroframe-providers" }
+zeroframe-engine = { path = "crates/zeroframe-engine" }
+zeroframe-mcp = { path = "crates/zeroframe-mcp" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

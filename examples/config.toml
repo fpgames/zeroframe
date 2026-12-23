@@ -1,0 +1,42 @@
+# ZeroFrame Configuration (~/.config/zeroframe/config.toml)
+#
+# Zero-Key Mode:
+#   - When plugged into Claude Code / Codex / Cursor / Windsurf via `zeroframe mcp`,
+#     NO API key is needed at all — the host agent uses its own subscription!
+#   - For standalone `zeroframe run`, you can reuse existing CLI subscriptions
+#     (`claude-cli:sonnet`, `codex-cli:default`, `gemini-cli:default`) or local Ollama.
+
+model = "auto"
+
+mode = "foreground"       # foreground | background | dry_run | guide
+cursor_speed = "fast"     # fast | balanced | deliberate
+max_image_width = 1280
+jpeg_quality = 75
+typing_interval_us = 250  # 0.25 ms per char
+
+# --- Examples: uncomment only the provider you want to configure ---
+
+# [providers.qwen]
+# api_key = "sk-..."          # or export DASHSCOPE_API_KEY
+# model = "qwen3-vl-plus"
+
+# [providers.doubao]
+# api_key = "..."             # or export ARK_API_KEY
+# model = "doubao-seed-2-2-turbo"
+
+# [providers.zhipu]
+# api_key = "..."             # or export ZHIPU_API_KEY
+# model = "glm-4.5v"
+
+# [providers.openai]
+# api_key = "sk-..."          # or export OPENAI_API_KEY
+# model = "gpt-4.1-mini"
+
+# [providers.anthropic]
+# api_key = "sk-ant-..."      # or export ANTHROPIC_API_KEY
+# model = "claude-sonnet-4-6"
+
+# [providers.custom]
+# base_url = "http://127.0.0.1:8000/v1"
+# api_key = "optional"
+# model = "my-vlm"

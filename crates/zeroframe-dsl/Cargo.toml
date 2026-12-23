@@ -1,0 +1,11 @@
+[package]
+name = "zeroframe-dsl"
+description = "Streaming plain-text action-line DSL parser for ultra-low-latency desktop and game black-box testing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zeroframe-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

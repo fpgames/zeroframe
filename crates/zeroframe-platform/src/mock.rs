@@ -1,0 +1,270 @@
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use zeroframe_core::{
+    CaptureMapping, CaptureTarget, CapturedFrame, CursorSpeed, DisplayInfo, FrameGate, LumaGrid,
+    MouseButton, PlatformCapabilities, Point, Rect, TargetWindow, UiElement,
+};
+use image::{ImageBuffer, Rgb, codecs::jpeg::JpegEncoder};
+
+use crate::{DesktopPlatform, Result};
+
+/// Deterministic in-memory mock platform simulating a game window for tests & offline benchmarks.
+pub struct MockPlatform {
+    seq: AtomicU64,
+    state: Mutex<MockState>,
+}
+
+struct MockState {
+    cursor: Point,
+    screen_luma: u8,
+    gate: FrameGate,
+    pub events: Vec<String>,
+    pub alive_pid: bool,
+}
+
+impl Default for MockPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockPlatform {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            state: Mutex::new(MockState {
+                cursor: Point::new(640.0, 360.0),
+                screen_luma: 32,
+                gate: FrameGate::default(),
+                events: Vec::new(),
+                alive_pid: true,
+            }),
+        }
+    }
+
+    pub fn recorded_events(&self) -> Vec<String> {
+        self.state.lock().unwrap().events.clone()
+    }
+
+    pub fn set_alive(&self, alive: bool) {
+        self.state.lock().unwrap().alive_pid = alive;
+    }
+
+    pub fn bump_scene(&self, luma: u8) {
+        self.state.lock().unwrap().screen_luma = luma;
+    }
+}
+
+fn encode_solid_jpeg(w: u32, h: u32, luma: u8, quality: u8) -> (Vec<u8>, LumaGrid) {
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+        ImageBuffer::from_pixel(w, h, Rgb([luma, luma.saturating_add(10), luma]));
+    let grid = LumaGrid::from_rgb(img.as_raw(), w, h);
+    let mut buf = Vec::with_capacity(8192);
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
+    let _ = enc.encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8);
+    (buf, grid)
+}
+
+#[async_trait]
+impl DesktopPlatform for MockPlatform {
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities {
+            os: "mock".into(),
+            arch: std::env::consts::ARCH.into(),
+            screen_capture_granted: true,
+            accessibility_granted: true,
+            hot_stream_active: true,
+            supports_relative_mouse: true,
+            supports_scancode_input: true,
+            supports_background_uia: true,
+            notes: vec!["In-memory deterministic MockPlatform".into()],
+        }
+    }
+
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>> {
+        Ok(vec![DisplayInfo {
+            id: 1,
+            name: "MockDisplay-1280x720".into(),
+            bounds: Rect::new(0.0, 0.0, 1280.0, 720.0),
+            scale_factor: 1.0,
+            is_primary: true,
+        }])
+    }
+
+    fn list_windows(&self) -> Result<Vec<TargetWindow>> {
+        Ok(vec![TargetWindow {
+            window_id: 1001,
+            pid: 4242,
+            app_name: "DemoGame".into(),
+            title: "DemoGame - BlackBox Test Window".into(),
+            bounds: Rect::new(0.0, 0.0, 1280.0, 720.0),
+            scale_factor: 1.0,
+            is_focused: true,
+        }])
+    }
+
+    fn is_pid_alive(&self, _pid: u32) -> bool {
+        self.state.lock().unwrap().alive_pid
+    }
+
+    async fn capture(
+        &self,
+        _target: &CaptureTarget,
+        max_width: u32,
+        jpeg_quality: u8,
+    ) -> Result<CapturedFrame> {
+        let w = max_width.min(1280).max(320);
+        let h = (w * 9 / 16).max(180);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let mut st = self.state.lock().unwrap();
+        let (jpeg, luma) = encode_solid_jpeg(w, h, st.screen_luma, jpeg_quality);
+        let dirty = st.gate.feed(luma.clone(), w, h);
+
+        Ok(CapturedFrame {
+            seq,
+            timestamp_ms: ts,
+            width: w,
+            height: h,
+            jpeg,
+            luma,
+            mapping: CaptureMapping::full_display(
+                Rect::new(0.0, 0.0, 1280.0, 720.0),
+                1280,
+                720,
+                w,
+                h,
+                1.0,
+            ),
+            dirty_rect: dirty,
+            window: Some(TargetWindow {
+                window_id: 1001,
+                pid: 4242,
+                app_name: "DemoGame".into(),
+                title: "DemoGame - BlackBox Test Window".into(),
+                bounds: Rect::new(0.0, 0.0, 1280.0, 720.0),
+                scale_factor: 1.0,
+                is_focused: true,
+            }),
+        })
+    }
+
+    fn cursor_position(&self) -> Result<Point> {
+        Ok(self.state.lock().unwrap().cursor)
+    }
+
+    async fn move_mouse(&self, to: Point, _speed: CursorSpeed) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.cursor = to;
+        st.events.push(format!("move {:.0} {:.0}", to.x, to.y));
+        Ok(())
+    }
+
+    async fn move_mouse_relative(&self, dx: f64, dy: f64, steps: u16) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.cursor.x += dx;
+        st.cursor.y += dy;
+        st.screen_luma = st.screen_luma.wrapping_add(17);
+        st.events
+            .push(format!("move_rel {:.0} {:.0} steps={steps}", dx, dy));
+        Ok(())
+    }
+
+    async fn click(
+        &self,
+        at: Point,
+        button: MouseButton,
+        count: u8,
+        _speed: CursorSpeed,
+    ) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.cursor = at;
+        st.screen_luma = st.screen_luma.wrapping_add(23);
+        st.events
+            .push(format!("click {:?}x{} {:.0} {:.0}", button, count, at.x, at.y));
+        Ok(())
+    }
+
+    async fn drag(
+        &self,
+        from: Point,
+        to: Point,
+        duration_ms: u64,
+        _speed: CursorSpeed,
+    ) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.cursor = to;
+        st.screen_luma = st.screen_luma.wrapping_add(19);
+        st.events.push(format!(
+            "drag {:.0},{:.0}->{:.0},{:.0} {}ms",
+            from.x, from.y, to.x, to.y, duration_ms
+        ));
+        Ok(())
+    }
+
+    async fn scroll(&self, dx: i32, dy: i32, at: Option<Point>) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(p) = at {
+            st.cursor = p;
+        }
+        st.screen_luma = st.screen_luma.wrapping_add(11);
+        st.events.push(format!("scroll dx={dx} dy={dy}"));
+        Ok(())
+    }
+
+    async fn type_text(&self, text: &str, _interval_us: u64) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.screen_luma = st.screen_luma.wrapping_add(29);
+        st.events.push(format!("type {:?}", text));
+        Ok(())
+    }
+
+    async fn key_down(&self, key: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.events.push(format!("key_down {key}"));
+        Ok(())
+    }
+
+    async fn key_up(&self, key: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.events.push(format!("key_up {key}"));
+        Ok(())
+    }
+
+    async fn press_keys(&self, keys: &[String], hold_ms: u64) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.screen_luma = st.screen_luma.wrapping_add(31);
+        st.events
+            .push(format!("press {} hold={}ms", keys.join("+"), hold_ms));
+        Ok(())
+    }
+
+    async fn focus_window(&self, window_id: u64, pid: u32) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.events.push(format!("focus win={window_id} pid={pid}"));
+        Ok(())
+    }
+
+    async fn inspect_ui(
+        &self,
+        _target: &CaptureTarget,
+        _at: Option<Point>,
+    ) -> Result<Vec<UiElement>> {
+        Ok(vec![UiElement {
+            id: 1,
+            role: "AXButton".into(),
+            label: "Start Game".into(),
+            value: None,
+            bounds: Rect::new(540.0, 500.0, 200.0, 60.0),
+            enabled: true,
+            focused: false,
+        }])
+    }
+}

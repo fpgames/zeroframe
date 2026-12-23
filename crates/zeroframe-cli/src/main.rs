@@ -1,0 +1,456 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use zeroframe_core::{
+    CaptureTarget, CoordSpace, ExecutionMode, FrameGate, LumaGrid, WaitBudget, TestTraceRecorder,
+};
+use zeroframe_dsl::{StreamingActionParser, parse_script};
+use zeroframe_engine::{AgentRunner, ExecutionContext, RunOptions, execute_batch};
+use zeroframe_mcp::{McpState, serve_http, serve_stdio};
+use zeroframe_platform::{DesktopPlatform, mock::MockPlatform, native_platform};
+use zeroframe_providers::{
+    AuthMode, ZeroFrameConfig, build_provider, config::starter_config_toml, detect_available_providers,
+};
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(
+    name = "zeroframe",
+    version,
+    about = "Ultra-fast Rust desktop & black-box game testing engine (MCP server + multi-provider CLI)"
+)]
+struct Cli {
+    /// Optional path to config.toml (defaults to ./zeroframe.toml or ~/.config/zeroframe/config.toml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Use the in-memory mock platform instead of real OS capture/input (great for CI & dry testing)
+    #[arg(long, global = true)]
+    mock: bool,
+
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CoordArg {
+    Norm1000,
+    Pixels,
+    Logical,
+}
+
+impl From<CoordArg> for CoordSpace {
+    fn from(v: CoordArg) -> Self {
+        match v {
+            CoordArg::Norm1000 => CoordSpace::Norm1000,
+            CoordArg::Pixels => CoordSpace::ImagePixels,
+            CoordArg::Logical => CoordSpace::LogicalPoints,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate a starter ~/.config/zeroframe/config.toml with auto-detected zero-key providers
+    Init {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check OS permissions, displays, active windows, and ready subscription CLIs / API keys
+    Doctor,
+    /// List all supported domestic, overseas, subscription CLI, and local providers
+    Providers,
+    /// List visible desktop and game windows
+    Windows,
+    /// Capture one frame and print capture latency + dirty rect
+    Observe {
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 1280)]
+        max_width: u32,
+        #[arg(long, default_value_t = 75)]
+        quality: u8,
+    },
+    /// Execute one or more DSL action lines immediately
+    Act {
+        actions: String,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long, value_enum, default_value_t = CoordArg::Norm1000)]
+        coord: CoordArg,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run a black-box game test DSL script file and save a structured trace/report
+    Exec {
+        script: PathBuf,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long, value_enum, default_value_t = CoordArg::Norm1000)]
+        coord: CoordArg,
+        #[arg(long)]
+        trace_dir: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run an autonomous vision-driven black-box game test or desktop task
+    Run {
+        task: String,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        max_steps: u32,
+        #[arg(long)]
+        trace_dir: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Start the MCP server (stdio by default, or Streamable HTTP with --http)
+    Mcp {
+        /// Listen on loopback HTTP (e.g. 127.0.0.1:8766) instead of stdio
+        #[arg(long)]
+        http: Option<SocketAddr>,
+        /// Optional Bearer token (also read from ZEROFRAME_MCP_TOKEN)
+        #[arg(long, env = "ZEROFRAME_MCP_TOKEN")]
+        token: Option<String>,
+    },
+    /// Run built-in latency micro-benchmarks (DSL streaming, 256x160 Luma diff, warm capture)
+    Bench {
+        #[arg(long, default_value_t = 20)]
+        frames: usize,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Keep stdout clean for MCP stdio JSON-RPC by sending tracing logs to stderr.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let cfg = ZeroFrameConfig::load(cli.config.as_deref());
+    let platform: Arc<dyn DesktopPlatform> = if cli.mock {
+        Arc::new(MockPlatform::new())
+    } else {
+        native_platform()?
+    };
+
+    match cli.cmd {
+        Command::Init { force } => {
+            let path = cli
+                .config
+                .unwrap_or_else(ZeroFrameConfig::default_config_path);
+            if path.exists() && !force {
+                println!(
+                    "Config already exists at {} (use --force to overwrite).",
+                    path.display()
+                );
+                return Ok(());
+            }
+            let detected = detect_available_providers(&cfg);
+            let recommended = detected
+                .iter()
+                .find(|d| d.ready)
+                .map(|d| d.suggested_spec.as_str())
+                .unwrap_or("auto");
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, starter_config_toml(recommended))?;
+            println!("Created ZeroFrame config at {}", path.display());
+            println!("Recommended model: {recommended}");
+        }
+        Command::Doctor => {
+            let caps = platform.capabilities();
+            let displays = platform.list_displays().unwrap_or_default();
+            let windows = platform.list_windows().unwrap_or_default();
+            let detected = detect_available_providers(&cfg);
+
+            println!("=== ZeroFrame Doctor ===");
+            println!("OS / Arch           : {} / {}", caps.os, caps.arch);
+            println!("Screen Recording    : {}", yes_no(caps.screen_capture_granted));
+            println!("Accessibility / HID : {}", yes_no(caps.accessibility_granted));
+            println!("Relative Mouse (3D) : {}", yes_no(caps.supports_relative_mouse));
+            println!("Hardware ScanCode   : {}", yes_no(caps.supports_scancode_input));
+            println!("Displays            : {}", displays.len());
+            println!("Visible Windows     : {}", windows.len());
+            for note in &caps.notes {
+                println!("  [!] {note}");
+            }
+            println!("\n=== Ready Providers (Zero-Key & API Key) ===");
+            let ready: Vec<_> = detected.iter().filter(|d| d.ready).collect();
+            if ready.is_empty() {
+                println!("  (none detected yet — MCP atomic tools still work with ZERO API key!)");
+                println!("  Tip: sign into `claude` or `codex` CLI, start Ollama, or export ARK_API_KEY / DASHSCOPE_API_KEY / OPENAI_API_KEY.");
+            } else {
+                for p in ready {
+                    println!(
+                        "  [READY] {:<14} ({:?}) -> {}  |  --model {}",
+                        p.id, p.auth_mode, p.detail, p.suggested_spec
+                    );
+                }
+            }
+            println!("\nConfig path: {}", ZeroFrameConfig::default_config_path().display());
+        }
+        Command::Providers => {
+            let detected = detect_available_providers(&cfg);
+            println!(
+                "{:<14} {:<16} {:<8} {}",
+                "PROVIDER", "AUTH", "STATUS", "DETAIL"
+            );
+            println!("{}", "-".repeat(86));
+            for d in detected {
+                let auth = match d.auth_mode {
+                    AuthMode::SubscriptionCli => "Subscription",
+                    AuthMode::Local => "Local(Free)",
+                    AuthMode::ApiKey => "API Key",
+                };
+                let st = if d.ready { "READY" } else { "-" };
+                println!("{:<14} {:<16} {:<8} {}", d.id, auth, st, d.detail);
+            }
+        }
+        Command::Windows => {
+            let wins = platform.list_windows()?;
+            println!("{}", serde_json::to_string_pretty(&wins)?);
+        }
+        Command::Observe {
+            window,
+            out,
+            max_width,
+            quality,
+        } => {
+            let target = match window {
+                Some(t) => CaptureTarget::WindowTitle(t),
+                None => CaptureTarget::PrimaryDisplay,
+            };
+            let t0 = Instant::now();
+            let frame = platform.capture(&target, max_width, quality).await?;
+            let ms = t0.elapsed().as_millis();
+            if let Some(path) = out {
+                fs::write(&path, &frame.jpeg)?;
+                println!("Saved screenshot to {}", path.display());
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "seq": frame.seq,
+                    "capture_ms": ms,
+                    "width": frame.width,
+                    "height": frame.height,
+                    "jpeg_bytes": frame.jpeg.len(),
+                    "dirty_rect": frame.dirty_rect,
+                    "window": frame.window
+                }))?
+            );
+        }
+        Command::Act {
+            actions,
+            window,
+            coord,
+            dry_run,
+        } => {
+            let parsed = parse_script(&actions)
+                .map_err(|(line, err)| anyhow::anyhow!("DSL error at line {line}: {err}"))?;
+            let target = match window {
+                Some(t) => CaptureTarget::WindowTitle(t),
+                None => CaptureTarget::PrimaryDisplay,
+            };
+            let frame = platform
+                .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
+                .await?;
+            let ctx = ExecutionContext {
+                mode: if dry_run {
+                    ExecutionMode::DryRun
+                } else {
+                    cfg.mode
+                },
+                coord_space: coord.into(),
+                cursor_speed: cfg.cursor_speed,
+                typing_interval_us: cfg.typing_interval_us,
+                target,
+                max_image_width: cfg.max_image_width,
+                jpeg_quality: cfg.jpeg_quality,
+                mapping: frame.mapping,
+            };
+            let mut credit = WaitBudget::zero();
+            let stop = AtomicBool::new(false);
+            let res = execute_batch(&platform, &ctx, &parsed, &mut credit, &stop, 1, None).await;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Command::Exec {
+            script,
+            window,
+            coord,
+            trace_dir,
+            dry_run,
+        } => {
+            let raw = fs::read_to_string(&script)
+                .with_context(|| format!("failed to read {}", script.display()))?;
+            let parsed = parse_script(&raw)
+                .map_err(|(line, err)| anyhow::anyhow!("DSL error at line {line}: {err}"))?;
+            let target = match window {
+                Some(t) => CaptureTarget::WindowTitle(t),
+                None => CaptureTarget::PrimaryDisplay,
+            };
+            let frame = platform
+                .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
+                .await?;
+            let ctx = ExecutionContext {
+                mode: if dry_run {
+                    ExecutionMode::DryRun
+                } else {
+                    cfg.mode
+                },
+                coord_space: coord.into(),
+                cursor_speed: cfg.cursor_speed,
+                typing_interval_us: cfg.typing_interval_us,
+                target,
+                max_image_width: cfg.max_image_width,
+                jpeg_quality: cfg.jpeg_quality,
+                mapping: frame.mapping,
+            };
+            let mut trace = trace_dir
+                .as_ref()
+                .map(|d| TestTraceRecorder::create(d, "exec-script"))
+                .transpose()?;
+            let mut credit = WaitBudget::zero();
+            let stop = AtomicBool::new(false);
+            let res =
+                execute_batch(&platform, &ctx, &parsed, &mut credit, &stop, 1, trace.as_mut())
+                    .await;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Command::Run {
+            task,
+            window,
+            model,
+            max_steps,
+            trace_dir,
+            dry_run,
+        } => {
+            let resolved = cfg.resolve_provider(model.as_deref())?;
+            eprintln!(
+                "[ZeroFrame] provider={} ({:?}) model={} coord={:?}",
+                resolved.id, resolved.auth_mode, resolved.model, resolved.coord_space
+            );
+            let provider = build_provider(resolved)?;
+            let runner = AgentRunner::new(platform, provider);
+            let opts = RunOptions {
+                task,
+                target: match window {
+                    Some(t) => CaptureTarget::WindowTitle(t),
+                    None => CaptureTarget::PrimaryDisplay,
+                },
+                mode: if dry_run {
+                    ExecutionMode::DryRun
+                } else {
+                    cfg.mode
+                },
+                cursor_speed: cfg.cursor_speed,
+                typing_interval_us: cfg.typing_interval_us,
+                max_image_width: cfg.max_image_width,
+                jpeg_quality: cfg.jpeg_quality,
+                max_steps,
+                trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
+                ..Default::default()
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let report = runner.run(opts, stop).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Mcp { http, token } => {
+            let state = McpState::new(platform, cfg);
+            match http {
+                Some(addr) => serve_http(state, addr, token).await?,
+                None => serve_stdio(state).await?,
+            }
+        }
+        Command::Bench { frames } => {
+            run_benchmarks(&platform, frames).await?;
+        }
+    }
+    Ok(())
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "YES" } else { "NO" }
+}
+
+async fn run_benchmarks(platform: &Arc<dyn DesktopPlatform>, frames: usize) -> Result<()> {
+    println!("=== ZeroFrame Latency Micro-Benchmarks ===");
+
+    // 1. Streaming DSL parser benchmark (10,000 action lines)
+    let t0 = Instant::now();
+    let mut parser = StreamingActionParser::new();
+    let mut parsed_count = 0usize;
+    for _ in 0..2_000 {
+        parsed_count += parser
+            .feed("click 500 320\nhold w+shift 1200\naim 80 -15 8\nwait 150\ncheckpoint \"ok\"\n")
+            .len();
+    }
+    let dsl_us = t0.elapsed().as_micros();
+    println!(
+        "1. Streaming DSL parser  : {parsed_count} actions in {dsl_us} µs ({:.2} µs/action)",
+        dsl_us as f64 / parsed_count.max(1) as f64
+    );
+
+    // 2. 256x160 Luma grid dirty-rect benchmark (1,000 comparisons)
+    let g1 = LumaGrid::solid(40);
+    let mut g2 = LumaGrid::solid(40);
+    g2.samples[50 * LumaGrid::DEFAULT_COLS + 100] = 220;
+    g2.samples[50 * LumaGrid::DEFAULT_COLS + 101] = 220;
+    let mut gate = FrameGate::default();
+    let t1 = Instant::now();
+    for i in 0..1_000 {
+        let g = if i % 2 == 0 { g1.clone() } else { g2.clone() };
+        let _ = gate.feed(g, 1280, 720);
+    }
+    let luma_us = t1.elapsed().as_micros();
+    println!(
+        "2. 256x160 Luma dirty-rect: 1000 diffs in {luma_us} µs ({:.2} µs/frame)",
+        luma_us as f64 / 1000.0
+    );
+
+    // 3. Capture latency (cold 1st frame + warm p50/p95 from persistent hot stream)
+    let target = CaptureTarget::PrimaryDisplay;
+    let cold_t0 = Instant::now();
+    match platform.capture(&target, 1280, 75).await {
+        Ok(first) => {
+            let cold_ms = cold_t0.elapsed().as_secs_f64() * 1000.0;
+            let mut warm_ms = Vec::with_capacity(frames);
+            for _ in 0..frames {
+                let s = Instant::now();
+                let _ = platform.capture(&target, 1280, 75).await?;
+                warm_ms.push(s.elapsed().as_secs_f64() * 1000.0);
+            }
+            warm_ms.sort_by(|a, b| a.total_cmp(b));
+            let p50 = warm_ms[warm_ms.len() / 2];
+            let p95 = warm_ms[(warm_ms.len() * 95 / 100).min(warm_ms.len().saturating_sub(1))];
+            println!(
+                "3. Capture ({}x{}, {} B JPEG): cold={cold_ms:.2} ms | warm p50={p50:.2} ms, p95={p95:.2} ms",
+                first.width,
+                first.height,
+                first.jpeg.len()
+            );
+        }
+        Err(e) => {
+            println!("3. Capture skipped ({e}) — run with `--mock` or grant Screen Recording permission.");
+        }
+    }
+    Ok(())
+}
