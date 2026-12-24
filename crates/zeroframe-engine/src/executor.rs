@@ -7,6 +7,7 @@ use zeroframe_core::{
     CursorSpeed, ExecutionMode, Point, StableDetector, TargetWindow, TestTraceRecorder, TraceEvent,
     WaitBudget,
 };
+use zeroframe_core::motion::{MotionMask, change_score};
 use zeroframe_dsl::Action;
 use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
 use serde::Serialize;
@@ -89,6 +90,21 @@ pub const BACKGROUND_NO_EFFECT_HINT: &str = "The window did not visibly react to
 If that is unexpected, this game may only read hardware-level input: rerun in foreground mode \
 (`--foreground`, or `desktop_set_mode` with mode=foreground), which takes over the mouse and keyboard.";
 
+/// Shown when the picture changed after background input, but goes on changing just as much without.
+pub const SCREEN_CHANGES_BY_ITSELF_HINT: &str = "Cannot tell whether the window reacted: its picture keeps \
+changing by itself. Look at it before sending more; if nothing came of the input, this app may only take \
+input in foreground mode.";
+
+/// Longest untouched time compared with the time after an input.
+const CONTROL_MS: u64 = 1000;
+
+/// Why a run ends when nothing it sent in background mode ever showed: that is no fault of the app.
+pub fn background_input_ignored(steps: u32) -> String {
+    format!(
+        "NOT CONFIRMED: the window showed no reaction to any input in {steps} steps. It seems to take input only from the real mouse and keyboard, which background mode never touches. Rerun with `--foreground` (it takes over the mouse and keyboard, best on a computer nobody is using)"
+    )
+}
+
 /// Lock the session onto one window and make sure the execution mode can work with it.
 pub async fn bind_target(
     platform: &Arc<dyn DesktopPlatform>,
@@ -141,6 +157,8 @@ pub async fn execute_batch(
     let mut checkpoints = Vec::new();
 
     let sends_input = actions.iter().any(Action::is_input) && is_live(ctx.mode);
+    // The screen before the input, if nothing is known yet of how it moves by itself.
+    let mut untouched = None;
     if sends_input {
         // Know what the screen looked like right before the input, and how it animates by itself,
         // so waits and the reaction check below are not fooled by background animation.
@@ -151,6 +169,9 @@ pub async fn execute_batch(
             learn_animation(platform, ctx, 4).await;
         } else if let Some(luma) = grab_luma(platform, ctx).await {
             ctx.watch.saw(&luma);
+            if !ctx.watch.has_ambient() {
+                untouched = Some((luma, Instant::now()));
+            }
         }
     }
 
@@ -189,6 +210,7 @@ pub async fn execute_batch(
         }
     }
 
+    let mut hint = None;
     let screen_changed = if ctx.mode == ExecutionMode::Background
         && sends_input
         && outcomes.iter().all(|o| o.ok)
@@ -201,6 +223,12 @@ pub async fn execute_batch(
                 ctx.watch.saw(&after);
                 changed = ctx.watch.reacted(&after);
                 if changed == Some(true) {
+                    if let Some((before, at)) = &untouched
+                        && changes_as_much_untouched(platform, ctx, before, &after, at.elapsed()).await
+                    {
+                        changed = None;
+                        hint = Some(SCREEN_CHANGES_BY_ITSELF_HINT.to_string());
+                    }
                     break;
                 }
             }
@@ -218,8 +246,24 @@ pub async fn execute_batch(
         failed_reason,
         checkpoints,
         screen_changed,
-        hint: (screen_changed == Some(false)).then(|| BACKGROUND_NO_EFFECT_HINT.to_string()),
+        hint: hint.or_else(|| (screen_changed == Some(false)).then(|| BACKGROUND_NO_EFFECT_HINT.to_string())),
     }
+}
+
+/// Whether the picture goes on changing without input about as much as it did from `before` to
+/// `after`, over the same `time`. Then that change says nothing about the input.
+async fn changes_as_much_untouched(
+    platform: &Arc<dyn DesktopPlatform>,
+    ctx: &ExecutionContext,
+    before: &zeroframe_core::LumaGrid,
+    after: &zeroframe_core::LumaGrid,
+    time: Duration,
+) -> bool {
+    tokio::time::sleep(time.min(Duration::from_millis(CONTROL_MS))).await;
+    let Some(later) = grab_luma(platform, ctx).await else { return false };
+    let none = MotionMask::for_grid(after);
+    let changed = |a, b| change_score(a, b, &none).outside;
+    changed(after, &later) * 2 >= changed(before, after)
 }
 
 async fn grab_luma(

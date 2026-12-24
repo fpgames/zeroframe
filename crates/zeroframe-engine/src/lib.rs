@@ -8,6 +8,7 @@ pub mod reviewer;
 pub mod runner;
 pub mod screen;
 pub mod suite;
+pub mod taken;
 pub mod text_cases;
 pub mod typed;
 

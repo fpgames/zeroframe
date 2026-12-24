@@ -78,6 +78,8 @@ impl Refused {
         let settled = match claim {
             // Screenshots cannot tell, or show no more than the time before. Trying on could only
             // spoil what was done.
+            // What the app did wrong stays wrong, too: a tester that goes on may cover it up.
+            Claim::Done(_) if failed => matches!(cause, Some(Cause::App(_))),
             Claim::Done(_) => open.is_some() && (matches!(cause, Some(Cause::Unclear(_))) || self.open == open),
             Claim::Fail(_) if all_met => std::mem::replace(&mut self.disputed, true),
             Claim::Fail(_) => slip.is_none(),
@@ -88,9 +90,10 @@ impl Refused {
             let summary = match (claim, slip) {
                 (_, Some(why)) => format!("NOT CONFIRMED: the test was not carried out right: {why}. Open: {list}"),
                 (Claim::Fail(said), None) if failed => format!("FAIL: {said}"),
-                (Claim::Done(_), None) if failed => {
-                    format!("FAIL: expectations not shown on screen after {} claims: {list}", self.count)
-                }
+                (Claim::Done(_), None) if failed => match cause {
+                    Some(Cause::App(why)) if !why.is_empty() => format!("FAIL: {why}. {list}"),
+                    _ => format!("FAIL: expectations not shown on screen after {} claims: {list}", self.count),
+                },
                 (Claim::Fail(said), None) if all_met => {
                     format!("NOT CONFIRMED: the tester reported \"{said}\", but the reviewer found every check met")
                 }
@@ -184,6 +187,13 @@ mod tests {
             let end = Refused::default().weigh(&fail(), &checks(&["pass", "fail"]), cause.as_ref(), false);
             assert_eq!(end, Next::Stop { summary: "FAIL: wrong total".into(), inconclusive: false });
         }
+        // Also when the tester did not notice it: going on, it might make up for what the app got wrong.
+        let app = Some(Cause::App("five presses, four digits".into()));
+        let Next::Stop { summary, inconclusive } = Refused::default().weigh(&done(), &checks(&["pass", "fail"]), app.as_ref(), false) else {
+            panic!("the run goes on")
+        };
+        assert!(!inconclusive && summary.starts_with("FAIL: five presses, four digits"), "{summary}");
+        assert!(matches!(Refused::default().weigh(&done(), &checks(&["fail"]), None, false), Next::GoOn(_)));
         // One nobody can see is left to a person.
         assert_eq!(stops(&Refused::default().weigh(&fail(), &checks(&["unsure"]), None, false)), Some(true));
     }

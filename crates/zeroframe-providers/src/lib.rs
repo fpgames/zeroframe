@@ -64,6 +64,10 @@ pub trait VisionProvider: Send + Sync {
     fn coord_space(&self) -> CoordSpace;
     fn auth_mode(&self) -> AuthMode;
 
+    /// Get ready for the first request, which is known to come later. Whatever goes wrong here goes
+    /// wrong again, and is reported, when that request is made.
+    async fn prepare(&self) {}
+
     /// Stream model text deltas incrementally so actions can execute line-by-line during generation.
     async fn stream(&self, req: VisionRequest) -> Result<TextStream>;
 }

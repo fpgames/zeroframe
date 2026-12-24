@@ -14,13 +14,14 @@ use futures_util::StreamExt;
 use uuid::Uuid;
 
 use crate::executor::{
-    ActionOutcome, BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused,
+    ActionOutcome, BACKGROUND_NO_EFFECT_HINT, ExecutionContext, background_input_ignored, bind_target, ensure_target_focused,
     execute_action, wait_for_screen_stable,
 };
 use crate::prompt::{build_system_prompt, build_user_prompt};
 use crate::claim::{Claim, Next, Refused};
 use crate::click_guard::{ClickCheck, ClickGuard};
 use crate::review::{CheckItem, KeyframeLog, ReviewMode, checklist, input_log_line, review_log};
+use crate::taken::TakenInput;
 use crate::typed::TypedText;
 use crate::reviewer::{ReviewInput, ReviewOutput, review};
 use crate::screen::{Reacted, ScreenWatch};
@@ -57,9 +58,8 @@ pub struct RunOptions {
     pub game_testing: bool,
     pub trace_dir: Option<PathBuf>,
     /// Hold back a click whose target changed since the screenshot it was planned on (see
-    /// [`crate::click_guard`]). `None`: only clicks that follow another input of the same reply,
-    /// whose effect the agent has not seen. Off: the comparison is only recorded.
-    pub click_guard: Option<bool>,
+    /// [`crate::click_guard`]). Off: the comparison is only recorded.
+    pub click_guard: bool,
 }
 
 impl Default for RunOptions {
@@ -81,7 +81,7 @@ impl Default for RunOptions {
             settle_timeout_ms: 900,
             freeze_threshold_steps: 4,
             game_testing: true,
-            click_guard: None,
+            click_guard: true,
             trace_dir: None,
         }
     }
@@ -150,6 +150,10 @@ impl AgentRunner {
             });
         }
 
+        // The reviewer is needed at the end; starting it can take seconds.
+        let reviewer = self.reviewer.clone();
+        let ready = tokio::spawn(async move { reviewer.prepare().await });
+
         let checks = checklist(&opts.task, &opts.preconditions, &opts.checked_steps, &opts.expectations);
         let mut input_log: Vec<String> = Vec::new();
 
@@ -170,6 +174,7 @@ impl AgentRunner {
         let mut passed = false;
         // Nothing showed the app at fault.
         let mut inconclusive = false;
+        let mut taken = TakenInput::default();
         let mut summary = String::new();
         let mut cached_frame: Option<CapturedFrame> = None;
         let mut last_step = 0u32;
@@ -241,9 +246,29 @@ impl AgentRunner {
                 screen_reactions += 1;
             }
 
+            if let Some(shown) = shown {
+                taken.looked(shown != Reacted::No);
+            }
+
             match reacted {
                 Some(false) => {
                     unchanged_streak += 1;
+                    if unchanged_streak >= opts.freeze_threshold_steps
+                        && opts.mode == ExecutionMode::Background
+                        && taken.never_taken()
+                    {
+                        summary = background_input_ignored(unchanged_streak);
+                        inconclusive = true;
+                        anomalies.push(summary.clone());
+                        if let Some(ref mut rec) = trace {
+                            let _ = rec.record(&TraceEvent::Anomaly {
+                                step,
+                                kind: AnomalyKind::InputBlocked,
+                                detail: summary.clone(),
+                            });
+                        }
+                        break;
+                    }
                     if unchanged_streak >= opts.freeze_threshold_steps {
                         let mut msg = format!(
                             "Input had no visible effect across {unchanged_streak} consecutive steps (screen's own animation ignored; possible game freeze or blocked input)"
@@ -451,6 +476,7 @@ impl AgentRunner {
                     .await;
                     if action.is_input() {
                         clicks.sent(planned, &outcome, trace.as_mut());
+                        taken.sent(&action);
                     }
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
                     typed_text.after_action(&action, &outcome);
@@ -624,6 +650,8 @@ impl AgentRunner {
             let _ = rec.save_html_report(&report);
             let _ = rec.save_junit_xml(&report);
         }
+        // A run may end sooner than that: leave nothing half started behind.
+        let _ = ready.await;
 
         Ok(report)
     }

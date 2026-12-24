@@ -105,8 +105,7 @@ pub enum ClickCheck {
 
 /// Checks the clicks of a run. One per run.
 pub struct ClickGuard {
-    /// `None`: only clicks that follow another input of the same reply are guarded.
-    guard: Option<bool>,
+    enabled: bool,
     next_id: u32,
     reply: u32,
     /// Where this reply clicked so far.
@@ -188,9 +187,9 @@ fn moved(a: &CaptureMapping, b: &CaptureMapping) -> bool {
 }
 
 impl ClickGuard {
-    pub fn new(guard: Option<bool>) -> Self {
+    pub fn new(enabled: bool) -> Self {
         Self {
-            guard,
+            enabled,
             next_id: 1,
             reply: 0,
             clicked: Vec::new(),
@@ -200,12 +199,6 @@ impl ClickGuard {
             looks: Vec::new(),
             stale: Vec::new(),
         }
-    }
-
-    /// Whether the next click is held back if its target changed. The agent has not seen what the
-    /// earlier inputs of the same reply did.
-    fn guards(&self) -> bool {
-        self.guard.unwrap_or(self.last_input.is_some())
     }
 
     /// The agent is shown a new screen for its next reply.
@@ -230,7 +223,7 @@ impl ClickGuard {
             return ClickCheck::NotAClick;
         }
         let decided_ms = unix_ms();
-        let guard = self.guards();
+        let guard = self.enabled;
         // Otherwise the animation would pass for a changed target. (The executor does the same
         // before any input: this only does it earlier.)
         learn_if_unknown(platform, ctx).await;
@@ -425,17 +418,16 @@ impl ClickGuard {
 
     /// A click held back: recorded, nothing sent.
     pub fn held(&mut self, planned: PlannedClick, trace: Option<&mut TestTraceRecorder>) {
-        record_click(&planned, false, None, self.guards(), trace);
+        record_click(&planned, false, None, self.enabled, trace);
     }
 
     /// An input was handed to the OS with `outcome`; `planned` if it was a click that was checked.
     pub fn sent(&mut self, planned: Option<PlannedClick>, outcome: &ActionOutcome, trace: Option<&mut TestTraceRecorder>) {
-        let guard = self.guards();
         self.last_input = Some(Instant::now());
         let Some(mut planned) = planned else { return };
         if !outcome.ok || outcome.blocked {
             planned.reason = Some(outcome.error.clone().unwrap_or_else(|| "the click failed".into()));
-            record_click(&planned, false, None, guard, trace);
+            record_click(&planned, false, None, self.enabled, trace);
             return;
         }
         self.clicked.push(planned.at);
@@ -446,7 +438,7 @@ impl ClickGuard {
             self.looks.push((planned.at, look));
         }
         self.pointer = Some(planned.at);
-        record_click(&planned, true, Some(unix_ms()), guard, trace);
+        record_click(&planned, true, Some(unix_ms()), self.enabled, trace);
     }
 }
 

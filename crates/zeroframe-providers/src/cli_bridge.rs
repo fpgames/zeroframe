@@ -370,6 +370,10 @@ impl VisionProvider for CodexCliProvider {
         AuthMode::SubscriptionCli
     }
 
+    async fn prepare(&self) {
+        let _ = self.server().await;
+    }
+
     async fn stream(&self, req: VisionRequest) -> Result<TextStream> {
         let prompt = format!(
             "{}\n\nDo not run commands or read files. Reply only in the format asked for.\n\n{}",

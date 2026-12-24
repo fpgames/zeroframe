@@ -1,3 +1,4 @@
+pub mod connector;
 pub mod mock;
 
 #[cfg(target_os = "macos")]

@@ -28,12 +28,13 @@ use zeroframe_platform::DesktopPlatform;
 use zeroframe_providers::{ResolvedProvider, VisionProvider, ZeroFrameConfig, build_provider};
 
 use crate::executor::{
-    BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused, execute_action,
+    BACKGROUND_NO_EFFECT_HINT, ExecutionContext, background_input_ignored, bind_target, ensure_target_focused, execute_action,
     learn_animation,
 };
 use crate::review::ReviewMode;
 use crate::runner::{AgentRunner, RunOptions};
 use crate::screen::ScreenWatch;
+use crate::taken::TakenInput;
 
 fn is_live_mode(mode: ExecutionMode) -> bool {
     matches!(mode, ExecutionMode::Background | ExecutionMode::Foreground)
@@ -263,8 +264,7 @@ pub struct TestSuiteSpec {
     /// Default for every case's `review` (`standard`, `describe` or `close_look`).
     #[serde(default)]
     pub review: Option<ReviewMode>,
-    /// Default for every case's `click_guard` (not set: only clicks that follow another input of
-    /// the same reply).
+    /// Default for every case's `click_guard` (on).
     #[serde(default)]
     pub click_guard: Option<bool>,
     pub cases: Vec<SuiteCaseSpec>,
@@ -655,6 +655,9 @@ impl SuiteRunner {
         let mut unchanged_streak = 0u32;
         let mut crashed = false;
         let mut frozen = false;
+        // Background input the app never showed any reaction to.
+        let mut ignored: Option<String> = None;
+        let mut taken = TakenInput::default();
         let mut explicit_fail: Option<String> = None;
         let mut explicit_done: Option<String> = None;
 
@@ -841,10 +844,14 @@ impl SuiteRunner {
                         ctx.watch.observed(&frame.luma);
                         if meaningful_change {
                             saw_change = true;
+                            taken.sent(&action);
+                            taken.looked(true);
                             screen_reactions += 1;
                             unchanged_streak = 0;
                         } else {
                             unchanged_streak += 1;
+                            taken.sent(&action);
+                            taken.looked(false);
                         }
                         if let Some(ref mut rec) = trace {
                             let shot = if delta.is_some() || unchanged_streak == 1 {
@@ -868,6 +875,19 @@ impl SuiteRunner {
                         if spec.freeze_threshold_steps > 0
                             && unchanged_streak >= spec.freeze_threshold_steps
                         {
+                            if mode == ExecutionMode::Background && taken.never_taken() {
+                                let msg = background_input_ignored(unchanged_streak);
+                                anomalies.push(msg.clone());
+                                if let Some(ref mut rec) = trace {
+                                    let _ = rec.record(&TraceEvent::Anomaly {
+                                        step,
+                                        kind: AnomalyKind::InputBlocked,
+                                        detail: msg.clone(),
+                                    });
+                                }
+                                ignored = Some(msg);
+                                break;
+                            }
                             frozen = true;
                             let mut msg = format!(
                                 "Possible game freeze: {unchanged_streak} consecutive interactive steps produced zero visual change"
@@ -912,7 +932,7 @@ impl SuiteRunner {
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
-        let mut passed = explicit_fail.is_none();
+        let mut passed = explicit_fail.is_none() && ignored.is_none();
         if crashed && case.expect.no_crash {
             passed = false;
         }
@@ -932,7 +952,10 @@ impl SuiteRunner {
             trace.as_mut(),
         );
 
-        let summary = if let Some(fail) = explicit_fail {
+        let inconclusive = ignored.is_some() && !crashed;
+        let summary = if let Some(why) = ignored.filter(|_| inconclusive) {
+            why
+        } else if let Some(fail) = explicit_fail {
             format!("FAIL: {fail}")
         } else if !passed {
             anomalies
@@ -949,7 +972,7 @@ impl SuiteRunner {
             run_id: slug.to_string(),
             task: case.name.clone(),
             passed,
-            inconclusive: false,
+            inconclusive,
             total_steps: step,
             total_actions,
             total_ms,
@@ -1084,7 +1107,7 @@ impl SuiteRunner {
             freeze_threshold_steps: spec.freeze_threshold_steps,
             game_testing: true,
             trace_dir: output_dir.map(Path::to_path_buf),
-            click_guard: opts.click_guard_override.or(case.click_guard).or(spec.click_guard),
+            click_guard: opts.click_guard_override.or(case.click_guard).or(spec.click_guard).unwrap_or(true),
             ..Default::default()
         };
 

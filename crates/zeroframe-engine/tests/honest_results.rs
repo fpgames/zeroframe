@@ -23,6 +23,8 @@ struct Scripted {
     requests: Mutex<Vec<VisionRequest>>,
     /// How long the agent thinks before each reply; the runner watches the screen meanwhile.
     think: Duration,
+    /// How many requests had been made when it was asked to get ready.
+    prepared_at: Mutex<Vec<usize>>,
     /// Called with the agent's turn (from 0) when its request arrives.
     on_turn: Option<Box<dyn Fn(usize) + Send + Sync>>,
 }
@@ -47,6 +49,7 @@ impl Scripted {
             reviewer,
             turns: Mutex::new((0, 0)),
             requests: Mutex::new(Vec::new()),
+            prepared_at: Mutex::new(Vec::new()),
             think: Duration::from_millis(think_ms),
             on_turn,
         })
@@ -84,6 +87,9 @@ impl VisionProvider for Scripted {
     }
     fn auth_mode(&self) -> AuthMode {
         AuthMode::Local
+    }
+    async fn prepare(&self) {
+        self.prepared_at.lock().unwrap().push(self.requests.lock().unwrap().len());
     }
     async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
         let review = is_review(&req);
@@ -208,23 +214,24 @@ async fn wait_stable_settles_on_a_looping_animation() {
 async fn freeze_is_reported_when_input_stops_having_an_effect_on_an_animated_screen() {
     let mock = Arc::new(MockPlatform::new());
     mock.set_animated(true);
-    mock.set_frozen(true);
-    let provider = Scripted::new(vec!["click 500 500\n"], vec![]);
+    let m = mock.clone();
+    // The first click works, then the game hangs.
+    let provider = Scripted::thinking(vec!["click 500 500\n"], 0, Some(Box::new(move |turn| m.set_frozen(turn > 0))));
     let runner = AgentRunner::new(mock.clone(), provider.clone());
     let report = runner
         .run(
             RunOptions {
                 freeze_threshold_steps: 3,
-                max_steps: 5,
+                max_steps: 6,
                 ..opts("press start")
             },
             Arc::new(AtomicBool::new(false)),
         )
         .await
         .unwrap();
-    assert!(!report.passed);
+    assert!(!report.passed && !report.inconclusive, "{report:#?}");
     assert!(report.anomalies.iter().any(|a| a.contains("freeze")), "{report:#?}");
-    assert!(provider.agent_prompts()[1].contains("reacted to your last inputs: NO"));
+    assert!(provider.agent_prompts()[2].contains("reacted to your last inputs: NO"));
 
     // The same animation with input that works is not a freeze.
     let mock = Arc::new(MockPlatform::new());
@@ -737,7 +744,7 @@ async fn review_of(agent: Vec<&'static str>, mock: MockPlatform, trace_dir: Opti
                 trace_dir,
                 max_steps: 3,
                 // Every input changes the mock's whole screen.
-                click_guard: Some(false),
+                click_guard: false,
                 ..opts("log in")
             },
             Arc::new(AtomicBool::new(false)),
@@ -793,7 +800,7 @@ async fn an_old_value_cited_as_a_failure_is_not_a_failure_when_the_closer_look_s
                 preconditions: vec!["Logged in with account test02".into()],
                 expectations: vec!["The lobby is shown".into()],
                 review_mode: zeroframe_engine::ReviewMode::CloseLook,
-                click_guard: Some(false),
+                click_guard: false,
                 ..opts("log in")
             },
             Arc::new(AtomicBool::new(false)),
@@ -902,7 +909,7 @@ async fn guarded(mock: &Arc<MockPlatform>, provider: &Arc<Scripted>, on: bool) -
     let dir = std::env::temp_dir().join(format!("zf-click-{}", uuid::Uuid::new_v4()));
     let _ = AgentRunner::new(mock.clone(), provider.clone())
         .run(
-            RunOptions { click_guard: Some(on), trace_dir: Some(dir.clone()), ..opts("open the map") },
+            RunOptions { click_guard: on, trace_dir: Some(dir.clone()), ..opts("open the map") },
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -1108,6 +1115,8 @@ cases:
     assert!(!report.cases[0].report.passed, "{report:#?}");
     assert_eq!((tester.reviews(), reviewer.reviews()), (0, 1));
     assert!(reviewer.agent_prompts().is_empty(), "the reviewer must not play");
+    // It gets ready while the tester plays.
+    assert_eq!(*reviewer.prepared_at.lock().unwrap(), [0]);
     // Only the reviewer is given time to think.
     assert!(tester.requests.lock().unwrap().iter().all(|r| !r.thorough));
     assert!(reviewer.requests.lock().unwrap().iter().all(|r| r.thorough));
@@ -1183,39 +1192,6 @@ async fn a_reported_failure_counts_once_the_reviewer_has_seen_it() {
 }
 
 #[tokio::test]
-async fn unless_told_otherwise_only_a_click_after_an_unseen_input_is_held_back() {
-    // Something appears over the target while the model thinks: only the full guard looks.
-    let run = |script: Vec<&'static str>, patch: bool| async move {
-        let mock = Arc::new(MockPlatform::new());
-        let m = mock.clone();
-        let provider = Scripted::thinking(
-            script,
-            0,
-            Some(Box::new(move |turn| {
-                if patch && turn == 0 {
-                    m.set_patch(Some((Rect::new(560.0, 300.0, 160.0, 120.0), 220)));
-                }
-            })),
-        );
-        let dir = std::env::temp_dir().join(format!("zf-follow-{}", uuid::Uuid::new_v4()));
-        AgentRunner::new(mock, provider)
-            .run(RunOptions { trace_dir: Some(dir.clone()), ..opts("open the map") }, Arc::new(AtomicBool::new(false)))
-            .await
-            .unwrap();
-        let clicks = click_events(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        clicks
-    };
-    let clicks = run(vec!["click 500 500\n", "fail \"end\"\n"], true).await;
-    assert_eq!(were_sent(&clicks), [true], "{clicks:#?}");
-    assert_eq!(clicks[0]["guard"], false);
-    // The first press changes the whole screen, the second was planned without seeing that.
-    let clicks = run(vec!["press enter\nclick 500 500\n", "fail \"end\"\n"], false).await;
-    assert_eq!(were_sent(&clicks), [false], "{clicks:#?}");
-    assert_eq!(clicks[0]["guard"], true);
-}
-
-#[tokio::test]
 async fn a_button_that_is_no_longer_lit_by_the_pointer_is_not_held_back() {
     // `=` is lit in the screenshot taken after it was pressed. The next reply presses another key
     // first, so the light is gone when `=` follows.
@@ -1280,4 +1256,70 @@ async fn every_picture_the_reviewer_was_shown_is_kept() {
 fn rglob(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
     entries.flat_map(|p| if p.is_dir() { rglob(&p) } else { vec![p] }).collect()
+}
+
+#[tokio::test]
+async fn a_fault_of_the_app_ends_the_run_even_if_the_tester_saw_none() {
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "done \"55555\"\n", "click 500 500\n", "done \"55555\"\n"],
+        // One more press would make up for the one the app lost.
+        vec!["fail 1 #2 \"5555\"\ncause app \"five presses, four digits\"\n", "pass 1 #1,#3 \"55555\"\n"],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(opts("press 5 five times"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(!report.passed && !report.inconclusive, "{report:#?}");
+    assert_eq!((report.total_steps, provider.reviews()), (2, 1));
+    assert!(report.summary.contains("five presses, four digits"), "{}", report.summary);
+}
+
+#[tokio::test]
+async fn an_app_that_ignores_background_input_is_not_called_frozen() {
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_frozen(true);
+    let provider = Scripted::new(vec!["click 500 500\n"], vec![]);
+    let report = AgentRunner::new(mock, provider.clone())
+        .run(RunOptions { freeze_threshold_steps: 3, ..opts("press start") }, Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(!report.passed && report.inconclusive, "{report:#?}");
+    assert!(report.summary.contains("--foreground"), "{}", report.summary);
+    assert!(!report.anomalies.iter().any(|a| a.contains("freeze")), "{report:#?}");
+    // It ends there instead of trying to the last step.
+    assert_eq!(provider.agent_prompts().len(), 3);
+}
+
+#[tokio::test]
+async fn a_picture_that_drifts_by_itself_is_not_taken_for_a_reaction() {
+    // The app ignores the click while a part of its picture slowly brightens, too slowly to be seen
+    // moving from one look to the next.
+    let mock = Arc::new(MockPlatform::new());
+    let area = Rect::new(400.0, 200.0, 400.0, 300.0);
+    mock.set_frozen(true);
+    mock.set_patch(Some((area, 40)));
+    let drifting = Arc::new(AtomicBool::new(true));
+    let (m, on) = (mock.clone(), drifting.clone());
+    let drift = std::thread::spawn(move || {
+        let start = Instant::now();
+        while on.load(Ordering::Relaxed) {
+            // 80 levels a second.
+            m.set_patch(Some((area, 40 + (start.elapsed().as_millis() / 12).min(200) as u8)));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    });
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Background).await;
+    let res = execute_batch(&platform, &ctx, &script("click 100 100"), &mut WaitBudget::zero(), &AtomicBool::new(false), 1, None).await;
+    drifting.store(false, Ordering::Relaxed);
+    drift.join().unwrap();
+    assert_ne!(res.screen_changed, Some(true), "{res:#?}");
+    assert!(res.hint.is_some(), "{res:#?}");
+
+    // A click that does something still shows, at once.
+    let mock = Arc::new(MockPlatform::new());
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Background).await;
+    let res = execute_batch(&platform, &ctx, &script("click 100 100"), &mut WaitBudget::zero(), &AtomicBool::new(false), 1, None).await;
+    assert_eq!((res.screen_changed, res.hint.is_none()), (Some(true), true), "{res:#?}");
 }

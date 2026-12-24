@@ -174,7 +174,7 @@ enum Command {
         #[arg(long)]
         review: Option<String>,
         /// Hold back a click when its target changed since the screenshot it was planned on
-        /// (over the suite file; also ZEROFRAME_CLICK_GUARD=1)
+        /// (the default; over the suite file)
         #[arg(long, conflicts_with = "no_click_guard")]
         click_guard: bool,
         /// Only record the click checks, whatever the suite file says
@@ -212,8 +212,7 @@ enum Command {
         #[arg(long)]
         review: Option<String>,
         /// Hold back a click when its target changed since the screenshot it was planned on
-        /// (also ZEROFRAME_CLICK_GUARD=1; default: only a click that follows another input of the
-        /// same reply)
+        /// (the default)
         #[arg(long, conflicts_with = "no_click_guard")]
         click_guard: bool,
         /// Never hold a click back, only record the click checks
@@ -709,7 +708,7 @@ async fn main() -> Result<()> {
                 max_steps,
                 trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
                 review_mode,
-                click_guard: click_guard_choice(click_guard, no_click_guard),
+                click_guard: click_guard_choice(click_guard, no_click_guard).unwrap_or(true),
                 ..Default::default()
             };
             let stop = Arc::new(AtomicBool::new(false));
@@ -955,13 +954,16 @@ async fn run_benchmarks(platform: &Arc<dyn DesktopPlatform>, frames: usize) -> R
     Ok(())
 }
 
-/// What the flags say, else `ZEROFRAME_CLICK_GUARD=1` (or `true`, `on`); `None`: not asked for.
+/// What the flags say, else `ZEROFRAME_CLICK_GUARD` (`1` or `0`); `None`: not asked for.
 fn click_guard_choice(on: bool, off: bool) -> Option<bool> {
-    let env = || {
-        std::env::var("ZEROFRAME_CLICK_GUARD")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-    };
-    if off { Some(false) } else { (on || env()).then_some(true) }
+    if on || off {
+        return Some(on);
+    }
+    match std::env::var("ZEROFRAME_CLICK_GUARD").ok()?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 fn parse_review_mode(s: &str) -> Result<ReviewMode> {

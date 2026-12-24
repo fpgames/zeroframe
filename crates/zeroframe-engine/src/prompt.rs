@@ -53,6 +53,7 @@ fail "<reason>"                  bug/crash/assertion failed
 Rules:
 - Emit every certain action visible on this screen in order, then stop so you see the updated screen.
 - Stop immediately after an action that opens a new menu, scene, or loading screen.
+- The screenshot shows what your last inputs did once the screen had settled. Begin a reply with a wait only if something is still to come, e.g. a loading screen that has not finished.
 - For game movement or camera control, prefer `hold <key> <ms>` and `aim <dx> <dy>`.
 - Recent actions show results. "FAILED", "TIMED OUT" or "did not react" mean it did not work: do not assume it did.
 - A result that is not as expected may be your own slip: compare what you sent with the task first, and put a slip right or do that part again.
@@ -106,6 +107,7 @@ const JUDGING: &str = r#"- Judge what a check is meant to establish, as a sensib
 - What a check says was done must really have happened during the run, steps in their order; that things look right in the end does not show it. How it was triggered does not matter, unless the check is about that.
 - The inputs tell what was sent, the screenshots what came of it: together they are the evidence. pass only when they show everything the check asks for.
 - For something that changes, cite a screenshot before it and one after it that visibly differ, in that order.
+- An input that something on the screen was in the way of, such as a dialog that had just come up, did not reach its target. Noticing that and repeating it is up to the tester: what follows from the missing input is no fault of the app.
 - A slip the tester put right later in the run does not count against a check. What the app did wrong does, even if it went right another time.
 - How things end is judged by the last screenshot: a result reached during the run and undone since does not hold.
 - Tell a screenshot by what is on it, not by the step it was taken at.

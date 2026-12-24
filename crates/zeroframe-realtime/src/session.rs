@@ -19,9 +19,11 @@ use zeroframe_engine::claim::{Claim, Next, Refused};
 use zeroframe_engine::prompt::{build_verify_system_prompt, build_verify_user_prompt, parse_cause, parse_verdicts};
 use zeroframe_engine::review::{ReviewMode, checklist, input_log_line, review_log};
 use zeroframe_engine::screen::Reacted;
+use zeroframe_engine::taken::TakenInput;
 use zeroframe_engine::{
     ExecutionContext, KeyframeLog, ScreenWatch, TypedText, bind_target, build_system_prompt, build_user_prompt,
-    ensure_target_focused, execute_action, executor::wait_for_screen_stable,
+    ensure_target_focused, execute_action,
+    executor::{background_input_ignored, wait_for_screen_stable},
 };
 use zeroframe_platform::DesktopPlatform;
 
@@ -193,6 +195,7 @@ impl RealtimeAgentRunner {
         let mut refused = Refused::default();
         // Nothing showed the app at fault.
         let mut inconclusive = false;
+        let mut taken = TakenInput::default();
         let mut keyframes = KeyframeLog::default();
         let mut typed_text = TypedText::default();
         let mut screen_reactions = 0u32;
@@ -261,6 +264,19 @@ impl RealtimeAgentRunner {
                 Some(false) => unchanged_streak += 1,
                 Some(true) => unchanged_streak = 0,
                 None => {}
+            }
+            if let Some(shown) = shown {
+                taken.looked(shown != Reacted::No);
+            }
+            if opts.mode == ExecutionMode::Background
+                && taken.never_taken()
+                && opts.freeze_threshold_steps > 0
+                && unchanged_streak >= opts.freeze_threshold_steps
+            {
+                summary = background_input_ignored(unchanged_streak);
+                inconclusive = true;
+                anomalies.push(summary.clone());
+                break;
             }
             if shown.is_some() {
                 last_reacted = shown;
@@ -444,6 +460,7 @@ impl RealtimeAgentRunner {
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
                     typed_text.after_action(&action, &outcome);
                     if action.is_input() {
+                        taken.sent(&action);
                         step_inputs += 1;
                         if step_inputs == 1 {
                             // What the screen did by itself before this step's first input.
