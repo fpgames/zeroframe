@@ -11,6 +11,11 @@
 //! effect is still unknown, not repeated in the same reply after it did nothing, and never sent a
 //! third time after two did nothing.
 //!
+//! Many game screens twitch now and then (a glint every few seconds, a flickering outline, drifting
+//! sparks), too rarely to be learned beforehand. A small change away from the target therefore only
+//! counts as the click's effect once it has stayed for a moment ([`HOLD_MS`]); a large one, or one
+//! right at the target, counts at once. Places that were seen twitching are left out from then on.
+//!
 //! The area around the target is compared leaving out only what animates on and on: a popup that
 //! appeared while the agent was thinking still counts as a change. Before a click is held back
 //! for that, the area is watched for up to 0.4 s: if it never rests, it is animation that had not
@@ -27,7 +32,7 @@
 //! back or told to the agent: the two can be compared on equal terms.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zeroframe_core::motion::{CHANGE_DELTA, MOTION_DELTA};
@@ -57,6 +62,16 @@ const TARGET_CHANGED_SHARE: f32 = 0.25;
 const SAME_TARGET: (f64, f64) = (0.016, 0.02);
 /// Cells that must change, beyond the screen's own animation, for a click to have done something.
 const EFFECT_CELLS: usize = 16;
+/// A change of up to this many cells (1% of the picture) away from the target may be the screen's
+/// own: it has to stay to count.
+const SMALL_CHANGE_CELLS: usize = 400;
+/// How long it has to stay: longer than a glint or flicker lasts.
+pub const HOLD_MS: u64 = 700;
+/// Cells this close to the target (columns, rows) are where a click's own effect shows.
+const NEAR_TARGET: (isize, isize) = (16, 12);
+/// Fewest looks in a row that must show a change for it to have stayed. On a busy computer looks
+/// come seldom, and two may each catch a twitch of their own.
+const MIN_LOOKS: u32 = 3;
 /// Around the pointer, on whole-display captures that show it, changes do not count.
 const POINTER_RADIUS: isize = 2;
 /// Clicks without effect on one target and screen after which a further click is refused.
@@ -92,34 +107,185 @@ impl Effect {
     }
 }
 
+/// What a sent click does to the screen, worked out look by look.
 #[derive(Debug)]
 struct EffectState {
     effect: Effect,
     how: &'static str,
     /// Changed cells when the change was seen.
     cells: Option<u32>,
+    /// The screen right before the click, and what animates on it.
+    before: LumaGrid,
+    mask: MotionMask,
+    at: (f64, f64),
+    /// The agent's screenshot, when other inputs were sent since. Small places that go back to how
+    /// it shows them may have been caught twitching right before the click.
+    rest: Option<LumaGrid>,
+    /// An earlier click was still unanswered when it was sent.
+    overlapped: bool,
+    /// Another input was sent after it: what changes from then on is not its doing.
+    followed: bool,
+    /// Per cell: 1 + the time it changed and the number of that look, while it stays changed;
+    /// 0 otherwise.
+    since: Vec<(u32, u32)>,
+    /// A small change away from the target is on show, first seen at this time: not known yet
+    /// whether it stays.
+    small: Option<u64>,
+    last_look: u64,
+    looks: u32,
+    /// Cells that changed and went back by themselves.
+    flicker: Option<MotionMask>,
 }
 
+const OVERLAPPED: &str = "the screen changed, but an earlier click was still unanswered when this one was sent";
+const WENT_BACK: &str = "a small place away from the target went back to how the screenshot showed it: maybe the end of a twitch";
+const WENT_AWAY: &str = "only small changes away from the target, which went away again";
+
 impl EffectState {
+    fn new(before: LumaGrid, mask: MotionMask, at: (f64, f64), overlapped: bool) -> Self {
+        Self {
+            effect: Effect::Pending,
+            how: "",
+            cells: None,
+            since: vec![(0, 0); before.samples.len()],
+            before,
+            mask,
+            at,
+            rest: None,
+            overlapped,
+            followed: false,
+            small: None,
+            last_look: 0,
+            looks: 0,
+            flicker: None,
+        }
+    }
+
     /// Settle a pending effect; a settled one stays as it is.
     fn settle(&mut self, effect: Effect, how: &'static str) {
         if self.effect == Effect::Pending {
             self.effect = effect;
             self.how = how;
+            self.small = None;
+            self.since = Vec::new();
         }
     }
 
     /// The screen changed `ms` after the click, by `cells` cells.
-    fn changed(&mut self, ms: u64, cells: usize, overlapped: bool, how: &'static str) {
+    fn changed(&mut self, ms: u64, cells: usize, how: &'static str) {
         if self.effect == Effect::Pending {
-            self.effect = if overlapped { Effect::Unclear(ms) } else { Effect::Seen(ms) };
-            self.how = if overlapped { OVERLAPPED } else { how };
+            if self.overlapped {
+                self.settle(Effect::Unclear(ms), OVERLAPPED);
+            } else {
+                self.settle(Effect::Seen(ms), how);
+            }
             self.cells = Some(cells.min(u32::MAX as usize) as u32);
+            // Not the screen's own doing after all.
+            self.flicker = None;
+        }
+    }
+
+    /// How many cells `now` shows changed, when that is an effect beyond doubt: a large change, or
+    /// one right at the target.
+    fn plain_change(&self, now: &LumaGrid) -> Option<usize> {
+        let cells = changed_cells(&self.before, now, &self.mask);
+        if cells > SMALL_CHANGE_CELLS {
+            return Some(cells);
+        }
+        if cells < EFFECT_CELLS {
+            return None;
+        }
+        let near = (0..now.samples.len())
+            .filter(|&i| !self.mask.contains(i) && is_near(now, i, self.at))
+            .filter(|&i| now.samples[i].abs_diff(self.before.samples[i]) > CHANGE_DELTA)
+            .count();
+        (near >= EFFECT_CELLS).then_some(cells)
+    }
+
+    /// The screen `ms` after the click.
+    fn look(&mut self, now: &LumaGrid, ms: u64, how: &'static str) {
+        if self.effect != Effect::Pending {
+            return;
+        }
+        if !self.followed
+            && let Some(cells) = self.plain_change(now)
+        {
+            return self.changed(ms, cells, how);
+        }
+        if now.samples.len() != self.since.len() {
+            return;
+        }
+        if self.followed && changed_cells(&self.before, now, &self.mask) > SMALL_CHANGE_CELLS {
+            return self.settle(Effect::Unknown, "another input changed the screen before it was known whether a small change stays");
+        }
+        // Later changes are another input's doing, or too late to be told from a twitch.
+        let closed = self.followed || ms > EFFECT_WINDOW_MS;
+        let gap = ms.saturating_sub(self.last_look) > HOLD_MS;
+        self.last_look = ms;
+        self.looks += 1;
+        let stamp = ms.min(u32::MAX as u64 - 1) as u32 + 1;
+        let rest = self.rest.as_ref().filter(|r| r.samples.len() == now.samples.len());
+        let mut stayed: Vec<u32> = Vec::new();
+        let mut went_back = 0usize;
+        let (mut cells, mut first) = (0usize, u32::MAX);
+        for i in 0..self.since.len() {
+            let changed = now.samples[i].abs_diff(self.before.samples[i]) > CHANGE_DELTA && !self.mask.contains(i);
+            match (changed, self.since[i].0) {
+                (false, 0) => continue,
+                (false, _) => {
+                    self.since[i] = (0, 0);
+                    if !self.followed && !is_near(now, i, self.at) {
+                        self.flicker
+                            .get_or_insert_with(|| MotionMask::for_grid(now))
+                            .mark_disc((i % now.cols) as isize, (i / now.cols) as isize, 1);
+                    }
+                    continue;
+                }
+                (true, 0) if closed => continue,
+                (true, 0) => self.since[i] = (stamp, self.looks),
+                (true, _) if gap => self.since[i] = (stamp, self.looks),
+                (true, _) => {}
+            }
+            cells += 1;
+            let (from, look) = self.since[i];
+            first = first.min(from);
+            if stamp.saturating_sub(from) as u64 >= HOLD_MS && self.looks - look + 1 >= MIN_LOOKS {
+                if rest.is_some_and(|r| now.samples[i].abs_diff(r.samples[i]) <= CHANGE_DELTA) {
+                    went_back += 1;
+                } else {
+                    stayed.push(from);
+                }
+            }
+        }
+        if stayed.len() >= EFFECT_CELLS {
+            stayed.sort_unstable();
+            return self.changed(stayed[EFFECT_CELLS - 1] as u64 - 1, stayed.len(), "a small change that stayed");
+        }
+        if went_back >= EFFECT_CELLS {
+            return self.settle(Effect::Unknown, WENT_BACK);
+        }
+        self.small = (cells >= EFFECT_CELLS).then(|| first as u64 - 1);
+        if self.small.is_none() {
+            if self.followed {
+                self.settle(Effect::Unknown, "a small change went away again after another input followed");
+            } else if ms >= EFFECT_WINDOW_MS {
+                let how = if self.flicker.is_some() { WENT_AWAY } else { "within the effect window" };
+                self.settle(Effect::None, how);
+            }
+        }
+    }
+
+    /// Another input follows. Without any change so far, what this click did stays unknown; a small
+    /// change on show is still watched, to see whether it stays.
+    fn follow(&mut self, how: &'static str) {
+        if !self.followed {
+            self.followed = true;
+            if self.small.is_none() {
+                self.settle(Effect::Unknown, how);
+            }
         }
     }
 }
-
-const OVERLAPPED: &str = "the screen changed, but an earlier click was still unanswered when this one was sent";
 
 struct Attempt {
     id: u32,
@@ -132,29 +298,62 @@ struct Attempt {
     sent: Instant,
     sent_ms: u64,
     state: Arc<Mutex<EffectState>>,
-    /// Another input was sent after it: later changes are not its doing.
-    followed: bool,
-    /// An earlier click was still unanswered when it was sent.
-    overlapped: bool,
+    /// The click before it, when a small change was on show after that one and it was not known yet
+    /// whether it stays. If it does not, that click was in truth still unanswered.
+    after: Option<Arc<Mutex<EffectState>>>,
     reported: bool,
 }
 
 impl Attempt {
+    fn state(&self) -> MutexGuard<'_, EffectState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn effect(&self) -> Effect {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).effect
+        let effect = self.state().effect;
+        match effect {
+            Effect::Seen(ms) if self.before_it().is_some_and(|e| !matches!(e, Effect::Pending | Effect::Seen(_))) => Effect::Unclear(ms),
+            e => e,
+        }
     }
 
-    fn settle(&self, effect: Effect, how: &'static str) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).settle(effect, how);
+    /// What the click in `after` did.
+    fn before_it(&self) -> Option<Effect> {
+        self.after.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).effect)
     }
 
-    fn changed(&self, cells: usize, how: &'static str) {
-        let ms = self.since_sent();
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).changed(ms, cells, self.overlapped, how);
+    /// The effect, how it was told and how many cells had changed, for the record.
+    fn outcome(&self) -> (Effect, &'static str, Option<u32>) {
+        let effect = self.effect();
+        let st = self.state();
+        let how = if matches!(effect, Effect::Unclear(_)) { OVERLAPPED } else { st.how };
+        (effect, how, st.cells)
+    }
+
+    /// Nothing has shown yet, and no other input followed.
+    fn open(&self) -> bool {
+        let st = self.state();
+        st.effect == Effect::Pending && st.small.is_none() && !st.followed
+    }
+
+    /// A small change is on show, and it is not known yet whether it stays.
+    fn undecided(&self) -> bool {
+        let st = self.state();
+        st.effect == Effect::Pending && st.small.is_some()
     }
 
     fn since_sent(&self) -> u64 {
         self.sent.elapsed().as_millis() as u64
+    }
+
+    /// Mark what was seen twitching after this click, when the click itself did nothing.
+    fn mark_flicker(&self, mask: &mut MotionMask) {
+        let st = self.state();
+        if !matches!(st.effect, Effect::Seen(_) | Effect::Unclear(_))
+            && let Some(f) = &st.flicker
+        {
+            mask.union(f);
+        }
     }
 }
 
@@ -167,6 +366,8 @@ pub struct PlannedClick {
     observed: (u64, u64),
     preclick: Option<(u64, u64)>,
     before: Option<LumaGrid>,
+    /// The agent's screenshot, when other inputs were sent since.
+    rest: Option<LumaGrid>,
     mask: MotionMask,
     target_change: Option<f32>,
     attempt: u32,
@@ -202,6 +403,8 @@ pub struct ClickGuard {
     inputs: Arc<AtomicU64>,
     /// Clicks held back because their target's area had changed: where, and in which reply.
     stale: Vec<((f64, f64), u32)>,
+    /// An input was sent since the agent's latest screenshot.
+    input_since_look: bool,
 }
 
 fn unix_ms() -> u64 {
@@ -249,9 +452,36 @@ fn changed_cells(before: &LumaGrid, now: &LumaGrid, mask: &MotionMask) -> usize 
     change_score(before, now, mask).outside
 }
 
-/// Whether `now` differs from `before` beyond `mask`.
-fn reacted(before: &LumaGrid, now: &LumaGrid, mask: &MotionMask) -> bool {
-    changed_cells(before, now, mask) >= EFFECT_CELLS
+/// Whether the screen is another than `before`, beyond `mask`: cells that differ in `now` and, when
+/// given, also in the `earlier` look at it (a twitch is rarely on show in both).
+fn other_screen(before: &LumaGrid, now: &LumaGrid, earlier: Option<&LumaGrid>, mask: &MotionMask) -> bool {
+    let cells = changed_cells(before, now, mask);
+    let Some(earlier) = earlier.filter(|e| e.samples.len() == before.samples.len() && now.samples.len() == before.samples.len())
+    else {
+        return cells >= EFFECT_CELLS;
+    };
+    let differs = |g: &LumaGrid, i: usize| g.samples[i].abs_diff(before.samples[i]) > CHANGE_DELTA;
+    cells >= EFFECT_CELLS
+        && (0..before.samples.len()).filter(|&i| !mask.contains(i) && differs(now, i) && differs(earlier, i)).count() >= EFFECT_CELLS
+}
+
+/// Whether cell `i` lies where a click on `at` would show its own effect.
+fn is_near(g: &LumaGrid, i: usize, at: (f64, f64)) -> bool {
+    let (cx, cy) = cell_of(g, at);
+    ((i % g.cols) as isize - cx).abs() <= NEAR_TARGET.0 && ((i / g.cols) as isize - cy).abs() <= NEAR_TARGET.1
+}
+
+/// Mark the small changes away from `at` between two looks with no input in between: one of them
+/// caught the screen twitching. A larger change is a real one and stays visible.
+fn mark_twitch(mask: &mut MotionMask, a: &LumaGrid, b: &LumaGrid, at: (f64, f64)) {
+    if a.samples.len() != b.samples.len() || !(1..=SMALL_CHANGE_CELLS).contains(&changed_cells(a, b, mask)) {
+        return;
+    }
+    for i in 0..a.samples.len() {
+        if a.samples[i].abs_diff(b.samples[i]) > CHANGE_DELTA && !is_near(a, i, at) {
+            mask.mark_disc((i % a.cols) as isize, (i / a.cols) as isize, 1);
+        }
+    }
 }
 
 /// Two points close enough to aim at the same target.
@@ -278,6 +508,7 @@ impl ClickGuard {
             reply: 0,
             inputs: Arc::new(AtomicU64::new(0)),
             stale: Vec::new(),
+            input_since_look: false,
         }
     }
 
@@ -289,27 +520,41 @@ impl ClickGuard {
     /// and returns what to tell the agent (nothing with the guard off).
     pub fn observed(&mut self, frame: &CapturedFrame, step: u32, mut trace: Option<&mut TestTraceRecorder>) -> Vec<String> {
         self.reply += 1;
+        self.input_since_look = false;
         let mut lines = Vec::new();
         for a in self.attempts.iter_mut().filter(|a| !a.reported) {
-            let cells = if a.followed { 0 } else { changed_cells(&a.before, &frame.luma, &a.mask) };
-            let changed = cells >= EFFECT_CELLS;
-            match a.effect() {
-                Effect::Pending if changed => a.changed(cells, "by the next look"),
-                Effect::Pending if a.since_sent() >= EFFECT_WINDOW_MS => a.settle(Effect::None, "by the next look"),
-                Effect::Pending => continue,
-                Effect::None if changed => {
-                    // A slow screen (loading) reacted after the effect window.
-                    let mut st = a.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.effect = Effect::Pending;
-                    st.changed(a.sent.elapsed().as_millis() as u64, cells, a.overlapped, "late, by the next look");
+            {
+                // `frame` may be a little older than the watcher's latest look: only a change
+                // beyond doubt is read off it.
+                let mut st = a.state();
+                let plain = if st.followed { None } else { st.plain_change(&frame.luma) };
+                let ms = a.sent.elapsed().as_millis() as u64;
+                match (st.effect, plain) {
+                    (Effect::Pending, Some(cells)) => st.changed(ms, cells, "by the next look"),
+                    (Effect::Pending, None) if st.small.is_some() => {
+                        if self.enabled {
+                            lines.push(format!(
+                                "effect of `{}` (step {}): a small change away from the target; not known yet whether it stays",
+                                a.dsl, a.step
+                            ));
+                        }
+                        continue;
+                    }
+                    (Effect::Pending, None) if ms >= EFFECT_WINDOW_MS => st.settle(Effect::None, "by the next look"),
+                    (Effect::Pending, None) => continue,
+                    (Effect::None, Some(cells)) => {
+                        // A slow screen (loading) reacted after the effect window.
+                        st.effect = Effect::Pending;
+                        st.changed(ms, cells, "late, by the next look");
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if a.before_it() == Some(Effect::Pending) {
+                continue;
             }
             a.reported = true;
-            let (effect, how, cells) = {
-                let st = a.state.lock().unwrap_or_else(|e| e.into_inner());
-                (st.effect, st.how, st.cells)
-            };
+            let (effect, how, cells) = a.outcome();
             if let Some(rec) = trace.as_deref_mut() {
                 let _ = rec.record(&TraceEvent::ClickEffect {
                     step,
@@ -376,6 +621,7 @@ impl ClickGuard {
             observed: (observed.seq, observed.timestamp_ms),
             preclick: None,
             before: None,
+            rest: None,
             mask: mask.clone(),
             target_change: None,
             attempt: 1,
@@ -391,17 +637,28 @@ impl ClickGuard {
             planned.reason = Some("the screen could not be captured before the click: sent unchecked".into());
             return ClickCheck::Send(planned);
         };
-        self.settle_pending(&now.luma);
+        self.look_at_open(&now.luma, "before the next click");
         // The click before may still be on its way to the screen: give it a moment, so its effect
         // is not taken for this click's (with the guard off, timing stays as it was).
-        if self.enabled && self.pending_any() {
+        if self.enabled && self.any_open() {
             let deadline = Instant::now() + Duration::from_millis(PENDING_GRACE_MS);
-            while self.pending_any() && Instant::now() < deadline {
+            while self.any_open() && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(EFFECT_SAMPLE_MS)).await;
                 if let Ok(f) = capture().await {
-                    self.settle_pending(&f.luma);
+                    self.look_at_open(&f.luma, "before the next click");
                     now = f;
                 }
+            }
+        }
+        // A small change after the last click on this same target: find out whether it stays before
+        // deciding if this click repeats one that did nothing.
+        if self.enabled && self.repeats_undecided(at) {
+            let deadline = Instant::now() + Duration::from_millis(HOLD_MS + 2 * EFFECT_SAMPLE_MS);
+            while self.repeats_undecided(at) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(EFFECT_SAMPLE_MS)).await;
+            }
+            if let Ok(f) = capture().await {
+                now = f;
             }
         }
         ctx.watch.saw(&now.luma);
@@ -438,6 +695,16 @@ impl ClickGuard {
             }
         }
         planned.preclick = Some((now.seq, now.timestamp_ms));
+        for a in &self.attempts {
+            if changed_cells(&a.before, &now.luma, &a.mask) <= SMALL_CHANGE_CELLS {
+                a.mark_flicker(&mut mask);
+            }
+        }
+        let untouched = (!self.input_since_look).then_some(&observed.luma);
+        match untouched {
+            Some(seen) => mark_twitch(&mut mask, seen, &now.luma, at),
+            None => planned.rest = Some(observed.luma.clone()),
+        }
         if pointer_shown(&ctx.target, ctx.mode) {
             // The pointer itself moves to the target and is part of the picture.
             let (cx, cy) = cell_of(&now.luma, at);
@@ -491,7 +758,7 @@ impl ClickGuard {
         }
 
         if hold.is_none() {
-            hold = self.repeat_hold(&now.luma, at, &mask, &mut planned);
+            hold = self.repeat_hold(&now.luma, untouched, at, &mask, &mut planned);
         }
         if hold.is_none() && moved(&observed.mapping, &now.mapping) {
             if self.enabled {
@@ -521,19 +788,26 @@ impl ClickGuard {
         }
     }
 
-    /// Settle what the last click did, as far as `now` shows.
-    fn settle_pending(&self, now: &LumaGrid) {
-        for a in self.attempts.iter().filter(|a| !a.followed && a.effect() == Effect::Pending) {
-            let cells = changed_cells(&a.before, now, &a.mask);
-            if cells >= EFFECT_CELLS {
-                a.changed(cells, "before the next click");
-            }
+    /// Tell the last click's watcher what `now`, just captured, shows.
+    fn look_at_open(&self, now: &LumaGrid, how: &'static str) {
+        for a in self.attempts.iter().filter(|a| a.open()) {
+            a.state().look(now, a.since_sent(), how);
         }
     }
 
-    /// The last click has no known effect yet.
-    fn pending_any(&self) -> bool {
-        self.attempts.iter().any(|a| !a.followed && a.effect() == Effect::Pending)
+    /// The last click has shown nothing yet.
+    fn any_open(&self) -> bool {
+        self.attempts.iter().any(Attempt::open)
+    }
+
+    /// The last click was on this target too, in an earlier reply or after one that did nothing, and
+    /// it is not known yet whether the small change after it stays.
+    fn repeats_undecided(&self, at: (f64, f64)) -> bool {
+        self.attempts.last().is_some_and(|last| {
+            near(last.at, at)
+                && last.undecided()
+                && (last.reply < self.reply || self.attempts.iter().any(|a| near(a.at, at) && a.effect() == Effect::None))
+        })
     }
 
     /// A click on this target was held back in the last reply because its area had changed.
@@ -549,7 +823,15 @@ impl ClickGuard {
     }
 
     /// Why a click on `at`, on the screen `now`, would be a blind repeat.
-    fn repeat_hold(&self, now: &LumaGrid, at: (f64, f64), mask: &MotionMask, planned: &mut PlannedClick) -> Option<String> {
+    /// `seen` is the agent's screenshot, when no input was sent since.
+    fn repeat_hold(
+        &self,
+        now: &LumaGrid,
+        seen: Option<&LumaGrid>,
+        at: (f64, f64),
+        mask: &MotionMask,
+        planned: &mut PlannedClick,
+    ) -> Option<String> {
         // Earlier clicks on this target on this same screen: the target looks as it did then and
         // nothing else changed since (after anything changed, a click may be tried again).
         let same: Vec<usize> = self
@@ -559,9 +841,10 @@ impl ClickGuard {
             .filter(|(_, a)| {
                 let mut both = mask.clone();
                 both.union(&a.mask);
+                a.mark_flicker(&mut both);
                 near(a.at, at)
                     && area_change(&a.before, now, a.at, &both, CHANGE_DELTA) < TARGET_CHANGED_SHARE
-                    && !reacted(&a.before, now, &both)
+                    && !other_screen(&a.before, now, seen, &both)
             })
             .map(|(i, _)| i)
             .collect();
@@ -571,7 +854,7 @@ impl ClickGuard {
         }
         // The last click here is still unanswered: do not send blindly.
         if let Some(&last) = same.last()
-            && self.attempts[last].effect() == Effect::Pending
+            && self.attempts[last].open()
         {
             return Some(format!(
                 "the click on this target {} ms ago has not shown an effect yet; it is not sent again before the screen shows what it did",
@@ -579,7 +862,7 @@ impl ClickGuard {
             ));
         }
         // A target that reacted before may be clicked again (a `+`, a "next" button).
-        if same.iter().any(|&i| matches!(self.attempts[i].effect(), Effect::Seen(_))) {
+        if same.iter().any(|&i| self.attempts[i].undecided() || matches!(self.attempts[i].effect(), Effect::Seen(_))) {
             return None;
         }
         let dead: Vec<&Attempt> = same.iter().map(|&i| &self.attempts[i]).filter(|a| a.effect() == Effect::None).collect();
@@ -629,103 +912,103 @@ impl ClickGuard {
         }
         record_click(&planned, true, Some(sent_ms), self.enabled, trace);
         // Earlier clicks still unanswered can no longer be told apart from this one.
-        let overlapped = self.attempts.iter().any(|a| !a.followed && a.effect() == Effect::Pending);
+        let overlapped = self.any_open();
+        let after = self.attempts.last().filter(|a| a.undecided()).map(|a| a.state.clone());
         self.inputs.fetch_add(1, Ordering::SeqCst);
-        for a in self.attempts.iter_mut().filter(|a| !a.followed) {
-            a.settle(Effect::Unknown, "another click followed before the screen changed");
-            a.followed = true;
+        self.input_since_look = true;
+        for a in &self.attempts {
+            a.state().follow("another click followed before the screen changed");
         }
         let Some(before) = planned.before else { return };
-        let state = Arc::new(Mutex::new(EffectState { effect: Effect::Pending, how: "", cells: None }));
-        let attempt = Attempt {
+        let mut state = EffectState::new(before.clone(), planned.mask.clone(), planned.at, overlapped);
+        state.rest = planned.rest;
+        let state = Arc::new(Mutex::new(state));
+        let sent = Instant::now();
+        self.attempts.push(Attempt {
             id: planned.id,
             step: planned.step,
             reply: self.reply,
             dsl: planned.dsl,
             at: planned.at,
-            before: before.clone(),
-            mask: planned.mask.clone(),
-            sent: Instant::now(),
+            before,
+            mask: planned.mask,
+            sent,
             sent_ms,
             state: state.clone(),
-            followed: false,
-            overlapped,
+            after,
             reported: false,
-        };
-        self.attempts.push(attempt);
+        });
         let epoch = self.inputs.load(Ordering::SeqCst);
         let inputs = self.inputs.clone();
         let platform = platform.clone();
         let target = ctx.target.clone();
         let (width, quality) = (ctx.max_image_width, ctx.jpeg_quality);
-        let mask = planned.mask;
+        let locked = move |f: &dyn Fn(&mut EffectState) -> bool| f(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
         tokio::spawn(async move {
-            let started = Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_millis(EFFECT_SAMPLE_MS)).await;
-                if inputs.load(Ordering::SeqCst) != epoch {
+                // After another input only a small change already on show is still of interest.
+                let over = |st: &mut EffectState| {
+                    if inputs.load(Ordering::SeqCst) != epoch {
+                        st.follow("another input followed before the screen changed");
+                    }
+                    st.effect != Effect::Pending
+                };
+                if locked(&over) {
                     return;
                 }
-                if let Ok(f) = platform.capture(&target, width, quality).await
-                    && inputs.load(Ordering::SeqCst) == epoch
-                {
-                    let cells = changed_cells(&before, &f.luma, &mask);
-                    if cells >= EFFECT_CELLS {
-                        // When the frame showing it arrived (to within one sample).
-                        let after = started.elapsed().as_millis() as u64;
-                        state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .changed(after, cells, overlapped, "within the effect window");
-                        return;
+                let frame = platform.capture(&target, width, quality).await;
+                let ms = sent.elapsed().as_millis() as u64;
+                let done = locked(&|st| {
+                    if over(st) {
+                        return true;
                     }
-                }
-                if started.elapsed() >= Duration::from_millis(EFFECT_WINDOW_MS) {
-                    state.lock().unwrap_or_else(|e| e.into_inner()).settle(Effect::None, "within the effect window");
+                    if let Ok(f) = &frame {
+                        st.look(&f.luma, ms, "within the effect window");
+                    }
+                    if ms >= EFFECT_WINDOW_MS + 2 * HOLD_MS {
+                        // No frames, or too few of them to tell.
+                        st.settle(Effect::Unknown, "the screen could not be watched closely enough");
+                    }
+                    st.effect != Effect::Pending
+                });
+                if done {
                     return;
                 }
             }
         });
     }
 
-    /// Another input is about to be sent. What the clicks before it did is settled now: from here
-    /// on, changes may be the new input's doing.
+    /// Another input is about to be sent. What the clicks before it did is settled now, except for a
+    /// small change on show that may or may not stay: from here on, changes may be the new input's
+    /// doing.
     pub async fn before_input(&mut self, platform: &Arc<dyn DesktopPlatform>, ctx: &ExecutionContext) {
-        self.inputs.fetch_add(1, Ordering::SeqCst);
-        if !self.attempts.iter().any(|a| !a.followed && a.effect() == Effect::Pending) {
-            for a in self.attempts.iter_mut() {
-                a.followed = true;
-            }
-            return;
+        if self.any_open()
+            && let Ok(now) = platform.capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality).await
+        {
+            self.look_at_open(&now.luma, "before the next input");
         }
-        let now = platform.capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality).await.ok();
-        for a in self.attempts.iter_mut().filter(|a| !a.followed) {
-            if a.effect() == Effect::Pending {
-                let cells = now.as_ref().map_or(0, |f| changed_cells(&a.before, &f.luma, &a.mask));
-                if cells >= EFFECT_CELLS {
-                    a.changed(cells, "before the next input");
-                } else {
-                    a.settle(Effect::Unknown, "another input followed before the screen changed");
-                }
-            }
-            a.followed = true;
+        self.inputs.fetch_add(1, Ordering::SeqCst);
+        self.input_since_look = true;
+        for a in &self.attempts {
+            a.state().follow("another input followed before the screen changed");
         }
     }
 
     /// The run ended: record what is still open.
     pub fn finish(&mut self, step: u32, mut trace: Option<&mut TestTraceRecorder>) {
         for a in self.attempts.iter_mut().filter(|a| !a.reported) {
-            a.settle(Effect::Unknown, "the run ended before it was looked at");
             a.reported = true;
-            let st = a.state.lock().unwrap_or_else(|e| e.into_inner());
+            a.state().settle(Effect::Unknown, "the run ended before it was looked at");
+            let (effect, how, cells) = a.outcome();
             if let Some(rec) = trace.as_deref_mut() {
                 let _ = rec.record(&TraceEvent::ClickEffect {
                     step,
                     id: a.id,
-                    effect: st.effect.name().into(),
-                    after_ms: st.effect.after_ms(),
-                    cells: st.cells,
-                    how: st.how.into(),
+                    effect: effect.name().into(),
+                    after_ms: effect.after_ms(),
+                    cells,
+                    how: how.into(),
                 });
             }
         }
@@ -758,5 +1041,181 @@ fn record_click(p: &PlannedClick, sent: bool, sent_ms: Option<u64>, guard: bool,
             decided_ms: p.decided_ms,
             sent_ms,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT: (f64, f64) = (0.46, 0.19); // cell (117, 30)
+
+    /// A plain screen with `n` cells lit in a row starting at (`col`, `row`), for each given.
+    fn screen(lit: &[(usize, usize, usize)]) -> LumaGrid {
+        let mut g = LumaGrid::solid(60);
+        for &(col, row, n) in lit {
+            for i in 0..n {
+                g.samples[row * g.cols + col + i] = 220;
+            }
+        }
+        g
+    }
+
+    fn clicked() -> EffectState {
+        let before = screen(&[]);
+        let mask = MotionMask::for_grid(&before);
+        EffectState::new(before, mask, AT, false)
+    }
+
+    /// Look every 25 ms from `from` to `to` at what `lit` gives for the time.
+    fn watch(st: &mut EffectState, from: u64, to: u64, lit: impl Fn(u64) -> Vec<(usize, usize, usize)>) {
+        for ms in (from..=to).step_by(25) {
+            st.look(&screen(&lit(ms)), ms, "within the effect window");
+        }
+    }
+
+    #[test]
+    fn glints_that_overlap_each_other_are_not_an_effect() {
+        let mut st = clicked();
+        // One place or the other is lit from 100 to 1300 ms, neither for longer than 500 ms.
+        watch(&mut st, 25, 1700, |ms| match ms {
+            100..=599 => vec![(150, 15, 60)],
+            600..=899 => vec![(130, 90, 55)],
+            900..=1300 => vec![(150, 15, 60)],
+            _ => vec![],
+        });
+        assert_eq!((st.effect, st.how), (Effect::None, WENT_AWAY));
+        // Where it glinted is left out from then on; the rest of the screen is not.
+        let flicker = st.flicker.unwrap();
+        assert!(flicker.contains(15 * 256 + 170) && flicker.contains(90 * 256 + 150));
+        assert!(!flicker.contains(120 * 256 + 150));
+    }
+
+    #[test]
+    fn a_small_change_counts_once_it_stayed_from_when_it_showed() {
+        let mut st = clicked();
+        watch(&mut st, 25, 600, |ms| if ms >= 200 { vec![(150, 90, 30)] } else { vec![] });
+        assert_eq!((st.effect, st.small), (Effect::Pending, Some(200)));
+        watch(&mut st, 625, 1000, |_| vec![(150, 90, 30)]);
+        assert_eq!((st.effect, st.cells), (Effect::Seen(200), Some(30)));
+        assert!(st.flicker.is_none());
+        // One that starts late in the effect window is given the time to stay.
+        let mut st = clicked();
+        watch(&mut st, 25, 2300, |ms| if ms >= 1400 { vec![(150, 90, 30)] } else { vec![] });
+        assert_eq!(st.effect, Effect::Seen(1400));
+    }
+
+    #[test]
+    fn a_large_change_or_one_at_the_target_counts_at_once() {
+        let mut st = clicked();
+        st.look(&screen(&[(110, 32, 20)]), 50, "now");
+        assert_eq!(st.effect, Effect::Seen(50), "a button lighting up, even for a moment");
+        let mut st = clicked();
+        st.look(&screen(&[(0, 100, 250), (0, 101, 250)]), 50, "now");
+        assert_eq!(st.effect, Effect::Seen(50));
+    }
+
+    #[test]
+    fn what_shows_after_another_input_is_not_its_doing() {
+        // On show before the next input, and staying: its effect.
+        let mut st = clicked();
+        watch(&mut st, 25, 100, |ms| if ms >= 50 { vec![(150, 90, 30)] } else { vec![] });
+        st.follow("followed");
+        watch(&mut st, 125, 800, |_| vec![(150, 90, 30), (20, 120, 40)]);
+        assert_eq!((st.effect, st.cells), (Effect::Seen(50), Some(30)));
+        // Gone again after the next input: nobody can tell.
+        let mut st = clicked();
+        watch(&mut st, 25, 100, |ms| if ms >= 50 { vec![(150, 90, 30)] } else { vec![] });
+        st.follow("followed");
+        watch(&mut st, 125, 800, |_| vec![(20, 120, 40)]);
+        assert_eq!(st.effect, Effect::Unknown);
+        // Nothing on show when it followed.
+        let mut st = clicked();
+        st.follow("followed");
+        assert_eq!((st.effect, st.how), (Effect::Unknown, "followed"));
+    }
+
+    #[test]
+    fn a_twitch_that_ends_right_after_the_click_is_not_its_effect() {
+        // The second click of a reply was sent while a place far away was lit; the screenshot the
+        // agent saw shows it dark.
+        let glint = (150, 90, 30);
+        let caught = || {
+            let before = screen(&[glint]);
+            let mask = MotionMask::for_grid(&before);
+            let mut st = EffectState::new(before, mask, AT, false);
+            st.rest = Some(screen(&[]));
+            st
+        };
+        let mut st = caught();
+        watch(&mut st, 25, 1500, |ms| if ms < 100 { vec![glint] } else { vec![] });
+        assert_eq!((st.effect, st.how), (Effect::Unknown, WENT_BACK));
+        // Something new elsewhere is still seen.
+        let mut st = caught();
+        watch(&mut st, 25, 1500, |ms| if ms < 100 { vec![glint] } else { vec![(20, 120, 40)] });
+        assert_eq!(st.effect, Effect::Seen(100));
+    }
+
+    #[test]
+    fn an_effect_after_a_click_that_only_seemed_answered_is_unclear() {
+        let state = |effect| {
+            let mut st = clicked();
+            st.effect = effect;
+            Arc::new(Mutex::new(st))
+        };
+        let second = |first: Effect| {
+            let a = Attempt {
+                id: 2,
+                step: 1,
+                reply: 1,
+                dsl: String::new(),
+                at: AT,
+                before: screen(&[]),
+                mask: MotionMask::for_grid(&screen(&[])),
+                sent: Instant::now(),
+                sent_ms: 0,
+                state: state(Effect::Seen(60)),
+                after: Some(state(first)),
+                reported: false,
+            };
+            a.effect()
+        };
+        // What was on show after the first click stayed: that was its effect, this is the second's.
+        assert_eq!(second(Effect::Seen(30)), Effect::Seen(60));
+        // It went away, a twitch: the change after both may be the first click's, late.
+        assert_eq!(second(Effect::Unknown), Effect::Unclear(60));
+    }
+
+    #[test]
+    fn looks_too_far_apart_do_not_prove_that_a_change_stayed() {
+        let at = |times: &[u64]| {
+            let mut st = clicked();
+            for &ms in times {
+                st.look(&screen(&[(150, 90, 30)]), ms, "now");
+            }
+            st.effect
+        };
+        assert_eq!(at(&[100, 900, 1700]), Effect::Pending);
+        assert_eq!(at(&[100, 800]), Effect::Pending, "two looks may each catch a glint");
+        // A slow computer still gets an answer.
+        assert_eq!(at(&[100, 500, 900]), Effect::Seen(100));
+    }
+
+    #[test]
+    fn a_screen_caught_twitching_in_one_look_is_still_the_same_screen() {
+        let (rest, lit) = (screen(&[]), screen(&[(150, 15, 60)]));
+        let none = MotionMask::for_grid(&rest);
+        assert!(!other_screen(&rest, &lit, Some(&rest), &none));
+        assert!(other_screen(&rest, &lit, Some(&lit), &none), "it stayed changed");
+        assert!(other_screen(&rest, &lit, None, &none));
+        // A click sent while it twitched: going back to rest is not its effect.
+        let mut mask = none.clone();
+        mark_twitch(&mut mask, &rest, &lit, AT);
+        assert_eq!(changed_cells(&lit, &rest, &mask), 0);
+        // A real change is not hidden that way, nor one at the target.
+        let mut mask = none.clone();
+        mark_twitch(&mut mask, &rest, &LumaGrid::solid(200), AT);
+        mark_twitch(&mut mask, &rest, &screen(&[(110, 32, 20)]), AT);
+        assert_eq!(mask, none);
     }
 }

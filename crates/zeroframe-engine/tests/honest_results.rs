@@ -12,7 +12,7 @@ use zeroframe_core::{CaptureTarget, CoordSpace, ExecutionMode, Rect, WaitBudget}
 use zeroframe_dsl::{Action, parse_script};
 use zeroframe_engine::{AgentRunner, ExecutionContext, RunOptions, bind_target, execute_batch};
 use zeroframe_platform::DesktopPlatform;
-use zeroframe_platform::mock::MockPlatform;
+use zeroframe_platform::mock::{MockPlatform, Twitch};
 use zeroframe_providers::{AuthMode, TextStream, VisionProvider, VisionRequest};
 
 /// Replies to the agent and to the reviewer from separate scripts, and keeps every request.
@@ -1003,6 +1003,98 @@ async fn an_instant_reply_does_not_mistake_the_animation_for_a_change_or_an_effe
         assert_eq!(clicks.len(), 1, "{name}: {clicks:#?}");
         assert_eq!(clicks[0]["sent"], true, "{name}: {clicks:#?}");
         assert_eq!(effect_of(&effects, &clicks[0]["id"]), "none", "{name}: {effects:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A menu whose background twitches now and then, away from the target: an outlined tab, two
+/// glints, a drifting spark. Each lights up 30-90 cells for 0.1-0.5 s every 2-4 s.
+fn twitching_menu() -> Vec<Twitch> {
+    let t = |x: f64, y: f64, w: f64, h: f64, start_ms: u64, period_ms: u64, on_ms: u64| Twitch {
+        area: Rect::new(x, y, w, h),
+        start_ms,
+        period_ms,
+        on_ms,
+    };
+    vec![
+        t(780.0, 60.0, 90.0, 18.0, 300, 2300, 300),
+        t(700.0, 380.0, 70.0, 18.0, 900, 3100, 450),
+        t(1200.0, 300.0, 40.0, 14.0, 1500, 3700, 200),
+        t(900.0, 600.0, 10.0, 9.0, 0, 700, 350),
+    ]
+}
+
+#[tokio::test]
+async fn a_twitching_background_does_not_pass_for_the_effect_of_a_dead_click() {
+    for on in [true, false] {
+        let dir = std::env::temp_dir().join(format!("zf-click-twitch-{on}-{}", std::process::id()));
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_frozen(true); // the target is dead
+        mock.set_twitches(twitching_menu());
+        let mut replies = vec!["click 460 190\n"; 6];
+        replies.push("fail \"stuck\"\n");
+        let provider = Scripted::thinking(replies, 1800, None);
+        let _ = AgentRunner::new(mock.clone(), provider.clone())
+            .run(guarded("open the settings", &dir, on), Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        let (clicks, effects) = click_events(&dir);
+        assert!(effects.iter().all(|e| e["effect"] != "seen"), "guard {on}: {effects:#?}");
+        let held = clicks.iter().filter(|c| c["reason"].as_str().is_some_and(|r| r.contains("a further click is refused"))).count();
+        if on {
+            // Two tries, then refused each time.
+            assert_eq!(delivered_clicks(&mock), 2, "{clicks:#?} {effects:#?}");
+            assert_eq!(held, 4, "{clicks:#?}");
+        } else {
+            assert_eq!(delivered_clicks(&mock), 6);
+            assert!(held >= 2, "{clicks:#?} {effects:#?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn a_small_lasting_change_away_from_the_target_is_an_effect() {
+    for twitching in [false, true] {
+        let dir = std::env::temp_dir().join(format!("zf-click-small-{twitching}-{}", std::process::id()));
+        let mock = Arc::new(MockPlatform::new());
+        // One digit of a calculator's display changes, far from the keys.
+        if twitching {
+            mock.set_twitches(twitching_menu());
+        }
+        mock.set_effect_delay_ms(60);
+        mock.set_effect_area(Some(Rect::new(1100.0, 80.0, 50.0, 45.0)));
+        mock.set_dead_area(Some(Rect::new(560.0, 180.0, 160.0, 120.0)));
+        let provider = Scripted::thinking(
+            vec![
+                "click 137 645\nclick 500 330\nwait 2200\n",
+                // A working key pressed again and again is never held back.
+                "click 137 645\n",
+                "click 137 645\n",
+                "click 137 645\nwait 2200\n",
+                "fail \"end\"\n",
+            ],
+            900,
+            None,
+        );
+        let _ = AgentRunner::new(mock.clone(), provider.clone())
+            .run(guarded("press 7", &dir, true), Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        let (clicks, effects) = click_events(&dir);
+        assert_eq!(delivered_clicks(&mock), 5, "twitching {twitching}: {clicks:#?}");
+        let seen: Vec<_> = clicks.iter().map(|c| effect_of(&effects, &c["id"])).collect();
+        // The second click hits a blank spot; the background may twitch right after a click.
+        assert_ne!(seen[1], "seen", "twitching {twitching}: {effects:#?}");
+        if !twitching {
+            // Never taken for dead. An unoptimised build may look too seldom to be sure.
+            assert!(seen.iter().enumerate().all(|(i, e)| i == 1 || e != "none"), "{effects:#?}");
+            if !cfg!(debug_assertions) {
+                assert!(seen.iter().enumerate().all(|(i, e)| i == 1 || e == "seen"), "{effects:#?}");
+                let first = effects.iter().find(|e| e["id"] == clicks[0]["id"]).unwrap();
+                assert!(first["after_ms"].as_u64().unwrap() < 400, "when it changed, not when it was sure: {first:#?}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

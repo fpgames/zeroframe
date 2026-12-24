@@ -45,6 +45,19 @@ struct MockState {
     /// Clicks change only this area (a calculator's display), drawn with `effect_luma`.
     effect_area: Option<Rect>,
     effect_luma: u8,
+    /// Areas that light up now and then by themselves, and since when.
+    twitches: Vec<Twitch>,
+    twitching_since: std::time::Instant,
+}
+
+/// Part of the background that lights up for `on_ms` every `period_ms`, first after `start_ms`,
+/// like a glint running over a menu.
+#[derive(Debug, Clone, Copy)]
+pub struct Twitch {
+    pub area: Rect,
+    pub start_ms: u64,
+    pub period_ms: u64,
+    pub on_ms: u64,
 }
 
 impl MockState {
@@ -115,6 +128,8 @@ impl MockPlatform {
                 patch: None,
                 effect_area: None,
                 effect_luma: 60,
+                twitches: Vec::new(),
+                twitching_since: std::time::Instant::now(),
             }),
         }
     }
@@ -191,6 +206,13 @@ impl MockPlatform {
     /// picture.
     pub fn set_effect_area(&self, area: Option<Rect>) {
         self.state.lock().unwrap().effect_area = area;
+    }
+
+    /// Let parts of the background light up now and then, input or not.
+    pub fn set_twitches(&self, twitches: Vec<Twitch>) {
+        let mut st = self.state.lock().unwrap();
+        st.twitches = twitches;
+        st.twitching_since = std::time::Instant::now();
     }
 
     /// Draw a rectangle (window points) of this brightness over the picture, like a popup.
@@ -331,7 +353,10 @@ impl DesktopPlatform for MockPlatform {
         st.show_due_effects();
         let phase = st.animated.then_some(seq);
         let bounds = window.as_ref().map(|w| w.bounds).unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
-        let areas: Vec<(Rect, u8)> = st.effect_area.map(|a| (a, st.effect_luma)).into_iter().chain(st.patch).collect();
+        let t = st.twitching_since.elapsed().as_millis() as u64;
+        let lit = st.twitches.iter().filter(|w| t >= w.start_ms && (t - w.start_ms) % w.period_ms.max(1) < w.on_ms);
+        let areas: Vec<(Rect, u8)> =
+            st.effect_area.map(|a| (a, st.effect_luma)).into_iter().chain(st.patch).chain(lit.map(|w| (w.area, 230))).collect();
         let (jpeg, luma) = encode_frame_jpeg(w, h, st.screen_luma, jpeg_quality, phase, &areas, bounds);
         let dirty = st.gate.feed(luma.clone(), w, h);
 

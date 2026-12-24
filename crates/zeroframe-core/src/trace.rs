@@ -108,7 +108,8 @@ pub enum TraceEvent {
         sent_ms: Option<u64>,
     },
     /// What a sent click did: `seen` (the screen changed beyond its own animation, `after_ms`
-    /// after sending), `none` (nothing within the effect window or by the next look) or `unknown`
+    /// after sending; a small change away from the target only once it stayed), `none` (nothing
+    /// within the effect window or by the next look, or only twitches of the background) or `unknown`
     /// (another input followed before anything changed, or the run ended; or the screen changed
     /// `after_ms` after it while an earlier click was still unanswered, so either may have done it).
     ClickEffect {
