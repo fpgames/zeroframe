@@ -35,6 +35,8 @@ struct WatchState {
     /// Whether the inputs since the last observation changed the screen, judged over the frames
     /// captured since.
     reaction: Option<Reaction>,
+    /// The screen the agent was shown last.
+    observed: Option<LumaGrid>,
     /// The inputs before the last observation had changed the screen by then.
     had_shown: bool,
 }
@@ -88,6 +90,7 @@ impl WatchState {
 
     fn observed(&mut self, frame: &LumaGrid) {
         self.latest = Some(frame.clone());
+        self.observed = Some(frame.clone());
         self.seen_since_input = true;
         self.before_input = None;
         self.had_shown = self.reaction.take().is_some_and(|r| r.seen);
@@ -190,6 +193,11 @@ impl ScreenWatch {
     /// The screen before the latest input, if input was sent since the last observation.
     pub fn reference(&self) -> Option<LumaGrid> {
         self.with(|s| s.before_input.clone())
+    }
+
+    /// The screen the agent was shown last.
+    pub fn shown_to_agent(&self) -> Option<LumaGrid> {
+        self.with(|s| s.observed.clone())
     }
 
     /// Nothing was sent since the last observation, and what was sent before it has already shown.

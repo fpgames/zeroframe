@@ -12,6 +12,7 @@ use zeroframe_dsl::{Action, DEFAULT_WAIT_CHANGE_MS};
 use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
 use serde::Serialize;
 
+use crate::review::is_another_screen;
 use crate::screen::{FURTHER_CHANGE_MS, ScreenWatch};
 
 #[derive(Debug, Clone)]
@@ -713,8 +714,9 @@ async fn sleep_interruptible(dur: Duration, stop: &AtomicBool) {
     }
 }
 
-/// Wait until the screen really changes compared with how it looked before the latest input (or
-/// now, if nothing was sent since), ignoring the screen's own animation.
+/// Wait until the screen really changes compared with how it looked before the latest input (or, if
+/// nothing was sent since, now), ignoring the screen's own animation. What the agent is waiting for
+/// may have come while it was thinking: a screen plainly other than the one it was shown counts.
 pub async fn wait_for_screen_change(
     platform: &Arc<dyn DesktopPlatform>,
     ctx: &ExecutionContext,
@@ -726,6 +728,18 @@ pub async fn wait_for_screen_change(
     ctx.watch.stop_learning();
     let ambient = ctx.watch.ambient();
     let deadline = Instant::now() + timeout;
+    if reference.is_none()
+        && let Some(shown) = ctx.watch.shown_to_agent()
+        && let Some(now) = grab_luma(platform, ctx).await
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(next) = grab_luma(platform, ctx).await
+            && is_another_screen(&shown, &now, &next, ambient.as_ref())
+        {
+            ctx.watch.saw(&next);
+            return Ok(true);
+        }
+    }
     let mut detector = None;
     loop {
         let frame = platform

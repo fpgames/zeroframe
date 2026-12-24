@@ -1394,3 +1394,30 @@ async fn a_long_wait_for_something_still_to_come_is_not_cut_short() {
     let third = &provider.agent_prompts()[2];
     assert!(third.contains("wait_change 30000 -> screen changed after"), "{third}");
 }
+
+#[tokio::test]
+async fn a_wait_for_what_came_while_the_model_was_thinking_ends_at_once() {
+    // The new screen is there 400 ms after the screenshot, well before the reply.
+    let mock = Arc::new(MockPlatform::new());
+    let m = mock.clone();
+    let provider = Scripted::thinking(
+        vec!["wait_change 9000\n", "fail \"end\"\n"],
+        1500,
+        Some(Box::new(move |turn| {
+            if turn == 0 {
+                let m = m.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(400));
+                    m.set_patch(Some((Rect::new(100.0, 100.0, 1000.0, 500.0), 220)));
+                });
+            }
+        })),
+    );
+    let _ = AgentRunner::new(mock, provider.clone())
+        .run(opts("wait for the loading screen"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    let second = &provider.agent_prompts()[1];
+    let waited = second.split("screen changed after ").nth(1).and_then(|t| t.split(' ').next()).expect(second);
+    assert!(waited.parse::<u64>().unwrap() < 3000, "{second}");
+}
