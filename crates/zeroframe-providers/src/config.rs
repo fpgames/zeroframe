@@ -17,6 +17,8 @@ pub struct ZeroFrameConfig {
     /// Examples: `"auto"`, `"claude-cli:sonnet"`, `"codex-cli:default"`, `"qwen:qwen3-vl-plus"`,
     /// `"doubao:doubao-seed-2-2-turbo"`, `"ollama:qwen3-vl:8b"`, `"openai:gpt-4.1-mini"`.
     pub model: String,
+    /// Model that reviews AI runs, same form as `model`. Not set: the model that ran them.
+    pub review_model: Option<String>,
     pub mode: ExecutionMode,
     pub cursor_speed: CursorSpeed,
     pub max_image_width: u32,
@@ -32,6 +34,7 @@ impl Default for ZeroFrameConfig {
     fn default() -> Self {
         Self {
             model: "auto".into(),
+            review_model: None,
             mode: ExecutionMode::default(),
             cursor_speed: CursorSpeed::Fast,
             max_image_width: 1280,
@@ -109,6 +112,17 @@ impl ZeroFrameConfig {
         let body = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs::write(path, body)
+    }
+
+    /// The model that reviews AI runs, if it is another one than the tester: `explicit`, then
+    /// `ZEROFRAME_REVIEW_MODEL`, then `review_model` of the config file.
+    pub fn resolve_reviewer(&self, explicit: Option<&str>) -> Result<Option<ResolvedProvider>> {
+        let set = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+        let spec = explicit
+            .and_then(set)
+            .or_else(|| std::env::var("ZEROFRAME_REVIEW_MODEL").ok().as_deref().and_then(set))
+            .or_else(|| self.review_model.as_deref().and_then(set));
+        spec.map(|spec| self.resolve_provider(Some(&spec))).transpose()
     }
 
     /// Resolve a `provider:model` spec (or `"auto"`) into concrete connection details.
@@ -422,6 +436,10 @@ pub fn starter_config_toml(recommended_model: &str) -> String {
 #   "openrouter:google/gemini-2.5-flash" -> OpenRouter (OPENROUTER_API_KEY)
 model = "{recommended_model}"
 
+# Another model that only decides whether a run passed (default: the same model). One that reads
+# screenshots well is worth it here, e.g. a signed-in Codex next to a fast tester:
+# review_model = "codex-cli:default"
+
 # Execution defaults tuned for ultra-low latency & black-box game testing:
 # background = operate the game window without taking your mouse, keyboard focus or active app
 # foreground = take over the real mouse & keyboard (only for games that ignore background input)
@@ -448,4 +466,25 @@ typing_interval_us = 250  # 0.25 ms per char
 # model = "my-vlm"
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reviewer_is_the_tester_unless_named() {
+        let mut cfg = ZeroFrameConfig { model: "ollama:tester".into(), ..Default::default() };
+        // A variable set on this computer would decide instead of the config file.
+        if std::env::var_os("ZEROFRAME_REVIEW_MODEL").is_none() {
+            assert!(cfg.resolve_reviewer(None).unwrap().is_none());
+            assert!(cfg.resolve_reviewer(Some(" ")).unwrap().is_none());
+            cfg.review_model = Some("ollama:judge".into());
+            assert_eq!(cfg.resolve_reviewer(None).unwrap().unwrap().model, "judge");
+        }
+        assert_eq!(cfg.resolve_reviewer(Some("ollama:other")).unwrap().unwrap().model, "other");
+        assert!(cfg.resolve_reviewer(Some("nobody:x")).is_err());
+        let old: ZeroFrameConfig = toml::from_str("model = \"auto\"").unwrap();
+        assert_eq!(old.review_model, None);
+    }
 }

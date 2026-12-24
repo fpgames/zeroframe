@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use futures_util::stream;
-use zeroframe_core::CoordSpace;
+use zeroframe_core::{CoordSpace, ExecutionMode};
 use zeroframe_engine::{SuiteRunOptions, SuiteRunner, TestSuiteSpec};
 use zeroframe_platform::mock::MockPlatform;
 use zeroframe_providers::{AuthMode, TextStream, VisionProvider, VisionRequest};
@@ -28,8 +28,11 @@ impl VisionProvider for FlakyAiProvider {
         AuthMode::Local
     }
     async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
-        let text = if req.system.contains("strict QA reviewer") {
-            "pass 1 #1 \"shop dialog with items visible\"\n"
+        let text = if req.system.contains("experienced QA reviewer") {
+            match self.calls.load(Ordering::SeqCst) {
+                1 => "fail 1 #1 \"still loading\"\ncause app \"the loading never ends\"\n",
+                _ => "pass 1 #1 \"shop dialog with items visible\"\n",
+            }
         } else {
             match self.calls.fetch_add(1, Ordering::SeqCst) {
                 0 => "fail \"transient loading glitch\"\n",
@@ -151,6 +154,7 @@ cases:
             Path::new("."),
             SuiteRunOptions {
                 output_dir: Some(tmp.clone()),
+                mode_override: Some(ExecutionMode::Foreground),
                 ..Default::default()
             },
             Arc::new(AtomicBool::new(false)),
@@ -159,6 +163,7 @@ cases:
         .unwrap();
 
     assert!(!freeze_report.passed);
+    assert_eq!(freeze_report.inconclusive_cases(), 0);
     assert!(
         freeze_report.cases[0]
             .report
@@ -166,6 +171,15 @@ cases:
             .iter()
             .any(|a| a.contains("freeze"))
     );
+
+    // In background mode it may as well be an app that takes only real input.
+    let ignored = runner
+        .run(&spec, Path::new("."), SuiteRunOptions::default(), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(!ignored.passed);
+    assert_eq!(ignored.inconclusive_cases(), 1, "{ignored:#?}");
+    assert!(ignored.cases[0].report.summary.contains("--foreground"));
 
     // Now test process crash auto-fail.
     let yaml_crash = r#"
@@ -247,7 +261,7 @@ async fn plain_text_markdown_blackbox_cases_drive_ai_and_report_token_usage() {
                 "unexpected prompt: {}",
                 req.user
             );
-            let out = if req.system.contains("strict QA reviewer") {
+            let out = if req.system.contains("experienced QA reviewer") {
                 // The case's expectation is what gets checked; the tester's instructions are not repeated.
                 assert!(
                     req.user.contains("1. [expected] 大厅界面成功渲染") || req.user.contains("1. [expected] 画面流畅无卡死"),

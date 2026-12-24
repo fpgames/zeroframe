@@ -156,6 +156,10 @@ enum Command {
         window: WindowArgs,
         #[arg(long)]
         model: Option<String>,
+        /// Another model that decides whether AI cases passed, e.g. codex-cli:default
+        /// (also ZEROFRAME_REVIEW_MODEL)
+        #[arg(long)]
+        review_model: Option<String>,
         #[arg(long)]
         trace_dir: Option<PathBuf>,
         /// Optional explicit output path for the standalone HTML visual timeline report
@@ -170,7 +174,7 @@ enum Command {
         #[arg(long)]
         review: Option<String>,
         /// Hold back a click when its target changed since the screenshot it was planned on
-        /// (over the suite file; also ZEROFRAME_CLICK_GUARD=1)
+        /// (the default; over the suite file)
         #[arg(long, conflicts_with = "no_click_guard")]
         click_guard: bool,
         /// Only record the click checks, whatever the suite file says
@@ -195,17 +199,25 @@ enum Command {
         window: WindowArgs,
         #[arg(long)]
         model: Option<String>,
+        /// Another model that decides whether the run passed, e.g. codex-cli:default
+        /// (also ZEROFRAME_REVIEW_MODEL)
+        #[arg(long)]
+        review_model: Option<String>,
         #[arg(long, default_value_t = 20)]
         max_steps: u32,
         #[arg(long)]
         trace_dir: Option<PathBuf>,
         /// How the reviewer checks the result: standard | describe | close_look
-        #[arg(long, default_value = "standard")]
-        review: String,
-        /// Hold back a click when its target changed since the screenshot it was planned on
-        /// (also ZEROFRAME_CLICK_GUARD=1)
+        /// (default: describe with --review-model, else standard)
         #[arg(long)]
+        review: Option<String>,
+        /// Hold back a click when its target changed since the screenshot it was planned on
+        /// (the default)
+        #[arg(long, conflicts_with = "no_click_guard")]
         click_guard: bool,
+        /// Never hold a click back, only record the click checks
+        #[arg(long)]
+        no_click_guard: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -216,9 +228,9 @@ enum Command {
         run_dir: PathBuf,
         #[arg(long)]
         model: Option<String>,
-        /// standard | describe | close_look
-        #[arg(long, default_value = "standard")]
-        review: String,
+        /// standard | describe | close_look (default: describe with --model, else standard)
+        #[arg(long)]
+        review: Option<String>,
         /// Suite file the run came from; with --case, checks come from the case
         #[arg(long)]
         suite: Option<PathBuf>,
@@ -516,6 +528,7 @@ async fn main() -> Result<()> {
                     timestamp: TestTraceRecorder::now_iso(),
                     target: format!("{:?}", ctx.target),
                     task: script.display().to_string(),
+                    coords: None,
                 });
                 let shot = rec
                     .save_screenshot("baseline", &frame.jpeg)
@@ -547,6 +560,7 @@ async fn main() -> Result<()> {
                     run_id: rec.run_id().to_string(),
                     task: script.display().to_string(),
                     passed,
+                    inconclusive: false,
                     total_steps: 1,
                     total_actions: res.outcomes.len() as u32,
                     total_ms: res.total_ms,
@@ -577,6 +591,7 @@ async fn main() -> Result<()> {
             text,
             window,
             model,
+            review_model,
             trace_dir,
             html,
             junit,
@@ -587,13 +602,7 @@ async fn main() -> Result<()> {
             dry_run,
         } => {
             let review_override = review.as_deref().map(parse_review_mode).transpose()?;
-            let click_guard_override = if no_click_guard {
-                Some(false)
-            } else if click_guard || click_guard_from_env() {
-                Some(true)
-            } else {
-                None
-            };
+            let click_guard_override = click_guard_choice(click_guard, no_click_guard);
             let (spec, base_dir) = if let Some(inline) = text {
                 (
                     TestSuiteSpec::from_text_cases(&inline, "Inline Text QA Suite")?,
@@ -628,6 +637,8 @@ async fn main() -> Result<()> {
                 junit_path: junit,
                 config: cfg,
                 provider_override: None,
+                reviewer_override: None,
+                review_model_override: review_model,
                 review_override,
                 click_guard_override,
             };
@@ -635,8 +646,12 @@ async fn main() -> Result<()> {
             let report = runner.run(&spec, &base_dir, opts, stop).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.passed {
+                let open = match report.inconclusive_cases() {
+                    0 => String::new(),
+                    n => format!(", {n} not confirmed (a person has to look)"),
+                };
                 anyhow::bail!(
-                    "Test suite `{}` failed: {}/{} cases passed",
+                    "Test suite `{}` failed: {}/{} cases passed{open}",
                     report.name,
                     report.passed_cases,
                     report.total_cases
@@ -656,21 +671,28 @@ async fn main() -> Result<()> {
             task,
             window,
             model,
+            review_model,
             max_steps,
             trace_dir,
             review,
             click_guard,
+            no_click_guard,
             dry_run,
         } => {
-            let review_mode = parse_review_mode(&review)?;
-            let click_guard = click_guard || click_guard_from_env();
+            let review_mode = review.as_deref().map(parse_review_mode).transpose()?;
             let resolved = cfg.resolve_provider(model.as_deref())?;
             eprintln!(
                 "[ZeroFrame] provider={} ({:?}) model={} coord={:?}",
                 resolved.id, resolved.auth_mode, resolved.model, resolved.coord_space
             );
             let provider = build_provider(resolved)?;
-            let runner = AgentRunner::new(platform, provider);
+            let reviewer = cfg.resolve_reviewer(review_model.as_deref())?;
+            let review_mode = review_mode.unwrap_or(ReviewMode::default_for(reviewer.is_some()));
+            let mut runner = AgentRunner::new(platform, provider);
+            if let Some(resolved) = reviewer {
+                eprintln!("[ZeroFrame] reviewer={} model={}", resolved.id, resolved.model);
+                runner = runner.with_reviewer(build_provider(resolved)?);
+            }
             let opts = RunOptions {
                 task,
                 target: window.target(),
@@ -686,7 +708,7 @@ async fn main() -> Result<()> {
                 max_steps,
                 trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
                 review_mode,
-                click_guard,
+                click_guard: click_guard_choice(click_guard, no_click_guard).unwrap_or(true),
                 ..Default::default()
             };
             let stop = Arc::new(AtomicBool::new(false));
@@ -704,7 +726,8 @@ async fn main() -> Result<()> {
             prompt_only,
             out,
         } => {
-            let mode = parse_review_mode(&review)?;
+            let asked = review.as_deref().map(parse_review_mode).transpose()?;
+            let mode = asked.unwrap_or(ReviewMode::default_for(model.is_some()));
             let spec = suite.as_deref().map(TestSuiteSpec::from_file).transpose()?;
             let case_spec = match (&spec, case.as_deref()) {
                 (Some(spec), Some(name)) => Some(
@@ -721,10 +744,13 @@ async fn main() -> Result<()> {
                 case: c,
                 check_steps: c.check_steps.unwrap_or(spec.as_ref().is_some_and(|s| s.check_steps)),
             });
-            let rebuilt = rebuild_review(&run_dir, at_step, replay_case)?;
+            let rebuilt = rebuild_review(&run_dir, at_step, replay_case, mode)?;
             if let Some(dir) = out.as_ref() {
                 std::fs::create_dir_all(dir)?;
-                std::fs::write(dir.join(format!("step{:03}_review.jpg", rebuilt.step)), &rebuilt.shots.jpeg)?;
+                for (i, page) in rebuilt.shots.pages(mode).iter().enumerate() {
+                    let page_no = if i == 0 { String::new() } else { format!("_{}", i + 1) };
+                    std::fs::write(dir.join(format!("step{:03}_review{page_no}.jpg", rebuilt.step)), &page.0)?;
+                }
             }
             let checks: Vec<serde_json::Value> = rebuilt
                 .checks
@@ -734,13 +760,14 @@ async fn main() -> Result<()> {
             let mut result = serde_json::json!({
                 "run_dir": run_dir.display().to_string(),
                 "step": rebuilt.step,
-                "mode": review,
+                "mode": mode.name(),
                 "screenshots": rebuilt.shots.shot_lines(),
                 "screenshot_details": rebuilt.shots.details,
                 "checks": checks,
                 "inputs": rebuilt.inputs,
                 "facts": rebuilt.facts,
             });
+            let mut failed: Option<String> = None;
             if prompt_only {
                 result["system"] = serde_json::json!(zeroframe_engine::prompt::build_verify_system_prompt_for(mode));
                 result["user"] = serde_json::json!(zeroframe_engine::prompt::build_verify_user_prompt(
@@ -749,16 +776,21 @@ async fn main() -> Result<()> {
                     &rebuilt.shots,
                     &rebuilt.inputs,
                     &rebuilt.facts,
+                    rebuilt.coords,
                     mode
                 ));
             } else {
                 let resolved = cfg.resolve_provider(model.as_deref())?;
-                eprintln!("[ZeroFrame Review] provider={} model={} mode={review}", resolved.id, resolved.model);
+                eprintln!("[ZeroFrame Review] provider={} model={} mode={}", resolved.id, resolved.model, mode.name());
                 result["model"] = serde_json::json!(format!("{}:{}", resolved.id, resolved.model));
                 let provider = build_provider(resolved)?;
                 let mut usage = TokenUsage::default();
                 let mut runs = Vec::new();
                 for i in 1..=repeat.max(1) {
+                    // Asking on would fail the same way.
+                    if failed.is_some() {
+                        break;
+                    }
                     let outcome = review_run(
                         provider.as_ref(),
                         &ReviewInput {
@@ -767,6 +799,7 @@ async fn main() -> Result<()> {
                             shots: &rebuilt.shots,
                             inputs: &rebuilt.inputs,
                             facts: &rebuilt.facts,
+                            coords: rebuilt.coords,
                             mode,
                         },
                         &mut usage,
@@ -776,8 +809,11 @@ async fn main() -> Result<()> {
                         std::fs::write(dir.join(format!("step{:03}_review_{i}.txt", rebuilt.step)), &outcome.transcript)?;
                     }
                     let passed = !outcome.checks.is_empty() && outcome.checks.iter().all(|c| c.passed());
+                    failed = outcome.error;
                     runs.push(serde_json::json!({
                         "passed": passed,
+                        "error": failed,
+                        "cause": outcome.cause,
                         "verification": outcome.checks,
                         "transcript": outcome.transcript,
                     }));
@@ -786,6 +822,9 @@ async fn main() -> Result<()> {
                 result["token_usage"] = serde_json::to_value(&usage)?;
             }
             println!("{}", serde_json::to_string_pretty(&result)?);
+            if let Some(why) = failed {
+                anyhow::bail!("the run was not reviewed: {why}");
+            }
         }
         Command::Realtime {
             task,
@@ -915,11 +954,16 @@ async fn run_benchmarks(platform: &Arc<dyn DesktopPlatform>, frames: usize) -> R
     Ok(())
 }
 
-/// `ZEROFRAME_CLICK_GUARD=1` (or `true`, `on`) turns the click guard on.
-fn click_guard_from_env() -> bool {
-    std::env::var("ZEROFRAME_CLICK_GUARD")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-        .unwrap_or(false)
+/// What the flags say, else `ZEROFRAME_CLICK_GUARD` (`1` or `0`); `None`: not asked for.
+fn click_guard_choice(on: bool, off: bool) -> Option<bool> {
+    if on || off {
+        return Some(on);
+    }
+    match std::env::var("ZEROFRAME_CLICK_GUARD").ok()?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 fn parse_review_mode(s: &str) -> Result<ReviewMode> {

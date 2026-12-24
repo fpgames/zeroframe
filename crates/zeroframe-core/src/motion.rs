@@ -107,6 +107,12 @@ impl MotionMask {
         out
     }
 
+    /// So much moves by itself (a camera that never rests) that leaving it out leaves nothing to
+    /// compare: "nothing else changed" then says nothing.
+    pub fn hides_most(&self) -> bool {
+        self.coverage() > 0.5
+    }
+
     /// Share of the screen that is animating, `0.0..=1.0`.
     pub fn coverage(&self) -> f32 {
         self.cells.iter().filter(|&&c| c).count() as f32 / self.cells.len().max(1) as f32
@@ -241,6 +247,11 @@ impl AmbientModel {
         self.mask.as_ref().map(|m| m.to_regions(REGION_BLOCK, 2))
     }
 
+    /// Frame pairs seen.
+    pub fn pairs(&self) -> u32 {
+        self.pairs
+    }
+
     pub fn motion_level(&self) -> f32 {
         self.motion_level
     }
@@ -279,6 +290,11 @@ impl ChangeDetector {
             recent: VecDeque::new(),
             hits: 0,
         }
+    }
+
+    /// Most of the picture moves by itself: only a change of the whole scene can be seen.
+    pub fn is_blind(&self) -> bool {
+        self.ambient.as_ref().is_some_and(MotionMask::hides_most)
     }
 
     /// Feed the next frame. Returns `true` once a real change has held for two frames.

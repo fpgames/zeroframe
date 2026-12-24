@@ -59,7 +59,7 @@ impl VisionProvider for OpenAiCompatProvider {
     async fn stream(&self, req: VisionRequest) -> Result<TextStream> {
         let url = format!("{}/chat/completions", self.resolved.base_url);
         let mut user_content = Vec::new();
-        if let Some(ref jpeg) = req.jpeg {
+        for jpeg in &req.images {
             let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
             user_content.push(json!({
                 "type": "image_url",
@@ -212,7 +212,7 @@ impl VisionProvider for AnthropicProvider {
             })?;
 
         let mut content = Vec::new();
-        if let Some(ref jpeg) = req.jpeg {
+        for jpeg in &req.images {
             let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
             content.push(json!({
                 "type": "image",

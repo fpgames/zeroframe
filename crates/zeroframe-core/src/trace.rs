@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use crate::coords::CoordSpace;
 use crate::luma::DirtyRect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,9 @@ pub enum TraceEvent {
         timestamp: String,
         target: String,
         task: String,
+        /// The unit of the positions in the recorded actions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coords: Option<CoordSpace>,
     },
     Observe {
         step: u32,
@@ -55,6 +59,11 @@ pub enum TraceEvent {
     Checkpoint {
         step: u32,
         label: String,
+        screenshot_path: Option<String>,
+    },
+    /// The screen right after text was typed, taken before the next input of the same step.
+    Typed {
+        step: u32,
         screenshot_path: Option<String>,
     },
     Assertion {
@@ -167,16 +176,24 @@ impl TokenUsage {
         jpeg_bytes: usize,
         output_text: &str,
     ) {
-        self.llm_turns += 1;
-        let txt_in =
-            Self::estimate_text_tokens(system_prompt) + Self::estimate_text_tokens(user_prompt);
-        let img_in = Self::estimate_image_tokens(frame_w, frame_h);
-        let out_tok = Self::estimate_text_tokens(output_text);
-        self.input_text_tokens += txt_in;
-        self.input_image_tokens += img_in;
-        self.output_tokens += out_tok;
-        self.total_tokens = self.input_text_tokens + self.input_image_tokens + self.output_tokens;
+        self.record_image(frame_w, frame_h, jpeg_bytes);
+        self.record_text(system_prompt, user_prompt, output_text);
+    }
+
+    /// One image of a turn; its text is counted by [`Self::record_text`].
+    pub fn record_image(&mut self, width: u32, height: u32, jpeg_bytes: usize) {
+        self.input_image_tokens += Self::estimate_image_tokens(width, height);
         self.image_bytes_sent += jpeg_bytes as u64;
+        self.total_tokens = self.input_text_tokens + self.input_image_tokens + self.output_tokens;
+    }
+
+    /// A turn's text.
+    pub fn record_text(&mut self, system_prompt: &str, user_prompt: &str, output_text: &str) {
+        self.llm_turns += 1;
+        self.input_text_tokens +=
+            Self::estimate_text_tokens(system_prompt) + Self::estimate_text_tokens(user_prompt);
+        self.output_tokens += Self::estimate_text_tokens(output_text);
+        self.total_tokens = self.input_text_tokens + self.input_image_tokens + self.output_tokens;
     }
 
     pub fn merge(&mut self, other: &TokenUsage) {
@@ -195,6 +212,10 @@ pub struct TestReport {
     pub run_id: String,
     pub task: String,
     pub passed: bool,
+    /// Not passed, but nothing shows that the app is at fault either: the test was not carried out
+    /// right or to its end, or its screenshots cannot show something. A person has to look.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inconclusive: bool,
     pub total_steps: u32,
     pub total_actions: u32,
     pub total_ms: u64,
@@ -306,27 +327,21 @@ impl TestTraceRecorder {
 
     /// Save a text file (e.g. a reviewer's prompt and reply) next to the trace.
     pub fn save_text(&self, name: &str, text: &str) -> std::io::Result<PathBuf> {
-        let safe: String = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        let path = self.dir.join(format!("{safe}.txt"));
+        let path = self.dir.join(format!("{}.txt", file_name(name)));
         fs::write(&path, text)?;
         Ok(path)
     }
 
+    /// Save a screenshot under `name`, in whatever script it is written. One already there is kept:
+    /// two checkpoints of the same name are two pictures.
     pub fn save_screenshot(&self, name: &str, jpeg: &[u8]) -> std::io::Result<PathBuf> {
-        let safe: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let path = self.dir.join(format!("{safe}.jpg"));
+        let safe = file_name(name);
+        let mut path = self.dir.join(format!("{safe}.jpg"));
+        let mut n = 2;
+        while path.exists() {
+            path = self.dir.join(format!("{safe}-{n}.jpg"));
+            n += 1;
+        }
         fs::write(&path, jpeg)?;
         Ok(path)
     }
@@ -359,5 +374,29 @@ impl TestTraceRecorder {
 
     pub fn now_iso() -> String {
         Utc::now().to_rfc3339()
+    }
+}
+
+/// `name` as a file name: letters and digits of any script stay as they are.
+fn file_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(80).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshots_never_overwrite_each_other_whatever_their_names() {
+        let base = std::env::temp_dir().join(format!("zf-trace-{}", std::process::id()));
+        let rec = TestTraceRecorder::create(&base, "run").unwrap();
+        let names = ["step1_大厅", "step1_商店", "step1_商店", "step1_a/b", "step1_a:b"];
+        let paths: Vec<PathBuf> =
+            names.iter().enumerate().map(|(i, n)| rec.save_screenshot(n, &[i as u8]).unwrap()).collect();
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(fs::read(path).unwrap(), [i as u8], "{paths:?}");
+        }
+        assert!(paths[0].ends_with("step1_大厅.jpg"), "{paths:?}");
+        let _ = fs::remove_dir_all(base);
     }
 }

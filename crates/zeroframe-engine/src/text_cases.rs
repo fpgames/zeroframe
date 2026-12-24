@@ -70,6 +70,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
     let mut saw_suite_title = false;
     let mut suite_window: Option<String> = None;
     let mut suite_model: Option<String> = None;
+    let mut suite_review_model: Option<String> = None;
     let mut suite_retries: u32 = 0;
     let mut suite_default_max_steps: Option<u32> = None;
     let mut suite_fail_fast = false;
@@ -174,6 +175,10 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
                     } else {
                         suite_model = Some(val.to_string());
                     }
+                    continue;
+                }
+                "review_model" | "复核模型" => {
+                    suite_review_model = Some(val.to_string());
                     continue;
                 }
                 "retries" | "retry" | "重试" | "重试次数" => {
@@ -386,6 +391,7 @@ pub fn parse_text_suite(raw: &str, fallback_name: &str) -> Result<TestSuiteSpec>
         name: suite_name,
         window: suite_window,
         model: suite_model,
+        review_model: suite_review_model,
         mode: None,
         coord: None,
         cursor_speed: None,
@@ -427,7 +433,7 @@ pub fn format_blackbox_case_prompt(
             out.push_str(&format!("- {}\n", exp.trim()));
         }
         out.push_str(
-            "\nRules: Execute EVERY numbered step in order. Never claim a step happened without emitting its action line first. `done` is refused in a reply that also sends input: observe the resulting screen first. Send `done \"<summary>\"` alone once the screen has shown every expected outcome; a reviewer then checks each one on the run's screenshots and the test continues if any is missing. If an expectation fails, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
+            "\nRules: Execute EVERY numbered step in order. Never claim a step happened without emitting its action line first. `done` is refused in a reply that also sends input: observe the resulting screen first. Send `done \"<summary>\"` alone once the screen has shown every expected outcome; a reviewer then checks each one on the run's screenshots and the test continues if any is missing. If an expectation is not met although every step was done right, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
         );
     }
     out
@@ -596,6 +602,7 @@ done "ESC menu verified"
 窗口: DemoGame
 核对步骤: 是
 复核: 细看
+复核模型: codex-cli:default
 点击确认: 开
 
 ## 用例1：切换账号进入训练场
@@ -617,6 +624,8 @@ Expected: Menu is shown
         let spec = parse_text_suite(md, "fallback").unwrap();
         assert!(spec.check_steps);
         assert_eq!(spec.review, Some(ReviewMode::CloseLook));
+        assert_eq!(spec.review_model.as_deref(), Some("codex-cli:default"));
+        assert_eq!(spec.model, None);
         assert_eq!(spec.click_guard, Some(true));
         assert_eq!(spec.cases[0].click_guard, None);
         assert_eq!(spec.cases[1].click_guard, Some(false));

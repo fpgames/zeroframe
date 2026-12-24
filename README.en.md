@@ -27,7 +27,7 @@ Three core workflows out of the box:
 2. **Natural-Language Black-Box QA Suites (`zeroframe suite`)**: Write test cases in plain Markdown / text ([examples/game-qa-cases.md](examples/game-qa-cases.md)) with zero coordinates. ZeroFrame drives the game window and generates a standalone **HTML visual timeline**, **TokenUsage breakdown**, and **JUnit XML**.
 3. **Zero-Token Deterministic CI Regression (`zeroframe exec` / YAML)**: Run repeatable plain-text DSL scripts (`hold w+shift 1500`, 3D relative `aim`, adaptive `wait_change` / `wait_stable`) with built-in **process crash** and **frame freeze** detection.
 
-**Runs in the background by default**: clicks, keys and text go only to the one bound game window — your cursor stays put, and keyboard focus and the active app don't change. Covered or minimized game windows still work, and windows that share a title never get mixed up (see [5.2](#52-background-operation-focus--duplicate-window-names)).
+**Runs in the background by default**: clicks, keys and text go only to the one bound game window — your cursor stays put, and keyboard focus and the active app don't change. Covered or minimized game windows still work, and windows that share a title never get mixed up. Some games ignore background input and need foreground mode (see [5.2](#52-background-operation-focus--duplicate-window-names)).
 
 ---
 
@@ -218,7 +218,7 @@ Expected: Lobby renders with no crash or freeze
 " --trace-dir runs/shop
 ```
 
-**Preconditions and step checks**: with only `Expected:` lines the review checks outcomes. When a case also requires *how* it is done (log in with a given account, enter through a given menu), declare it as a precondition or turn on step checks; the review then confirms each was done as written, steps in order:
+**Preconditions and step checks**: with only `Expected:` lines the review checks outcomes. When a case also requires *how* it is done (log in with a given account, enter through a given menu), declare it as a precondition or turn on step checks; the review then confirms each was really done, steps in order:
 
 ```markdown
 check_steps: yes
@@ -235,14 +235,33 @@ Expected:
 
 In YAML use `preconditions:` and `check_steps: true` (suite-wide or per case). The reviewer sees only the screenshots, their step numbers, how much each differs from the previous one as measured by the engine, and the inputs actually sent; never the tester's checkpoint names or summary.
 
-**Click guard** (off by default; `click_guard: on` in text cases, `click_guard: true` in YAML, `--click-guard` on the command line): the screen may change between the screenshot a model looked at and its click, e.g. a panel pops up or the window is resized. With the guard on, the engine looks at the target once more before each click: if the window only moved, the click follows it; if the target changed, the click is held back and the model looks again. It only compares the screen before the click and does not judge whether a click had an effect.
+Models often fill in an account and press the button that leaves the page in one reply. The engine then keeps one more screenshot, taken right after typing and before that click, so the reviewer sees what was entered and not only the field's old value. If typing changed nothing on screen, no such screenshot is kept.
+
+**Write cases in plain words**: the review judges whether what a check is meant to establish holds, not its wording. Another way to the same result is fine unless the case is about that way. It sees only the screenshots and the inputs sent, so what the screen cannot show (a system setting, data on a server) is answered "unsure".
+
+#### Passed, failed, not confirmed
+
+Neither "done" nor "failed" counts because the tester says so; the review decides from the screenshots:
+- **Passed**: screenshots prove every check.
+- **Failed**: the reviewer saw the app do something wrong, or the engine measured a crash or a freeze.
+- **Not confirmed** (`NOT CONFIRMED`, `inconclusive: true` in JSON, an error and not a failure in JUnit): not a pass, but nothing shows the app at fault either, so a person has to look. The test was not carried out right, ran out of steps, lost its model, or the screenshots cannot show what was asked.
+
+Once the reviewer finds the app at fault the run ends there, so the tester cannot cover it up by going on. When the tester reports a failure of its own making (a wrong click, a step left out), the reviewer says what went wrong and the tester gets to put it right, at most twice. What the reviewer says screenshots cannot tell, or the same checks merely "unsure" twice in a row, is not asked for again: the run ends as not confirmed. The command line exits with an error for both failed and not confirmed.
+
+**Click guard**: the screen may change between the screenshot a model looked at and its click, e.g. the click before it opened a list, a panel pops up or the window is resized. The engine looks at the target once more before the click: if the window only moved, the click follows it; if the target changed, the click is held back and the model looks again.
+- By default this is done for every click. One that follows another input of the same reply at another place waits up to 0.3 s, because the model has not seen what that input did.
+- Never hold a click back (games that need very fast clicks): `click_guard: off` / `false`, `--no-click-guard`.
+
+ It only compares the screen before the click and does not judge whether a click had an effect.
+
+**Let another model judge** (`review_model: codex-cli:default` in YAML and text cases, `复核模型` in Chinese text cases, `--review-model` on the command line, `review_model` in the config file, or `ZEROFRAME_REVIEW_MODEL`): by default the model that plays also reviews its run. With this set, the fast model still plays and the other one decides from the screenshots whether the run passed. A signed-in Codex subscription is a good judge: a run starts one Codex, keeps it open and closes it at the end. Codex thinks a little longer when it judges (medium) than when it plays (low); `ZEROFRAME_CODEX_EFFORT` sets both.
 
 **Review modes** (`review: close_look` in YAML, `review: close_look` / `复核: 细看` in text cases, `--review close_look` on the command line):
 - `standard` (default): one review.
-- `describe`: the reviewer first writes what each screenshot shows (screen, tab, readable text), then judges.
-- `close_look`: as `describe`, then the cited screenshots of each judgement are looked at again alone, shown larger: a pass must be confirmed there, and a failure that is not confirmed becomes unsure instead (so a misread button does not fail a run). One more model call per check.
+- `describe` (the default with a review model of its own): the reviewer first writes what each screenshot shows, then judges. Many screenshots are spread over several larger images so that small text can be read, which uses more image tokens.
+- `close_look`: as `describe`, then each check is judged again on the screenshots its judgement cited and those right before and after them, shown larger, without being told the first verdict. Each thing the check asks for is answered on its own, and one that is not shown keeps the check from passing. Outcomes and the last step are also shown the run's last screenshot. A pass counts only when both judgements pass, and a failure becomes unsure when the second one finds the check met. What the first judgement was unsure about stays unsure and is not looked at again. At most one more model call per check.
 
-Each review's full prompts and replies are saved next to the trace as `stepNNN_verify.txt`.
+Each review's full prompts and replies are saved next to the trace as `stepNNN_verify.txt`, and every picture the reviewer was shown as `stepNNN_verify.jpg`, `_2`, `_3`.
 
 A model request that fails for a passing reason (dropped connection, rate limit, 5xx) is sent again after 1 s and after 3 s, so one dropped connection no longer ends a case; a refused key or a bad request is not retried.
 
@@ -291,7 +310,7 @@ All absolute coordinates default to **`0..1000` window-normalized** space (indep
 | `wait_stable` | `wait_stable 3000` | Block until transitions finish; endlessly looping background animation counts as settled |
 | `checkpoint` | `checkpoint "boss_room"` | Capture labeled QA screenshot into trace; if the screenshot cannot be taken or saved, the checkpoint fails and does not count as reached |
 | `assert` | `assert "Inventory is open"` | Recorded as the model's own claim, not verified; listed separately in reports and JUnit and **never counted as a pass** |
-| `fail` / `done` | `done "Smoke test passed"` | Finish the case. In AI runs `done` is refused when the same reply sends input; otherwise the run's key screenshots (at least one of every distinct screen, both states of a screen that changed notably while on show, and a page revisited with other content, the latest first when they do not all fit; up to 9 screenshots, or 12 when the run went through more screens; repeated screens merged, numbered in time order) plus the current screen go to a review that must name, for every precondition, checked step and expectation, the screenshots and evidence that prove it. Only then does the run pass; a pass without evidence, without a cited screenshot, with contradicting verdicts, citing screenshots that are the same picture, or with steps shown out of order (a screen the run returns to counts as any of its visits) does not count. Missing items go back into the history and the run continues (fails after 3 rejected `done`s) |
+| `fail` / `done` | `done "Smoke test passed"` | Finish the case. In AI runs `done` is refused when the same reply sends input; otherwise the run's key screenshots (at least one of every distinct screen, both states of a screen that changed notably while on show, and a page revisited with other content, the latest first when they do not all fit; checkpoints first; up to 9 screenshots, 12 when the run went through more screens, 20 for a review that describes them; repeated screens merged, numbered in time order) plus the current screen go to a review that must name, for every precondition, checked step and expectation, the screenshots and evidence that prove it. Only then does the run pass; a pass without evidence, without a cited screenshot, with contradicting verdicts, citing screenshots that are the same picture, or with steps shown out of order (a screen the run returns to counts as any of its visits) does not count. `fail` is reviewed the same way and not simply blamed on the app. Missing items go back into the history and the run continues (at most 3 reviews); see [Passed, failed, not confirmed](#passed-failed-not-confirmed) for how it can end |
 
 ---
 
@@ -321,8 +340,9 @@ Run `zeroframe providers` to inspect all 21+ providers, or `zeroframe init` to s
   - Binding by title prefers an exact title over a partial match (so a browser tab that mentions the game is not picked). If several windows still match, ZeroFrame **stops and lists every candidate's `window_id`** instead of guessing.
   - Once bound, the session is **locked to that one window** (window id + process). Same-named windows opened later are ignored; if the game recreates its window, only the same process is followed; if the game exits you get "target not found", never a different same-named window.
   - With several clients open, find the `window_id` with `zeroframe windows` / `desktop_windows` and bind with `--window-id <id>` or `desktop_set_mode({ "window_id": <id> })`.
-- **When is foreground mode needed?** A few games only read hardware-level input (e.g. Windows Raw Input / DirectInput, some anti-cheat) and cannot see background input. `desktop_act` then returns `screen_changed: false` with a hint. Switch with `--foreground` or `desktop_set_mode({ "mode": "foreground" })`: it takes over the real mouse and keyboard and brings the game to the front, so leave the mouse alone while it runs.
+- **When is foreground mode needed?** Some software takes input only from the real mouse and keyboard and cannot see background input: many games (they read the hardware directly, or pause as soon as they lose focus), some anti-cheat, and some newer Windows apps such as the built-in Calculator. Try a click first and use background mode if the screen reacts. When the picture keeps changing by itself, so that nothing can be told from it, the result is `screen_changed: null` with a note, not a reaction. An automatic run that never gets any reaction stops, reports "not confirmed" and says why; it does not call the game frozen. A game you can build yourself can take an input connector and be tested in the background all the same (see the next item). Otherwise `desktop_act` returns `screen_changed: false` with a hint. Switch with `--foreground` or `desktop_set_mode({ "mode": "foreground" })`: it takes over the real mouse and keyboard and brings the game to the front, so leave the mouse alone while it runs.
   - Before every input, foreground mode confirms the game window is in front and that the click point is not covered by another window. If the OS refuses to switch or the point is covered, **no input is sent**: the run stops and reports `Stopped for safety: input not sent …`, so keystrokes never land in another program.
+- **My own game ignores background input. How do I test it in the background?** (Windows) Give the test build an input connector. For Unity, copy [`connectors/unity/ZeroFrameInput.cs`](connectors/unity/ZeroFrameInput.cs) into the project, make a development build and start it with `-zeroframe-input`; ZeroFrame finds it by itself. Clicks and keys are then fed in from inside the game, so its window may be covered and your mouse and keyboard stay yours. Other engines can implement the [protocol](docs/input-connector.md). Release builds do not contain it.
 
 ### 5.3 Common Troubleshooting
 

@@ -6,7 +6,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use zeroframe_core::{AmbientModel, ChangeDetector, LumaGrid, changed_beyond_animation};
+use zeroframe_core::motion::change_score;
+use zeroframe_core::{AmbientModel, ChangeDetector, LumaGrid, MotionMask, changed_beyond_animation};
 
 #[derive(Clone, Default)]
 pub struct ScreenWatch(Arc<Mutex<WatchState>>);
@@ -34,6 +35,8 @@ struct WatchState {
     /// Whether the inputs since the last observation changed the screen, judged over the frames
     /// captured since.
     reaction: Option<Reaction>,
+    /// The inputs before the last observation had changed the screen by then.
+    had_shown: bool,
 }
 
 struct Reaction {
@@ -43,8 +46,36 @@ struct Reaction {
     seen: bool,
 }
 
+/// How long to look for a further change once the latest input has already shown what it does.
+pub const FURTHER_CHANGE_MS: u64 = 2000;
+
 /// Fewest changed cells (outside animation) that count as the window reacting.
 pub const MIN_REACTION_CELLS: usize = 32;
+/// Fewest changed cells worth telling about: a few characters.
+const MIN_SMALL_CHANGE_CELLS: usize = 6;
+
+/// What the inputs since the last observation did to the screen, its own animation left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reacted {
+    Yes,
+    /// Too little changed to count as a reaction (a character on a display, text in a field), but
+    /// not nothing.
+    Barely,
+    No,
+    /// Most of the picture moves by itself all the time, as in a fight with a moving camera.
+    CannotTell,
+}
+
+impl Reacted {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::Barely => "only a small part of the picture changed",
+            Self::No => "no",
+            Self::CannotTell => "cannot be measured, most of the picture keeps moving by itself",
+        }
+    }
+}
 
 impl WatchState {
     fn ambient(&self) -> Option<&AmbientModel> {
@@ -59,7 +90,7 @@ impl WatchState {
         self.latest = Some(frame.clone());
         self.seen_since_input = true;
         self.before_input = None;
-        self.reaction = None;
+        self.had_shown = self.reaction.take().is_some_and(|r| r.seen);
     }
 }
 
@@ -161,6 +192,11 @@ impl ScreenWatch {
         self.with(|s| s.before_input.clone())
     }
 
+    /// Nothing was sent since the last observation, and what was sent before it has already shown.
+    pub fn has_already_shown(&self) -> bool {
+        self.with(|s| s.reaction.is_none() && s.had_shown)
+    }
+
     /// A change was seen: further waits look for a change from this frame on.
     pub fn rebase(&self, frame: &LumaGrid) {
         self.with(|s| {
@@ -178,19 +214,37 @@ impl ScreenWatch {
         self.with(|s| s.ambient().is_some())
     }
 
+    /// Like [`reacted`](Self::reacted), telling a small change from none.
+    pub fn shown(&self, frame: &LumaGrid) -> Option<Reacted> {
+        match self.reacted(frame) {
+            Some(true) => return Some(Reacted::Yes),
+            None if self.with(|s| s.reaction.is_none()) => return None,
+            None => return Some(Reacted::CannotTell),
+            Some(false) => {}
+        }
+        self.with(|s| {
+            let reference = &s.reaction.as_ref()?.reference;
+            let mask = s.ambient().filter(|a| a.is_ready()).and_then(|a| a.mask()).unwrap_or_else(|| MotionMask::for_grid(frame));
+            let few = change_score(reference, frame, &mask).outside >= MIN_SMALL_CHANGE_CELLS;
+            Some(if few { Reacted::Barely } else { Reacted::No })
+        })
+    }
+
     /// Whether the screen changed, beyond its own animation, after the input sent since the last
-    /// observation. `None` when nothing was sent. Judged over the frames captured since; with
+    /// observation. `None` when nothing was sent, or when most of the picture moves by itself and
+    /// nothing more than that was seen. Judged over the frames captured since; with
     /// fewer than two such frames, `frame` is compared directly.
     pub fn reacted(&self, frame: &LumaGrid) -> Option<bool> {
         self.with(|s| {
-            let r = s.reaction.as_ref()?;
+            let ambient = s.ambient().cloned();
+            let r = s.reaction.as_mut()?;
             if r.seen {
                 return Some(true);
             }
-            if r.frames >= 2 {
-                return Some(false);
-            }
-            Some(changed_beyond_animation(&r.reference, frame, s.ambient(), MIN_REACTION_CELLS))
+            let changed =
+                r.frames < 2 && changed_beyond_animation(&r.reference, frame, ambient.as_ref(), MIN_REACTION_CELLS);
+            r.seen |= changed;
+            (changed || !r.detector.is_blind()).then_some(changed)
         })
     }
 }

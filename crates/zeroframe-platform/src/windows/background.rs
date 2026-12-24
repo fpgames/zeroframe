@@ -2,17 +2,22 @@
 //!
 //! Nothing here uses `SendInput`, so the real cursor, the keyboard focus and the foreground window
 //! never change. Games that only read hardware-level input (Raw Input, DirectInput,
-//! `GetAsyncKeyState`) cannot see window messages and need foreground mode.
+//! `GetAsyncKeyState`) cannot see window messages and need foreground mode, unless the game takes
+//! input through a connector of its own (see [`crate::connector`]): then that is used instead.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     GetWindowDpiAwarenessContext, PhysicalToLogicalPointForPerMonitorDPI,
@@ -35,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use zeroframe_core::{BackgroundInput, MouseButton, Point, TargetWindow};
 
 use super::{is_extended_key, win_vk};
+use crate::connector::{Connector, pipe_name};
 use crate::{PlatformError, Result};
 
 const MK_LBUTTON: u32 = 0x0001;
@@ -116,6 +122,8 @@ struct State {
     cursor: HashMap<isize, (i32, i32)>,
     /// Control that received the last click, for windows that do not report a focused control.
     last_clicked: HashMap<isize, isize>,
+    /// Input connectors in use, per process; `None` once one was lost.
+    connectors: HashMap<u32, Option<Connector>>,
 }
 
 /// The game window for one gesture.
@@ -146,6 +154,13 @@ impl Target {
         )
     }
 
+    /// A share of the window as a share of its client area, i.e. without title bar and borders.
+    fn in_client(&self, fraction: Point) -> (f64, f64) {
+        let p = client_of(self.top, self.physical(self.offset(fraction)));
+        let (w, h) = client_size(self.top);
+        (p.x as f64 / w.max(1) as f64, p.y as f64 / h.max(1) as f64)
+    }
+
     fn physical(&self, (x, y): (i32, i32)) -> POINT {
         POINT { x: self.left + x, y: self.origin_y + y }
     }
@@ -168,6 +183,20 @@ impl State {
         };
         let user_front = unsafe { GetForegroundWindow() };
         let user_input = last_user_input();
+        let input = match self.connector(win.pid)? {
+            Some(connector) => match connect(connector, &t, input) {
+                // Done; nothing is left to be sent as window messages.
+                Ok(None) => return Ok(()),
+                Ok(Some(rest)) => rest,
+                Err(e) => {
+                    if !connector.is_open() {
+                        self.connectors.insert(win.pid, None);
+                    }
+                    return Err(e);
+                }
+            },
+            None => input,
+        };
         self.prepare(&t)?;
         let res = match input {
             BackgroundInput::Move { at } => self.move_to(&t, t.offset(at)),
@@ -197,6 +226,23 @@ impl State {
             self.give_back_foreground(&t, user_front);
         }
         res
+    }
+
+    /// The connector the process offers, if any. One that was in use and is gone is an error: what
+    /// it did cannot be done with window messages.
+    fn connector(&mut self, pid: u32) -> Result<Option<&Connector>> {
+        if !matches!(self.connectors.get(&pid), Some(Some(_))) {
+            match open_pipe(pid)? {
+                Some(pipe) => {
+                    self.connectors.insert(pid, Some(Connector::new(pipe)?));
+                }
+                None if self.connectors.contains_key(&pid) => {
+                    return Err(PlatformError::InputFailed("the app closed its input connector".into()));
+                }
+                None => {}
+            }
+        }
+        Ok(self.connectors.get(&pid).and_then(Option::as_ref))
     }
 
     // --- Activation ------------------------------------------------------------------------------
@@ -498,6 +544,97 @@ impl State {
         }
         Ok(())
     }
+}
+
+/// Give `input` to the app's connector. Returns what the app reads from window messages as well.
+fn connect(connector: &Connector, t: &Target, input: BackgroundInput) -> Result<Option<BackgroundInput>> {
+    let at = |fraction: Point| t.in_client(fraction);
+    let on_frame = |fraction: Point| {
+        let (x, y) = at(fraction);
+        !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y)
+    };
+    let also = |kind: &str, input: BackgroundInput| connector.also_messages(kind).then_some(input);
+    Ok(match input {
+        // The title bar is not the app's.
+        BackgroundInput::Click { at: p, .. } if on_frame(p) => Some(input),
+        BackgroundInput::Drag { from, .. } if on_frame(from) => return Err(frame_error()),
+        BackgroundInput::Move { at: p } => {
+            connector.move_to(at(p))?;
+            None
+        }
+        BackgroundInput::MoveRelative { dx, dy, steps } => {
+            connector.aim(dx, dy, steps)?;
+            None
+        }
+        BackgroundInput::Click { at: p, button, count } => {
+            connector.click(at(p), button, count)?;
+            None
+        }
+        BackgroundInput::Drag { from, to, duration_ms } => {
+            connector.drag(at(from), at(to), duration_ms)?;
+            None
+        }
+        BackgroundInput::Scroll { dx, dy, at: p } => {
+            connector.scroll(at(p.unwrap_or(Point::new(0.5, 0.5))), dx, dy)?;
+            None
+        }
+        BackgroundInput::Text { ref text, .. } => {
+            connector.text(text)?;
+            also("text", input)
+        }
+        BackgroundInput::KeyDown { ref key } => {
+            vk_of(key)?;
+            connector.key(key, true)?;
+            also("keys", input)
+        }
+        BackgroundInput::KeyUp { ref key } => {
+            vk_of(key)?;
+            connector.key(key, false)?;
+            also("keys", input)
+        }
+        BackgroundInput::Keys { ref keys, hold_ms } => {
+            for key in keys {
+                vk_of(key)?;
+            }
+            // Modifiers go down first, whatever order the script lists them in.
+            let mut order: Vec<&String> = keys.iter().collect();
+            order.sort_by_key(|k| vk_of(k).is_ok_and(|vk| generic_vk(vk) == vk));
+            for key in &order {
+                connector.key(key, true)?;
+            }
+            thread::sleep(Duration::from_millis(hold_ms));
+            for key in order.iter().rev() {
+                connector.key(key, false)?;
+            }
+            // Held long enough above: a text field only needs the keys themselves.
+            also("keys", BackgroundInput::Keys { keys: keys.clone(), hold_ms: 0 })
+        }
+    })
+}
+
+/// The pipe of process `pid`'s input connector, if it offers one.
+fn open_pipe(pid: u32) -> Result<Option<File>> {
+    /// The other end may learn who we are, but not act as us.
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let name = pipe_name(pid);
+    let pipe = match OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(&name) {
+        Ok(pipe) => pipe,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+            return Err(PlatformError::InputFailed(
+                "the app's input connector is in use: another ZeroFrame may be testing this window".into(),
+            ));
+        }
+        Err(e) => return Err(PlatformError::InputFailed(format!("the app's input connector: {e}"))),
+    };
+    // Any program could have made a pipe of that name.
+    let mut owner = 0u32;
+    let known = unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut owner) };
+    if known.is_err() || owner != pid {
+        return Err(PlatformError::InputFailed(format!("`{name}` belongs to another process ({owner}); not used")));
+    }
+    Ok(Some(pipe))
 }
 
 impl Drop for State {
@@ -852,5 +989,39 @@ mod tests {
     fn points_survive_packing_with_negative_coordinates() {
         let l = pack_point(POINT { x: -3, y: 700 }) as u32;
         assert_eq!((l as u16 as i16, (l >> 16) as u16 as i16), (-3, 700));
+    }
+
+    /// A connector offered by this very process, as a game would offer its own.
+    #[test]
+    fn the_connector_of_the_tested_process_is_found_and_used() {
+        use std::sync::mpsc::channel;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let pid = std::process::id();
+        assert!(open_pipe(pid).unwrap().is_none());
+        let (ready, is_ready) = channel();
+        let (told, was_told) = channel();
+        let server = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let pipe = ServerOptions::new().first_pipe_instance(true).create(pipe_name(pid)).unwrap();
+                ready.send(()).unwrap();
+                pipe.connect().await.unwrap();
+                let mut pipe = BufReader::new(pipe);
+                let mut line = String::new();
+                while pipe.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    told.send(std::mem::take(&mut line)).unwrap();
+                    pipe.write_all(b"{\"ok\":true,\"version\":1}\n").await.unwrap();
+                }
+            });
+        });
+        is_ready.recv().unwrap();
+        let connector = Connector::new(open_pipe(pid).unwrap().unwrap()).unwrap();
+        connector.click((0.25, 0.75), MouseButton::Left, 1).unwrap();
+        drop(connector);
+        server.join().unwrap();
+        let told: Vec<String> = was_told.iter().collect();
+        assert!(told[0].contains("hello") && told[1].contains("\"x\":0.25"), "{told:?}");
     }
 }

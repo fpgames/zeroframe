@@ -1,3 +1,4 @@
+pub mod claim;
 pub mod click_guard;
 pub mod executor;
 pub mod prompt;
@@ -7,7 +8,9 @@ pub mod reviewer;
 pub mod runner;
 pub mod screen;
 pub mod suite;
+pub mod taken;
 pub mod text_cases;
+pub mod typed;
 
 pub use executor::{
     ActionOutcome, BatchOutcome, ExecutionContext, INPUT_BLOCKED, UNVERIFIED_CLAIM, bind_target,
@@ -25,3 +28,4 @@ pub use suite::{
     TestSuiteSpec,
 };
 pub use text_cases::{format_blackbox_case_prompt, parse_text_suite};
+pub use typed::TypedText;

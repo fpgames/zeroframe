@@ -23,7 +23,7 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::parse_script;
 use zeroframe_engine::{
-    AgentRunner, ExecutionContext, RunOptions, ScreenWatch, SuiteRunOptions, SuiteRunner,
+    AgentRunner, ExecutionContext, ReviewMode, RunOptions, ScreenWatch, SuiteRunOptions, SuiteRunner,
     TestSuiteSpec, ensure_target_focused, execute_batch,
     executor::{wait_for_screen_change, wait_for_screen_stable},
 };
@@ -75,7 +75,7 @@ impl SessionState {
 pub struct TaskRecord {
     pub task_id: String,
     pub task: String,
-    pub status: String, // "running" | "done" | "failed" | "stopped"
+    pub status: String, // "running" | "done" | "failed" | "not_confirmed" | "stopped"
     pub report: Option<TestReport>,
     pub error: Option<String>,
 }
@@ -198,6 +198,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "task": { "type": "string" },
                     "model": { "type": "string", "description": "Optional provider:model override (e.g. claude-cli:sonnet, qwen:qwen3-vl-plus, doubao:doubao-seed-2-2-turbo, ollama:qwen3-vl:8b)." },
+                    "review_model": { "type": "string", "description": "Optional other provider:model that decides whether the run passed (e.g. codex-cli:default)." },
                     "window_id": { "type": "integer" },
                     "window_title": { "type": "string" },
                     "max_steps": { "type": "integer", "default": 20 },
@@ -207,7 +208,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_task_status",
-            "description": "Read status, report, checkpoints, and detected anomalies of an autonomous task. Optionally wait up to `wait_seconds` for completion.",
+            "description": "Read status, report, checkpoints, and detected anomalies of an autonomous task (running, done, failed, stopped, or not_confirmed: not passed, but nothing shows the app at fault). Optionally wait up to `wait_seconds` for completion.",
             "inputSchema": {
                 "type": "object",
                 "required": ["task_id"],
@@ -228,6 +229,7 @@ pub fn tool_definitions() -> Value {
                     "window_id": { "type": "integer", "description": "Exact window from desktop_windows; use it when titles repeat." },
                     "window_title": { "type": "string", "description": "Target window title, for cases that do not name one." },
                     "model": { "type": "string", "description": "Optional vision provider:model override for natural-language AI cases." },
+                    "review_model": { "type": "string", "description": "Optional other provider:model that decides whether AI cases passed (e.g. codex-cli:default)." },
                     "trace_dir": { "type": "string", "description": "Optional output directory for trace, suite-report.html, and junit.xml." },
                     "dry_run": { "type": "boolean", "default": false },
                     "fail_fast": { "type": "boolean", "default": false }
@@ -630,6 +632,13 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .resolve_provider(model_override)
                 .map_err(|e| e.to_string())?;
             let provider = build_provider(resolved).map_err(|e| e.to_string())?;
+            let review_model = args.get("review_model").and_then(Value::as_str);
+            let reviewer = state.config.resolve_reviewer(review_model).map_err(|e| e.to_string())?;
+            let review_mode = ReviewMode::default_for(reviewer.is_some());
+            let mut runner = AgentRunner::new(state.platform.clone(), provider);
+            if let Some(resolved) = reviewer {
+                runner = runner.with_reviewer(build_provider(resolved).map_err(|e| e.to_string())?);
+            }
             let target = target_from_args(state, &args).await?;
             let max_steps = args
                 .get("max_steps")
@@ -655,9 +664,9 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 },
             );
 
-            let runner = AgentRunner::new(state.platform.clone(), provider);
             let opts = RunOptions {
                 task,
+                review_mode,
                 target,
                 mode,
                 cursor_speed: state.config.cursor_speed,
@@ -677,7 +686,12 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 if let Some(rec) = guard.tasks.get_mut(&tid_clone) {
                     match res {
                         Ok(rep) => {
-                            rec.status = if rep.passed { "done" } else { "failed" }.into();
+                            rec.status = match (rep.passed, rep.inconclusive) {
+                                (true, _) => "done",
+                                (_, true) => "not_confirmed",
+                                _ => "failed",
+                            }
+                            .into();
                             rec.report = Some(rep);
                         }
                         Err(e) => {
@@ -791,6 +805,8 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                         junit_path: None,
                         config: state.config.clone(),
                         provider_override: None,
+                        reviewer_override: None,
+                        review_model_override: args.get("review_model").and_then(Value::as_str).map(str::to_string),
                         review_override: None,
                         click_guard_override: None,
                     },

@@ -46,11 +46,16 @@ struct MockState {
     /// Drawn over the picture once a click has shown its effect (a list it opens).
     layer: Vec<(Rect, u8)>,
     layer_open: bool,
+    /// A button: its area, and its brightness at rest and with the pointer on it.
+    button: Option<(Rect, u8, u8)>,
+    /// Where the last click left the pointer, as the app sees it.
+    pointer: Option<Point>,
 }
 
 impl MockState {
     /// A click changes the screen, at once or after the effect delay.
-    fn clicked(&mut self) {
+    fn clicked(&mut self, at: Point) {
+        self.pointer = Some(at);
         if self.frozen {
             return;
         }
@@ -119,6 +124,8 @@ impl MockPlatform {
                 effect_luma: 60,
                 layer: Vec::new(),
                 layer_open: false,
+                button: None,
+                pointer: None,
             }),
         }
     }
@@ -196,6 +203,12 @@ impl MockPlatform {
     /// order, instead of changing the whole picture.
     pub fn set_layer(&self, layer: Vec<(Rect, u8)>) {
         self.state.lock().unwrap().layer = layer;
+    }
+
+    /// Draw a button (window points) that lights up from `rest` to `hover` while the pointer is on
+    /// it.
+    pub fn set_button(&self, area: Rect, rest: u8, hover: u8) {
+        self.state.lock().unwrap().button = Some((area, rest, hover));
     }
 
     /// Draw a rectangle (window points) of this brightness over the picture, like a popup.
@@ -305,8 +318,9 @@ impl DesktopPlatform for MockPlatform {
 
     async fn background_input(&self, win: &TargetWindow, input: BackgroundInput) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        if matches!(input, BackgroundInput::Click { .. }) {
-            st.clicked();
+        if let BackgroundInput::Click { at, .. } = input {
+            // A share of the window's width and height.
+            st.clicked(Point::new(win.bounds.x + at.x * win.bounds.width, win.bounds.y + at.y * win.bounds.height));
         } else if !st.frozen && !matches!(input, BackgroundInput::Move { .. }) {
             st.screen_luma = st.screen_luma.wrapping_add(23);
         }
@@ -340,7 +354,14 @@ impl DesktopPlatform for MockPlatform {
         st.show_due_effects();
         let phase = st.animated.then_some(seq);
         let bounds = window.as_ref().map(|w| w.bounds).unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
-        let areas: Vec<(Rect, u8)> = st.effect_area.map(|a| (a, st.effect_luma)).into_iter().chain(st.patch).collect();
+        let button = st.button.map(|(area, rest, hover)| {
+            let on = st.pointer.is_some_and(|p| {
+                (area.x..area.x + area.width).contains(&p.x) && (area.y..area.y + area.height).contains(&p.y)
+            });
+            (area, if on { hover } else { rest })
+        });
+        let effect = st.effect_area.map(|a| (a, st.effect_luma));
+        let areas: Vec<(Rect, u8)> = button.into_iter().chain(effect).chain(st.patch).collect();
         let layer = if st.layer_open { st.layer.as_slice() } else { &[] };
         let areas: Vec<(Rect, u8)> = areas.into_iter().chain(layer.iter().copied()).collect();
         let (jpeg, luma) = encode_frame_jpeg(w, h, st.screen_luma, jpeg_quality, phase, &areas, bounds);
@@ -398,7 +419,7 @@ impl DesktopPlatform for MockPlatform {
     ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         st.cursor = at;
-        st.clicked();
+        st.clicked(at);
         st.events
             .push(format!("click {:?}x{} {:.0} {:.0}", button, count, at.x, at.y));
         Ok(())

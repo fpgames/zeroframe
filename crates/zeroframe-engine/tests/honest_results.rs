@@ -23,6 +23,8 @@ struct Scripted {
     requests: Mutex<Vec<VisionRequest>>,
     /// How long the agent thinks before each reply; the runner watches the screen meanwhile.
     think: Duration,
+    /// How many requests had been made when it was asked to get ready.
+    prepared_at: Mutex<Vec<usize>>,
     /// Called with the agent's turn (from 0) when its request arrives.
     on_turn: Option<Box<dyn Fn(usize) + Send + Sync>>,
 }
@@ -47,6 +49,7 @@ impl Scripted {
             reviewer,
             turns: Mutex::new((0, 0)),
             requests: Mutex::new(Vec::new()),
+            prepared_at: Mutex::new(Vec::new()),
             think: Duration::from_millis(think_ms),
             on_turn,
         })
@@ -68,7 +71,7 @@ impl Scripted {
 }
 
 fn is_review(r: &VisionRequest) -> bool {
-    r.system.contains("strict QA reviewer")
+    r.system.contains("experienced QA reviewer")
 }
 
 #[async_trait]
@@ -84,6 +87,9 @@ impl VisionProvider for Scripted {
     }
     fn auth_mode(&self) -> AuthMode {
         AuthMode::Local
+    }
+    async fn prepare(&self) {
+        self.prepared_at.lock().unwrap().push(self.requests.lock().unwrap().len());
     }
     async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
         let review = is_review(&req);
@@ -208,23 +214,24 @@ async fn wait_stable_settles_on_a_looping_animation() {
 async fn freeze_is_reported_when_input_stops_having_an_effect_on_an_animated_screen() {
     let mock = Arc::new(MockPlatform::new());
     mock.set_animated(true);
-    mock.set_frozen(true);
-    let provider = Scripted::new(vec!["click 500 500\n"], vec![]);
+    let m = mock.clone();
+    // The first click works, then the game hangs.
+    let provider = Scripted::thinking(vec!["click 500 500\n"], 0, Some(Box::new(move |turn| m.set_frozen(turn > 0))));
     let runner = AgentRunner::new(mock.clone(), provider.clone());
     let report = runner
         .run(
             RunOptions {
                 freeze_threshold_steps: 3,
-                max_steps: 5,
+                max_steps: 6,
                 ..opts("press start")
             },
             Arc::new(AtomicBool::new(false)),
         )
         .await
         .unwrap();
-    assert!(!report.passed);
+    assert!(!report.passed && !report.inconclusive, "{report:#?}");
     assert!(report.anomalies.iter().any(|a| a.contains("freeze")), "{report:#?}");
-    assert!(provider.agent_prompts()[1].contains("reacted to your last inputs: NO"));
+    assert!(provider.agent_prompts()[2].contains("reacted to your last inputs: NO"));
 
     // The same animation with input that works is not a freeze.
     let mock = Arc::new(MockPlatform::new());
@@ -292,8 +299,10 @@ async fn every_expectation_must_be_confirmed_on_screen() {
     assert_eq!(report.verification[1].verdict, "unsure");
     let prompts = provider.agent_prompts();
     assert!(prompts[1].contains("REJECTED by the reviewer") && prompts[1].contains("slider still at 80"));
+    // In the end nothing shows the game at fault.
+    assert!(report.inconclusive, "{report:#?}");
     let junit = zeroframe_core::render_run_junit_xml(&report);
-    assert!(junit.contains("<failure") && junit.contains("Volume slider is at 0"), "{junit}");
+    assert!(junit.contains("<error") && junit.contains("Volume slider is at 0"), "{junit}");
 }
 
 #[tokio::test]
@@ -401,8 +410,9 @@ async fn the_reviewer_sees_the_runs_screens_in_time_order() {
     for words in ["shop_open", "shop opened and closed", "checkpoint", "claim"] {
         assert!(!review.user.contains(words), "the tester's words `{words}` reached the reviewer: {}", review.user);
     }
-    let sheet = image::load_from_memory(review.jpeg.as_deref().unwrap()).unwrap();
-    assert!(sheet.width() > 1280 && sheet.width() <= 1568, "a contact sheet, not one frame: {}", sheet.width());
+    let sheet = image::load_from_memory(&review.images[0]).unwrap();
+    // Three screenshots, as large as they fit.
+    assert!(sheet.height() > sheet.width() && sheet.height() <= 1568, "{}x{}", sheet.width(), sheet.height());
 }
 
 #[tokio::test]
@@ -590,9 +600,9 @@ async fn a_closer_look_must_confirm_every_pass() {
         vec!["click 500 500\n", "done \"shop open\"\n", "done \"shop open\"\n"],
         vec![
             "#1: lobby\n#2: shop dialog\npass 1 #2 \"shop dialog\"\n",
-            "#2: settings page with a volume slider\nreject \"it is the settings page, not the shop\"\n",
+            "#2: settings page with a volume slider\nfail #2 \"the settings page, not the shop\"\n",
             "#1: lobby\n#2: shop dialog\npass 1 #2 \"shop dialog with items\"\n",
-            "#2: shop dialog listing items and prices\nconfirm\n",
+            "#2: shop dialog listing items and prices\npass #2 \"the shop items\"\n",
         ],
     );
     let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
@@ -612,12 +622,13 @@ async fn a_closer_look_must_confirm_every_pass() {
     let requests = provider.requests.lock().unwrap().clone();
     let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
     assert!(reviews[0].system.contains("First, before judging anything, write one line per screenshot"));
-    assert!(reviews[1].system.contains("closer look"));
-    assert!(reviews[1].user.contains("The first review passed it. Evidence named: \"shop dialog\""), "{}", reviews[1].user);
+    // Judged again from scratch: the first review's words are not passed on.
+    assert!(reviews[1].user.contains("Check: [expected] The shop is open"), "{}", reviews[1].user);
+    assert!(!reviews[1].user.contains("shop dialog"), "{}", reviews[1].user);
     assert!(reviews[1].user.contains("#2 now"), "{}", reviews[1].user);
     // The rejected closer look sent the tester back to work with the reason.
     let retry = provider.agent_prompts().last().cloned().unwrap();
-    assert!(retry.contains("did not confirm it: it is the settings page"), "{retry}");
+    assert!(retry.contains("did not confirm it: the settings page"), "{retry}");
     // Every review's prompts and replies are kept next to the trace.
     let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
     let transcripts: Vec<String> = std::fs::read_dir(&run_dir)
@@ -627,7 +638,7 @@ async fn a_closer_look_must_confirm_every_pass() {
         .map(|e| std::fs::read_to_string(e.path()).unwrap())
         .collect();
     assert_eq!(transcripts.len(), 2);
-    assert!(transcripts.iter().any(|t| t.contains("== closer look: The shop is open (#2) ==") && t.contains("reject")));
+    assert!(transcripts.iter().any(|t| t.contains("== closer look: The shop is open (#1, #2) ==") && t.contains("fail #2")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -636,16 +647,16 @@ async fn a_closer_look_turns_a_misread_failure_into_unsure() {
     let provider = Scripted::new(
         vec!["click 500 500\n", "done \"room open\"\n", "done \"room open\"\n"],
         vec![
-            "#1: lobby\n#2: room\nfail 1 #2 \"a login button on the 2P seat\"\n",
-            "#2: room, 1P seated, a yellow play-with-bot button on the 2P seat\nreject \"it is the play-with-bot button, there is no login button\"\n",
-            "#1: lobby\n#2: room\npass 1 #2 \"room with 1P seated\"\n",
-            "#2: room, 1P seated\nconfirm\n",
+            "#1: lobby\n#2: room\nfail 1 #2 \"a login page\"\n",
+            "#2: room with a player seated\npass #2 \"the room with a player seated\"\n",
+            "#1: lobby\n#2: room\npass 1 #2 \"room with a player seated\"\n",
+            "#2: room with a player seated\npass #2 \"the room with a player seated\"\n",
         ],
     );
     let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
         .run(
             RunOptions {
-                expectations: vec!["The room is open with 1P seated".into()],
+                expectations: vec!["The room is open with a player seated".into()],
                 review_mode: zeroframe_engine::ReviewMode::CloseLook,
                 ..opts("open a room")
             },
@@ -657,10 +668,10 @@ async fn a_closer_look_turns_a_misread_failure_into_unsure() {
     assert_eq!(provider.reviews(), 4);
     let requests = provider.requests.lock().unwrap().clone();
     let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
-    assert!(reviews[1].user.contains("The first review failed it."), "{}", reviews[1].user);
+    assert!(!reviews[1].user.contains("login page"), "{}", reviews[1].user);
     // The tester is told the failure was not confirmed, not that the run failed.
     let retry = provider.agent_prompts().last().cloned().unwrap();
-    assert!(retry.contains("did not confirm the failure: it is the play-with-bot button"), "{retry}");
+    assert!(retry.contains("did not confirm the failure: it found the check met"), "{retry}");
 }
 
 #[tokio::test]
@@ -685,7 +696,7 @@ async fn a_saved_run_can_be_reviewed_again_offline() {
     let live = provider.requests.lock().unwrap().iter().find(|r| is_review(r)).cloned().unwrap();
 
     let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
-    let rebuilt = zeroframe_engine::rebuild_review(&run_dir, None, None).unwrap();
+    let rebuilt = zeroframe_engine::rebuild_review(&run_dir, None, None, zeroframe_engine::ReviewMode::Standard).unwrap();
     assert_eq!(rebuilt.step, 3);
     // The same screenshots, labels and inputs the live review was shown.
     for line in rebuilt.shots.shot_lines() {
@@ -702,7 +713,7 @@ async fn a_saved_run_can_be_reviewed_again_offline() {
     assert_eq!(rebuilt.inputs.len(), 2);
 
     // Reviewed again, here with a closer look.
-    let again = Scripted::new(vec![], vec!["#1: lobby\n#2: shop\n#3: lobby\npass 1 #2,#3 \"shop, then lobby\"\n", "#2: shop\n#3: lobby\nconfirm\n"]);
+    let again = Scripted::new(vec![], vec!["#1: lobby\n#2: shop\n#3: lobby\npass 1 #2,#3 \"shop, then lobby\"\n", "#2: shop\n#3: lobby\npass #2 \"shop\"\npass #3 \"lobby\"\n"]);
     let mut usage = zeroframe_core::TokenUsage::default();
     let out = zeroframe_engine::review(
         again.as_ref(),
@@ -712,6 +723,7 @@ async fn a_saved_run_can_be_reviewed_again_offline() {
             shots: &rebuilt.shots,
             inputs: &rebuilt.inputs,
             facts: &rebuilt.facts,
+            coords: rebuilt.coords,
             mode: zeroframe_engine::ReviewMode::CloseLook,
         },
         &mut usage,
@@ -720,6 +732,161 @@ async fn a_saved_run_can_be_reviewed_again_offline() {
     assert!(out.checks[0].passed(), "{:#?}", out.checks);
     assert_eq!(usage.llm_turns, 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run whose one reply fills in the account and leaves the screen: the review it got.
+async fn review_of(agent: Vec<&'static str>, mock: MockPlatform, trace_dir: Option<std::path::PathBuf>) -> VisionRequest {
+    let provider = Scripted::new(agent, vec!["pass 1 #1 \"seen\"\n"]);
+    AgentRunner::new(Arc::new(mock), provider.clone())
+        .run(
+            RunOptions {
+                preconditions: vec!["Logged in with account test02".into()],
+                trace_dir,
+                max_steps: 3,
+                // Every input changes the mock's whole screen.
+                click_guard: false,
+                ..opts("log in")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    provider.requests.lock().unwrap().iter().find(|r| is_review(r)).cloned().unwrap()
+}
+
+#[tokio::test]
+async fn typed_text_is_shown_to_the_reviewer_before_the_next_click_leaves_the_screen() {
+    let dir = std::env::temp_dir().join(format!("zf-typed-{}", uuid::Uuid::new_v4()));
+    let agent = vec!["click 500 300\ntype \"test02\"\nclick 500 600\n", "done \"logged in\"\n"];
+    let review = review_of(agent, MockPlatform::new(), Some(dir.clone())).await;
+    assert!(review.user.contains("#1 step 1\n"), "{}", review.user);
+    assert!(review.user.contains("#2 step 1, right after typing: "), "{}", review.user);
+    assert!(review.user.contains("#3 now (same picture since step 2)"), "{}", review.user);
+
+    // The saved run gives an offline review the same screenshots.
+    let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let rebuilt = zeroframe_engine::rebuild_review(&run_dir, None, None, zeroframe_engine::ReviewMode::Standard).unwrap();
+    assert_eq!(rebuilt.shots.labels, vec!["step 1", "step 1, right after typing", "now (same picture since step 2)"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn typing_gets_no_screenshot_of_its_own_when_it_showed_nothing_or_nothing_followed() {
+    // The next step's screenshot already shows the text.
+    let review = review_of(vec!["type \"test02\"\n", "done \"typed\"\n"], MockPlatform::new(), None).await;
+    assert!(!review.user.contains("after typing"), "{}", review.user);
+    // The window did not react: a screenshot would only show the old text as if it were the new.
+    let frozen = MockPlatform::new();
+    frozen.set_frozen(true);
+    let review = review_of(vec!["type \"test02\"\nclick 500 600\n", "done \"logged in\"\n"], frozen, None).await;
+    assert!(!review.user.contains("after typing"), "{}", review.user);
+}
+
+#[tokio::test]
+async fn an_old_value_cited_as_a_failure_is_not_a_failure_when_the_closer_look_sees_the_new_one() {
+    let provider = Scripted::new(
+        vec!["click 500 300\ntype \"test02\"\nclick 500 600\n", "done \"logged in\"\n", "done \"logged in\"\n"],
+        vec![
+            "#1: login\n#2: login\n#3: lobby\nfail 1 #1 \"the field still says test01\"\npass 2 #3 \"lobby\"\n",
+            "#1: login, test01\n#2: login, account test02\npass #2 \"test02\"\n",
+            "#1: login\n#2: login\n#3: lobby\npass 1 #2 \"account test02\"\npass 2 #3 \"lobby\"\n",
+            "#2: login, account test02\npass #2 \"test02\"\n",
+            "#3: lobby\npass #3 \"the lobby\"\n",
+        ],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                preconditions: vec!["Logged in with account test02".into()],
+                expectations: vec!["The lobby is shown".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                click_guard: false,
+                ..opts("log in")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    let requests = provider.requests.lock().unwrap().clone();
+    let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
+    assert_eq!(reviews.len(), 5);
+    assert!(!reviews[1].user.contains("test01"), "{}", reviews[1].user);
+    // Unsure after the first review, never a pass made out of a failure.
+    let retry = &requests.iter().rfind(|r| !is_review(r)).unwrap().user;
+    assert!(retry.contains("did not confirm the failure: it found the check met"), "{retry}");
+}
+
+#[tokio::test]
+async fn what_the_first_review_could_not_tell_stays_unsure() {
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "done \"open\"\n", "fail \"end\"\n"],
+        vec!["#1: lobby\n#2: a list\nunsure 1 #2 \"the entries are too small to count\"\n"],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The list has five entries".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                ..opts("open the list")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed, "{report:#?}");
+    // Nothing a closer look finds could change it, so none is asked for: one review for `done`,
+    // one for `fail`.
+    assert_eq!(provider.reviews(), 2);
+    let told = provider.agent_prompts().last().cloned().unwrap();
+    assert!(told.contains("unsure: the entries are too small to count"), "{told}");
+    // The reviewer knows what the positions of the inputs are.
+    let requests = provider.requests.lock().unwrap().clone();
+    let first = requests.iter().find(|r| is_review(r)).unwrap();
+    assert!(first.user.contains("positions are in thousandths of the window's width and height"), "{}", first.user);
+}
+
+#[tokio::test]
+async fn proving_one_part_of_a_check_does_not_pass_the_rest() {
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "press esc\n", "click 300 300\n", "done \"played\"\n", "fail \"end\"\n"],
+        vec![
+            "#1: lobby\n#2: hero menu\n#3: lobby\n#4: hero menu\npass 1 #1,#2 \"the menu shows the hero, then the lobby\"\n",
+            "#1: lobby\n#2: hero menu\n#3: lobby\n#4: hero menu\npass #2 \"the hero\"\nunsure \"no arena\"\npass #3 \"the lobby\"\n",
+        ],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The menu shows the hero; the arena is visible; at the end the lobby is back".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                ..opts("play a round")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed, "{report:#?}");
+    let requests = provider.requests.lock().unwrap().clone();
+    let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
+    // Two for `done`, one for `fail`.
+    assert_eq!(reviews.len(), 3);
+    let look = &reviews[1].user;
+    // How it ended up is judged with the run's last screenshot in view, cited or not.
+    assert!(look.contains("#4 now") && look.contains("The run's last screenshot is #4."), "{look}");
+    let told = provider.agent_prompts().last().cloned().unwrap();
+    assert!(told.contains("did not confirm it: no arena"), "{told}");
+}
+
+#[tokio::test]
+async fn a_character_appearing_is_not_called_no_reaction() {
+    // `741` becomes `741 +`: 3x4 cells.
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_effect_area(Some(Rect::new(1000.0, 100.0, 15.0, 18.0)));
+    let provider = Scripted::new(vec!["click 700 700\nwait 300\n", "fail \"end\"\n"], vec![]);
+    let _ = AgentRunner::new(mock, provider.clone()).run(opts("press +"), Arc::new(AtomicBool::new(false))).await.unwrap();
+    let second = &provider.agent_prompts()[1];
+    assert!(second.contains("only a small part changed"), "{second}");
 }
 
 /// The `click` events of the run saved under `dir`.
@@ -916,4 +1083,287 @@ async fn a_target_in_an_animated_area_is_not_held_back() {
         assert_eq!(were_sent(&clicks), [true], "after {think_ms} ms: {clicks:#?}");
         assert!(clicks[0]["reason"].is_null(), "after {think_ms} ms: {clicks:#?}");
     }
+}
+
+#[tokio::test]
+async fn another_model_can_decide_whether_a_case_passed() {
+    let yaml = r#"
+name: "two models"
+window: "DemoGame"
+cases:
+  - name: "open the shop"
+    kind: ai
+    task: "Open the shop"
+    max_steps: 2
+"#;
+    // The tester would pass its own run; the reviewer does not.
+    let tester = Scripted::new(vec!["click 500 500\n", "done \"open\"\n"], vec!["pass 1 #2 \"shop\"\n"]);
+    let reviewer = Scripted::new(vec![], vec!["fail 1 #2 \"still the lobby\"\n"]);
+    let report = zeroframe_engine::SuiteRunner::new(Arc::new(MockPlatform::new()))
+        .run(
+            &zeroframe_engine::TestSuiteSpec::from_yaml_str(yaml).unwrap(),
+            std::path::Path::new("."),
+            zeroframe_engine::SuiteRunOptions {
+                provider_override: Some(tester.clone()),
+                reviewer_override: Some(reviewer.clone()),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.cases[0].report.passed, "{report:#?}");
+    assert_eq!((tester.reviews(), reviewer.reviews()), (0, 1));
+    assert!(reviewer.agent_prompts().is_empty(), "the reviewer must not play");
+    // It gets ready while the tester plays.
+    assert_eq!(*reviewer.prepared_at.lock().unwrap(), [0]);
+    // Only the reviewer is given time to think.
+    assert!(tester.requests.lock().unwrap().iter().all(|r| !r.thorough));
+    assert!(reviewer.requests.lock().unwrap().iter().all(|r| r.thorough));
+}
+
+#[tokio::test]
+async fn a_failure_stands_when_the_closer_look_does_not_find_the_check_met() {
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "done \"open\"\n", "fail \"end\"\n"],
+        vec![
+            "#1: lobby\n#2: lobby\nfail 1 #2 \"still the lobby\"\n",
+            "#2: lobby\nunsure \"no shop to be seen\"\n",
+        ],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The shop is open".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                ..opts("open the shop")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed, "{report:#?}");
+    let retry = provider.agent_prompts().last().cloned().unwrap();
+    assert!(retry.contains("still the lobby"), "{retry}");
+    assert!(!retry.contains("did not confirm the failure"), "{retry}");
+}
+
+#[tokio::test]
+async fn a_slip_of_the_tester_is_handed_back_instead_of_failing_the_app() {
+    let dir = std::env::temp_dir().join(format!("zf-slip-{}", uuid::Uuid::new_v4()));
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "fail \"the app adds wrong\"\n", "click 300 300\n", "done \"741\"\n"],
+        vec!["fail 1 #2 \"it shows 147\"\ncause tester \"pressed 1, 4, 7 instead of 7, 4, 1\"\n", "pass 1 #3 \"it shows 741\"\n"],
+    );
+    let run = RunOptions { trace_dir: Some(dir.clone()), ..opts("enter 741") };
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(run, Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(report.passed && !report.inconclusive, "{report:#?}");
+    let told = &provider.agent_prompts()[2];
+    assert!(told.contains("NOT ACCEPTED") && told.contains("pressed 1, 4, 7 instead of 7, 4, 1"), "{told}");
+    // The reviewer judges the run, not what the tester says about it.
+    let requests = provider.requests.lock().unwrap().clone();
+    assert!(requests.iter().filter(|r| is_review(r)).all(|r| !r.user.contains("adds wrong")));
+    // What was reported and what became of it is in the trace.
+    let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let trace = std::fs::read_to_string(run_dir.join("trace.jsonl")).unwrap();
+    assert!(trace.contains("the app adds wrong") && trace.contains("NOT ACCEPTED"), "{trace}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_reported_failure_counts_once_the_reviewer_has_seen_it() {
+    for (review, inconclusive) in [
+        ("fail 1 #2 \"it shows 740\"\ncause app \"the last digit is wrong\"\n", false),
+        ("unsure 1 #2 \"the total is covered\"\ncause unclear \"the total is covered\"\n", true),
+    ] {
+        let provider = Scripted::new(vec!["click 500 500\n", "fail \"wrong total\"\n"], vec![review]);
+        let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+            .run(opts("enter 741"), Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        assert!(!report.passed && report.inconclusive == inconclusive, "{report:#?}");
+        assert_eq!((report.total_steps, provider.reviews()), (2, 1));
+        assert_eq!(report.anomalies.is_empty(), inconclusive, "{report:#?}");
+        assert!(report.summary.contains("wrong total"), "{}", report.summary);
+    }
+}
+
+#[tokio::test]
+async fn a_button_that_is_no_longer_lit_by_the_pointer_is_not_held_back() {
+    // `=` is lit in the screenshot taken after it was pressed. The next reply presses another key
+    // first, so the light is gone when `=` follows.
+    let equals = Rect::new(560.0, 600.0, 160.0, 80.0);
+    let script = vec!["click 500 890\n", "click 200 500\nclick 500 890\n", "fail \"end\"\n"];
+    for (covered, sent) in [(false, vec![true, true, true]), (true, vec![true, true, false])] {
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_effect_area(Some(Rect::new(100.0, 40.0, 200.0, 60.0)));
+        mock.set_button(equals, 90, 160);
+        let m = mock.clone();
+        let provider = Scripted::thinking(
+            script.clone(),
+            0,
+            Some(Box::new(move |turn| {
+                if covered && turn == 1 {
+                    // Something else lies there now: neither look fits.
+                    m.set_patch(Some((equals, 230)));
+                }
+            })),
+        );
+        let dir = std::env::temp_dir().join(format!("zf-hover-{}", uuid::Uuid::new_v4()));
+        AgentRunner::new(mock, provider)
+            .run(RunOptions { trace_dir: Some(dir.clone()), ..opts("add up") }, Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        let clicks = click_events(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(were_sent(&clicks), sent, "covered {covered}: {clicks:#?}");
+        // Compared with the screenshot alone it had changed altogether.
+        assert!(clicks[2]["target_change"].as_f64().unwrap() > 0.9, "{clicks:#?}");
+    }
+}
+
+#[tokio::test]
+async fn every_picture_the_reviewer_was_shown_is_kept() {
+    let dir = std::env::temp_dir().join(format!("zf-pages-{}", uuid::Uuid::new_v4()));
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "press esc\n", "click 300 300\n", "press esc\n", "click 700 700\n", "done \"played\"\n"],
+        vec!["pass 1 #1,#2 \"seen\"\n"],
+    );
+    AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                review_mode: zeroframe_engine::ReviewMode::Describe,
+                trace_dir: Some(dir.clone()),
+                ..opts("play")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    let shown = provider.requests.lock().unwrap().iter().find(|r| is_review(r)).unwrap().images.clone();
+    assert!(shown.len() > 1);
+    let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let mut kept: Vec<_> = rglob(&run_dir).into_iter().filter(|p| p.to_string_lossy().contains("_verify") && p.extension().is_some_and(|e| e == "jpg")).collect();
+    kept.sort();
+    assert_eq!(kept.len(), shown.len(), "{kept:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every file below `dir`.
+fn rglob(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    entries.flat_map(|p| if p.is_dir() { rglob(&p) } else { vec![p] }).collect()
+}
+
+#[tokio::test]
+async fn a_fault_of_the_app_ends_the_run_even_if_the_tester_saw_none() {
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "done \"55555\"\n", "click 500 500\n", "done \"55555\"\n"],
+        // One more press would make up for the one the app lost.
+        vec!["fail 1 #2 \"5555\"\ncause app \"five presses, four digits\"\n", "pass 1 #1,#3 \"55555\"\n"],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(opts("press 5 five times"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(!report.passed && !report.inconclusive, "{report:#?}");
+    assert_eq!((report.total_steps, provider.reviews()), (2, 1));
+    assert!(report.summary.contains("five presses, four digits"), "{}", report.summary);
+}
+
+#[tokio::test]
+async fn an_app_that_ignores_background_input_is_not_called_frozen() {
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_frozen(true);
+    let provider = Scripted::new(vec!["click 500 500\n"], vec![]);
+    let report = AgentRunner::new(mock, provider.clone())
+        .run(RunOptions { freeze_threshold_steps: 3, ..opts("press start") }, Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(!report.passed && report.inconclusive, "{report:#?}");
+    assert!(report.summary.contains("--foreground"), "{}", report.summary);
+    assert!(!report.anomalies.iter().any(|a| a.contains("freeze")), "{report:#?}");
+    // It ends there instead of trying to the last step.
+    assert_eq!(provider.agent_prompts().len(), 3);
+}
+
+#[tokio::test]
+async fn a_picture_that_drifts_by_itself_is_not_taken_for_a_reaction() {
+    // The app ignores the click while a part of its picture slowly brightens, too slowly to be seen
+    // moving from one look to the next.
+    let mock = Arc::new(MockPlatform::new());
+    let area = Rect::new(400.0, 200.0, 400.0, 300.0);
+    mock.set_frozen(true);
+    mock.set_patch(Some((area, 40)));
+    let drifting = Arc::new(AtomicBool::new(true));
+    let (m, on) = (mock.clone(), drifting.clone());
+    let drift = std::thread::spawn(move || {
+        let start = Instant::now();
+        while on.load(Ordering::Relaxed) {
+            // 80 levels a second.
+            m.set_patch(Some((area, 40 + (start.elapsed().as_millis() / 12).min(200) as u8)));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    });
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Background).await;
+    let res = execute_batch(&platform, &ctx, &script("click 100 100"), &mut WaitBudget::zero(), &AtomicBool::new(false), 1, None).await;
+    drifting.store(false, Ordering::Relaxed);
+    drift.join().unwrap();
+    assert_ne!(res.screen_changed, Some(true), "{res:#?}");
+    assert!(res.hint.is_some(), "{res:#?}");
+
+    // A click that does something still shows, at once.
+    let mock = Arc::new(MockPlatform::new());
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Background).await;
+    let res = execute_batch(&platform, &ctx, &script("click 100 100"), &mut WaitBudget::zero(), &AtomicBool::new(false), 1, None).await;
+    assert_eq!((res.screen_changed, res.hint.is_none()), (Some(true), true), "{res:#?}");
+}
+
+#[tokio::test]
+async fn on_a_screen_that_moves_all_over_no_reaction_is_neither_claimed_nor_denied() {
+    // The camera never rests: brightness swings over the whole picture whatever is sent.
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_frozen(true);
+    let moving = Arc::new(AtomicBool::new(true));
+    let (m, on) = (mock.clone(), moving.clone());
+    let camera = std::thread::spawn(move || {
+        let mut t = 0u32;
+        while on.load(Ordering::Relaxed) {
+            t += 1;
+            m.set_patch(Some((Rect::new(0.0, 0.0, 1280.0, 720.0), 90 + (t % 8) as u8 * 6)));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    });
+    let provider = Scripted::with(vec!["press d\nwait_change 300\n", "press d\n"], vec![], 700, None);
+    let report = AgentRunner::new(mock, provider.clone())
+        .run(RunOptions { freeze_threshold_steps: 3, max_steps: 6, ..opts("fight") }, Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    moving.store(false, Ordering::Relaxed);
+    camera.join().unwrap();
+    assert_eq!(report.total_steps, 6, "{report:#?}");
+    assert!(!report.anomalies.iter().any(|a| a.contains("freeze") || a.contains("no reaction")), "{report:#?}");
+    let prompts = provider.agent_prompts();
+    assert!(prompts[1].contains("cannot be measured"), "{}", prompts[1]);
+    assert!(prompts[1].contains("cannot tell whether the screen changed"), "{}", prompts[1]);
+}
+
+#[tokio::test]
+async fn a_wait_for_what_has_already_come_is_short_and_says_so() {
+    let provider = Scripted::new(vec!["click 500 500\n", "wait_change 8000\n", "wait_change 300\n", "fail \"end\"\n"], vec![]);
+    let _ = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(opts("open the list"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    let third = &provider.agent_prompts()[2];
+    assert!(third.contains("Your input before had already changed the screen"), "{third}");
+    assert!(!third.contains("TIMED OUT"), "{third}");
+    // Far less than the 8 s asked for, also on a busy computer.
+    let waited = third.split("nothing more changed in ").nth(1).and_then(|t| t.split(' ').next()).unwrap();
+    assert!((1900..5000).contains(&waited.parse::<u64>().unwrap()), "{third}");
 }
