@@ -292,8 +292,10 @@ async fn every_expectation_must_be_confirmed_on_screen() {
     assert_eq!(report.verification[1].verdict, "unsure");
     let prompts = provider.agent_prompts();
     assert!(prompts[1].contains("REJECTED by the reviewer") && prompts[1].contains("slider still at 80"));
+    // In the end nothing shows the game at fault.
+    assert!(report.inconclusive, "{report:#?}");
     let junit = zeroframe_core::render_run_junit_xml(&report);
-    assert!(junit.contains("<failure") && junit.contains("Volume slider is at 0"), "{junit}");
+    assert!(junit.contains("<error") && junit.contains("Volume slider is at 0"), "{junit}");
 }
 
 #[tokio::test]
@@ -734,6 +736,8 @@ async fn review_of(agent: Vec<&'static str>, mock: MockPlatform, trace_dir: Opti
                 preconditions: vec!["Logged in with account test02".into()],
                 trace_dir,
                 max_steps: 3,
+                // Every input changes the mock's whole screen.
+                click_guard: Some(false),
                 ..opts("log in")
             },
             Arc::new(AtomicBool::new(false)),
@@ -789,6 +793,7 @@ async fn an_old_value_cited_as_a_failure_is_not_a_failure_when_the_closer_look_s
                 preconditions: vec!["Logged in with account test02".into()],
                 expectations: vec!["The lobby is shown".into()],
                 review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                click_guard: Some(false),
                 ..opts("log in")
             },
             Arc::new(AtomicBool::new(false)),
@@ -823,8 +828,9 @@ async fn what_the_first_review_could_not_tell_stays_unsure() {
         .await
         .unwrap();
     assert!(!report.passed, "{report:#?}");
-    // Nothing a closer look finds could change it, so none is asked for.
-    assert_eq!(provider.reviews(), 1);
+    // Nothing a closer look finds could change it, so none is asked for: one review for `done`,
+    // one for `fail`.
+    assert_eq!(provider.reviews(), 2);
     let told = provider.agent_prompts().last().cloned().unwrap();
     assert!(told.contains("unsure: the entries are too small to count"), "{told}");
     // The reviewer knows what the positions of the inputs are.
@@ -856,7 +862,8 @@ async fn proving_one_part_of_a_check_does_not_pass_the_rest() {
     assert!(!report.passed, "{report:#?}");
     let requests = provider.requests.lock().unwrap().clone();
     let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
-    assert_eq!(reviews.len(), 2);
+    // Two for `done`, one for `fail`.
+    assert_eq!(reviews.len(), 3);
     let look = &reviews[1].user;
     // How it ended up is judged with the run's last screenshot in view, cited or not.
     assert!(look.contains("#4 now") && look.contains("The run's last screenshot is #4."), "{look}");
@@ -895,7 +902,7 @@ async fn guarded(mock: &Arc<MockPlatform>, provider: &Arc<Scripted>, on: bool) -
     let dir = std::env::temp_dir().join(format!("zf-click-{}", uuid::Uuid::new_v4()));
     let _ = AgentRunner::new(mock.clone(), provider.clone())
         .run(
-            RunOptions { click_guard: on, trace_dir: Some(dir.clone()), ..opts("open the map") },
+            RunOptions { click_guard: Some(on), trace_dir: Some(dir.clone()), ..opts("open the map") },
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -1130,4 +1137,113 @@ async fn a_failure_stands_when_the_closer_look_does_not_find_the_check_met() {
     let retry = provider.agent_prompts().last().cloned().unwrap();
     assert!(retry.contains("still the lobby"), "{retry}");
     assert!(!retry.contains("did not confirm the failure"), "{retry}");
+}
+
+#[tokio::test]
+async fn a_slip_of_the_tester_is_handed_back_instead_of_failing_the_app() {
+    let dir = std::env::temp_dir().join(format!("zf-slip-{}", uuid::Uuid::new_v4()));
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "fail \"the app adds wrong\"\n", "click 300 300\n", "done \"741\"\n"],
+        vec!["fail 1 #2 \"it shows 147\"\ncause tester \"pressed 1, 4, 7 instead of 7, 4, 1\"\n", "pass 1 #3 \"it shows 741\"\n"],
+    );
+    let run = RunOptions { trace_dir: Some(dir.clone()), ..opts("enter 741") };
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(run, Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(report.passed && !report.inconclusive, "{report:#?}");
+    let told = &provider.agent_prompts()[2];
+    assert!(told.contains("NOT ACCEPTED") && told.contains("pressed 1, 4, 7 instead of 7, 4, 1"), "{told}");
+    // The reviewer judges the run, not what the tester says about it.
+    let requests = provider.requests.lock().unwrap().clone();
+    assert!(requests.iter().filter(|r| is_review(r)).all(|r| !r.user.contains("adds wrong")));
+    // What was reported and what became of it is in the trace.
+    let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let trace = std::fs::read_to_string(run_dir.join("trace.jsonl")).unwrap();
+    assert!(trace.contains("the app adds wrong") && trace.contains("NOT ACCEPTED"), "{trace}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_reported_failure_counts_once_the_reviewer_has_seen_it() {
+    for (review, inconclusive) in [
+        ("fail 1 #2 \"it shows 740\"\ncause app \"the last digit is wrong\"\n", false),
+        ("unsure 1 #2 \"the total is covered\"\ncause unclear \"the total is covered\"\n", true),
+    ] {
+        let provider = Scripted::new(vec!["click 500 500\n", "fail \"wrong total\"\n"], vec![review]);
+        let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+            .run(opts("enter 741"), Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        assert!(!report.passed && report.inconclusive == inconclusive, "{report:#?}");
+        assert_eq!((report.total_steps, provider.reviews()), (2, 1));
+        assert_eq!(report.anomalies.is_empty(), inconclusive, "{report:#?}");
+        assert!(report.summary.contains("wrong total"), "{}", report.summary);
+    }
+}
+
+#[tokio::test]
+async fn unless_told_otherwise_only_a_click_after_an_unseen_input_is_held_back() {
+    // Something appears over the target while the model thinks: only the full guard looks.
+    let run = |script: Vec<&'static str>, patch: bool| async move {
+        let mock = Arc::new(MockPlatform::new());
+        let m = mock.clone();
+        let provider = Scripted::thinking(
+            script,
+            0,
+            Some(Box::new(move |turn| {
+                if patch && turn == 0 {
+                    m.set_patch(Some((Rect::new(560.0, 300.0, 160.0, 120.0), 220)));
+                }
+            })),
+        );
+        let dir = std::env::temp_dir().join(format!("zf-follow-{}", uuid::Uuid::new_v4()));
+        AgentRunner::new(mock, provider)
+            .run(RunOptions { trace_dir: Some(dir.clone()), ..opts("open the map") }, Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        let clicks = click_events(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        clicks
+    };
+    let clicks = run(vec!["click 500 500\n", "fail \"end\"\n"], true).await;
+    assert_eq!(were_sent(&clicks), [true], "{clicks:#?}");
+    assert_eq!(clicks[0]["guard"], false);
+    // The first press changes the whole screen, the second was planned without seeing that.
+    let clicks = run(vec!["press enter\nclick 500 500\n", "fail \"end\"\n"], false).await;
+    assert_eq!(were_sent(&clicks), [false], "{clicks:#?}");
+    assert_eq!(clicks[0]["guard"], true);
+}
+
+#[tokio::test]
+async fn every_picture_the_reviewer_was_shown_is_kept() {
+    let dir = std::env::temp_dir().join(format!("zf-pages-{}", uuid::Uuid::new_v4()));
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "press esc\n", "click 300 300\n", "press esc\n", "click 700 700\n", "done \"played\"\n"],
+        vec!["pass 1 #1,#2 \"seen\"\n"],
+    );
+    AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                review_mode: zeroframe_engine::ReviewMode::Describe,
+                trace_dir: Some(dir.clone()),
+                ..opts("play")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    let shown = provider.requests.lock().unwrap().iter().find(|r| is_review(r)).unwrap().images.clone();
+    assert!(shown.len() > 1);
+    let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let mut kept: Vec<_> = rglob(&run_dir).into_iter().filter(|p| p.to_string_lossy().contains("_verify") && p.extension().is_some_and(|e| e == "jpg")).collect();
+    kept.sort();
+    assert_eq!(kept.len(), shown.len(), "{kept:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every file below `dir`.
+fn rglob(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    entries.flat_map(|p| if p.is_dir() { rglob(&p) } else { vec![p] }).collect()
 }

@@ -212,6 +212,10 @@ pub struct TestReport {
     pub run_id: String,
     pub task: String,
     pub passed: bool,
+    /// Not passed, but nothing shows that the app is at fault either: the test was not carried out
+    /// right or to its end, or its screenshots cannot show something. A person has to look.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inconclusive: bool,
     pub total_steps: u32,
     pub total_actions: u32,
     pub total_ms: u64,

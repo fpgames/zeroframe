@@ -263,7 +263,8 @@ pub struct TestSuiteSpec {
     /// Default for every case's `review` (`standard`, `describe` or `close_look`).
     #[serde(default)]
     pub review: Option<ReviewMode>,
-    /// Default for every case's `click_guard` (off).
+    /// Default for every case's `click_guard` (not set: only clicks that follow another input of
+    /// the same reply).
     #[serde(default)]
     pub click_guard: Option<bool>,
     pub cases: Vec<SuiteCaseSpec>,
@@ -492,7 +493,11 @@ impl SuiteRunner {
                 };
 
                 let passed = attempt_report.passed;
-                final_report = Some(attempt_report);
+                // A retry that shows nothing does not take back a failure that was seen.
+                let seen = final_report.as_ref().is_some_and(|r: &TestReport| !r.inconclusive);
+                if !(seen && attempt_report.inconclusive) {
+                    final_report = Some(attempt_report);
+                }
                 if passed {
                     break;
                 }
@@ -502,6 +507,7 @@ impl SuiteRunner {
                 run_id: format!("aborted-{}", case_idx + 1),
                 task: case.name.clone(),
                 passed: false,
+                inconclusive: true,
                 total_steps: 0,
                 total_actions: 0,
                 total_ms: 0,
@@ -943,6 +949,7 @@ impl SuiteRunner {
             run_id: slug.to_string(),
             task: case.name.clone(),
             passed,
+            inconclusive: false,
             total_steps: step,
             total_actions,
             total_ms,
@@ -1020,6 +1027,7 @@ impl SuiteRunner {
                         run_id: slug.to_string(),
                         task: case.name.clone(),
                         passed: false,
+                        inconclusive: false,
                         total_steps: 0,
                         total_actions: 0,
                         total_ms: started.elapsed().as_millis() as u64,
@@ -1076,7 +1084,7 @@ impl SuiteRunner {
             freeze_threshold_steps: spec.freeze_threshold_steps,
             game_testing: true,
             trace_dir: output_dir.map(Path::to_path_buf),
-            click_guard: opts.click_guard_override.or(case.click_guard).or(spec.click_guard).unwrap_or(false),
+            click_guard: opts.click_guard_override.or(case.click_guard).or(spec.click_guard),
             ..Default::default()
         };
 
@@ -1093,11 +1101,9 @@ impl SuiteRunner {
             .anomalies
             .iter()
             .any(|a| a.contains("freeze") || a.contains("Freeze"));
-        if has_crash && case.expect.no_crash {
+        if (has_crash && case.expect.no_crash) || (has_freeze && case.expect.no_freeze) {
             report.passed = false;
-        }
-        if has_freeze && case.expect.no_freeze {
-            report.passed = false;
+            report.inconclusive = false;
         }
         evaluate_expectations(
             &case.expect,

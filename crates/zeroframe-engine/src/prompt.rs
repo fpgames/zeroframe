@@ -55,7 +55,8 @@ Rules:
 - Stop immediately after an action that opens a new menu, scene, or loading screen.
 - For game movement or camera control, prefer `hold <key> <ms>` and `aim <dx> <dy>`.
 - Recent actions show results. "FAILED", "TIMED OUT" or "did not react" mean it did not work: do not assume it did.
-- If the game appears frozen, glitched, or fails the test expectation, emit `checkpoint "bug"` then `fail "<reason>"`.
+- A result that is not as expected may be your own slip: compare what you sent with the task first, and put a slip right or do that part again.
+- Only if the game itself appears frozen, glitched, or wrong after the right inputs, emit `checkpoint "bug"` then `fail "<reason>"`. A reviewer checks that too.
 - Send `done "<summary>"` only in a reply with no input actions, once the current screenshot shows every expectation is met. A reviewer then checks each expectation on a fresh screenshot; if one is not visible, the test continues."#
     )
 }
@@ -105,6 +106,7 @@ const JUDGING: &str = r#"- Judge what a check is meant to establish, as a sensib
 - What a check says was done must really have happened during the run, steps in their order; that things look right in the end does not show it. How it was triggered does not matter, unless the check is about that.
 - The inputs tell what was sent, the screenshots what came of it: together they are the evidence. pass only when they show everything the check asks for.
 - For something that changes, cite a screenshot before it and one after it that visibly differ, in that order.
+- A slip the tester put right later in the run does not count against a check. What the app did wrong does, even if it went right another time.
 - Tell a screenshot by what is on it, not by the step it was taken at.
 - What is asked for only under a condition holds when that condition never came up.
 - fail only when the evidence goes against what is meant. When it cannot show it, or is too small to read, answer unsure."#;
@@ -114,13 +116,10 @@ pub fn build_verify_system_prompt() -> String {
 }
 
 pub fn build_verify_system_prompt_for(mode: ReviewMode) -> String {
-    let (order, only) = if mode.describes() {
-        (
-            format!("First, before judging anything, write one line per screenshot:\n{DESCRIBE_LINE}\nThen for every numbered check exactly one line:"),
-            "Nothing but those lines.",
-        )
+    let order = if mode.describes() {
+        format!("First, before judging anything, write one line per screenshot:\n{DESCRIBE_LINE}\nThen for every numbered check exactly one line:")
     } else {
-        ("For every numbered check reply exactly one line:".to_string(), "One line per check, no other text.")
+        "For every numbered check reply exactly one line:".to_string()
     };
     format!(
         r#"You are an experienced QA reviewer. Judge ONLY from the attached screenshots and what the test engine measured. Nobody's description of the run is evidence.
@@ -129,9 +128,13 @@ The attached images hold the run's screenshots in time order, each numbered in i
 pass <n> #<shot>[,#<shot>...] "<what those screenshots show that proves it>"
 fail <n> #<shot> "<what contradicts it>"
 unsure <n> "<what is missing>"
+Unless every check is a pass, add one last line on why, one of
+cause tester "<what the tester did wrong, left out or gave up on>"
+cause app "<what the app did wrong although the right inputs were sent>"
+cause unclear "<what cannot be told>"
 Rules:
 {JUDGING}
-- {only}"#
+- Nothing but those lines."#
     )
 }
 
@@ -253,6 +256,37 @@ pub fn build_close_look_user_prompt(
     out.push_str(&format!("\nCheck: [{}] {}\n", check.kind.name(), check.text));
     out.push_str("\nFirst one line per screenshot, then one verdict line for each thing the check asks for:");
     out
+}
+
+/// Who a review holds responsible for checks that are not met.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// The test was not carried out right, so it says nothing about the app: what went wrong.
+    Tester(String),
+    /// The app did not do what it should.
+    App(String),
+    Unclear(String),
+}
+
+/// The `cause ...` line of a review. The last one counts.
+pub fn parse_cause(reply: &str) -> Option<Cause> {
+    reply.lines().rev().find_map(|line| {
+        let line = line.trim().trim_start_matches(['-', '*', ' ']);
+        let (word, rest) = line.split_once(char::is_whitespace)?;
+        if !word.trim_end_matches(':').eq_ignore_ascii_case("cause") {
+            return None;
+        }
+        let rest = rest.trim();
+        let (who, why) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let why = split_citations(why).1;
+        match who.trim_end_matches(':').to_ascii_lowercase().as_str() {
+            "tester" => Some(Cause::Tester(why)),
+            "app" => Some(Cause::App(why)),
+            "unclear" => Some(Cause::Unclear(why)),
+            _ => None,
+        }
+    })
 }
 
 /// What a closer look found.
@@ -672,6 +706,21 @@ mod tests {
             assert!(matches!(look(reply), Some(CloseLook::Unsure(_))), "{reply}");
         }
         assert_eq!(look("#2: menu\nlooks fine"), None);
+    }
+
+    #[test]
+    fn a_review_tells_a_slip_of_the_tester_from_a_fault_of_the_app() {
+        let cause = |reply: &str| parse_cause(reply);
+        assert_eq!(
+            cause("fail 1 #2 \"999\"\ncause tester \"pressed 1, 4, 7 instead of 7, 4, 1\""),
+            Some(Cause::Tester("pressed 1, 4, 7 instead of 7, 4, 1".into()))
+        );
+        assert_eq!(cause("- Cause: APP: \"the total is wrong\""), Some(Cause::App("the total is wrong".into())));
+        assert_eq!(cause("cause unclear"), Some(Cause::Unclear(String::new())));
+        assert_eq!(cause("pass 1 #2 \"the cause is shown\"\ncause of it \"x\""), None);
+        // A cause is no verdict.
+        let v = parse_verdicts("cause tester \"x\"", &expected(&["e1"]), &shots(&["now"]));
+        assert_eq!(v[0].evidence, "the reviewer gave no verdict");
     }
 
     #[test]

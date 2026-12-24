@@ -99,7 +99,8 @@ pub enum ClickCheck {
 
 /// Checks the clicks of a run. One per run.
 pub struct ClickGuard {
-    enabled: bool,
+    /// `None`: only clicks that follow another input of the same reply are guarded.
+    guard: Option<bool>,
     next_id: u32,
     reply: u32,
     /// Where this reply clicked so far.
@@ -176,12 +177,14 @@ fn moved(a: &CaptureMapping, b: &CaptureMapping) -> bool {
 }
 
 impl ClickGuard {
-    pub fn new(enabled: bool) -> Self {
-        Self { enabled, next_id: 1, reply: 0, clicked: Vec::new(), last_input: None, stale: Vec::new() }
+    pub fn new(guard: Option<bool>) -> Self {
+        Self { guard, next_id: 1, reply: 0, clicked: Vec::new(), last_input: None, stale: Vec::new() }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.enabled
+    /// Whether the next click is held back if its target changed. The agent has not seen what the
+    /// earlier inputs of the same reply did.
+    fn guards(&self) -> bool {
+        self.guard.unwrap_or(self.last_input.is_some())
     }
 
     /// The agent is shown a new screen for its next reply.
@@ -205,6 +208,7 @@ impl ClickGuard {
             return ClickCheck::NotAClick;
         }
         let decided_ms = unix_ms();
+        let guard = self.guards();
         // Otherwise the animation would pass for a changed target. (The executor does the same
         // before any input: this only does it earlier.)
         learn_if_unknown(platform, ctx).await;
@@ -259,7 +263,7 @@ impl ClickGuard {
                     && (area_change(&observed.luma, &now.luma, at, AREA_RADIUS, mask, CHANGE_DELTA) >= TARGET_CHANGED_SHARE
                         || layer(now, mask).is_some()))
         };
-        if self.enabled
+        if guard
             && !again
             && let Some(sent) = self.last_input
         {
@@ -278,7 +282,7 @@ impl ClickGuard {
         let changed_again = self.stale.iter().any(|&(p, r)| r + 1 == self.reply && near(p, at));
         // Too little of an animation may have been learned (a quick model, a slow computer). Before
         // holding the click back, look whether the area just keeps moving: that is no change.
-        if self.enabled && !changed_again && same_window(&observed.mapping, &now.mapping) && changed(&now, &mask) {
+        if guard && !changed_again && same_window(&observed.mapping, &now.mapping) && changed(&now, &mask) {
             let none = MotionMask::for_grid(&now.luma);
             let mut moving = AmbientModel::default();
             moving.learn(&now.luma);
@@ -317,7 +321,7 @@ impl ClickGuard {
                 now.mapping.scale_factor
             );
             hold = Some((why, true));
-            if self.enabled {
+            if guard {
                 // The next look must not show the old picture, or the new one cut off.
                 tokio::time::sleep(Duration::from_millis(FOLLOW_MS)).await;
                 for _ in 0..RESIZED_LOOKS {
@@ -352,19 +356,19 @@ impl ClickGuard {
                 hold = Some((why, false));
             }
             if hold.is_none() && moved(&observed.mapping, &now.mapping) {
-                if self.enabled {
+                if guard {
                     planned.mapping = Some(now.mapping);
                 }
                 planned.reason = Some(format!(
                     "the window moved by ({:.0}, {:.0}) since the screenshot{}",
                     now.mapping.target_rect.x - observed.mapping.target_rect.x,
                     now.mapping.target_rect.y - observed.mapping.target_rect.y,
-                    if self.enabled { ": sent at its new position" } else { "" }
+                    if guard { ": sent at its new position" } else { "" }
                 ));
             }
         }
         match hold {
-            Some((why, new_layout)) if self.enabled => {
+            Some((why, new_layout)) if guard => {
                 if !new_layout {
                     self.stale.push((at, self.reply));
                 }
@@ -383,20 +387,21 @@ impl ClickGuard {
 
     /// A click held back: recorded, nothing sent.
     pub fn held(&mut self, planned: PlannedClick, trace: Option<&mut TestTraceRecorder>) {
-        record_click(&planned, false, None, self.enabled, trace);
+        record_click(&planned, false, None, self.guards(), trace);
     }
 
     /// An input was handed to the OS with `outcome`; `planned` if it was a click that was checked.
     pub fn sent(&mut self, planned: Option<PlannedClick>, outcome: &ActionOutcome, trace: Option<&mut TestTraceRecorder>) {
+        let guard = self.guards();
         self.last_input = Some(Instant::now());
         let Some(mut planned) = planned else { return };
         if !outcome.ok || outcome.blocked {
             planned.reason = Some(outcome.error.clone().unwrap_or_else(|| "the click failed".into()));
-            record_click(&planned, false, None, self.enabled, trace);
+            record_click(&planned, false, None, guard, trace);
             return;
         }
         self.clicked.push(planned.at);
-        record_click(&planned, true, Some(unix_ms()), self.enabled, trace);
+        record_click(&planned, true, Some(unix_ms()), guard, trace);
     }
 }
 

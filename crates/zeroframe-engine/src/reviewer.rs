@@ -6,8 +6,8 @@ use zeroframe_core::{CoordSpace, ExpectationCheck, TokenUsage};
 use zeroframe_providers::{VisionProvider, VisionRequest, stream_with_retry};
 
 use crate::prompt::{
-    CloseLook, build_close_look_system_prompt, build_close_look_user_prompt, build_verify_system_prompt_for,
-    build_verify_user_prompt, parse_close_look, parse_verdicts,
+    Cause, CloseLook, build_close_look_system_prompt, build_close_look_user_prompt, build_verify_system_prompt_for,
+    build_verify_user_prompt, parse_cause, parse_close_look, parse_verdicts,
 };
 use crate::review::{CheckItem, CheckKind, ReviewImage, ReviewMode};
 
@@ -32,6 +32,8 @@ pub struct ReviewInput<'a> {
 
 pub struct ReviewOutput {
     pub checks: Vec<ExpectationCheck>,
+    /// Why checks are not met, as the reviewer sees it.
+    pub cause: Option<Cause>,
     /// Every request and reply of this review, for the trace.
     pub transcript: String,
     /// Why there was no review: its first request failed.
@@ -45,10 +47,11 @@ pub async fn review(provider: &dyn VisionProvider, input: &ReviewInput<'_>, usag
     let system = build_verify_system_prompt_for(input.mode);
     let user = build_verify_user_prompt(input.task, input.checks, shots, input.inputs, input.facts, input.coords, input.mode);
     let describe_tokens = if input.mode.describes() { 40 * shots.len() as u32 } else { 0 };
-    let max_tokens = 80 + 80 * input.checks.len() as u32 + describe_tokens;
+    let max_tokens = 160 + 80 * input.checks.len() as u32 + describe_tokens;
     let answer = ask(provider, &system, &user, shots.pages(input.mode), max_tokens, usage).await;
     let mut transcript = transcript_entry(&format!("review ({}) by {}:{}", input.mode.name(), provider.id(), provider.model()), &system, &user, &answer);
     let error = answer.as_ref().err().map(|e| e.to_string());
+    let cause = answer.as_ref().ok().and_then(|reply| parse_cause(reply));
     let mut checks = match answer {
         Ok(reply) => parse_verdicts(&reply, input.checks, shots),
         Err(e) => input
@@ -96,7 +99,7 @@ pub async fn review(provider: &dyn VisionProvider, input: &ReviewInput<'_>, usag
             }
         }
     }
-    ReviewOutput { checks, transcript, error }
+    ReviewOutput { checks, cause, transcript, error }
 }
 
 /// Have `item` judged again on the screenshots `cites` alone, larger, without a word of the first

@@ -29,7 +29,10 @@ impl VisionProvider for FlakyAiProvider {
     }
     async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
         let text = if req.system.contains("experienced QA reviewer") {
-            "pass 1 #1 \"shop dialog with items visible\"\n"
+            match self.calls.load(Ordering::SeqCst) {
+                1 => "fail 1 #1 \"still loading\"\ncause app \"the loading never ends\"\n",
+                _ => "pass 1 #1 \"shop dialog with items visible\"\n",
+            }
         } else {
             match self.calls.fetch_add(1, Ordering::SeqCst) {
                 0 => "fail \"transient loading glitch\"\n",

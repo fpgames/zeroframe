@@ -239,7 +239,21 @@ Models often fill in an account and press the button that leaves the page in one
 
 **Write cases in plain words**: the review judges whether what a check is meant to establish holds, not its wording. Another way to the same result is fine unless the case is about that way. It sees only the screenshots and the inputs sent, so what the screen cannot show (a system setting, data on a server) is answered "unsure".
 
-**Click guard** (off by default; `click_guard: on` in text cases, `click_guard: true` in YAML, `--click-guard` on the command line): the screen may change between the screenshot a model looked at and its click, e.g. a panel pops up or the window is resized. With the guard on, the engine looks at the target once more before each click: if the window only moved, the click follows it; if the target changed, the click is held back and the model looks again. It only compares the screen before the click and does not judge whether a click had an effect.
+#### Passed, failed, not confirmed
+
+Neither "done" nor "failed" counts because the tester says so; the review decides from the screenshots:
+- **Passed**: screenshots prove every check.
+- **Failed**: the reviewer saw the app do something wrong, or the engine measured a crash or a freeze.
+- **Not confirmed** (`NOT CONFIRMED`, `inconclusive: true` in JSON, an error and not a failure in JUnit): not a pass, but nothing shows the app at fault either, so a person has to look. The test was not carried out right, ran out of steps, lost its model, or the screenshots cannot show what was asked.
+
+When the tester reports a failure of its own making (a wrong click, a step left out), the reviewer says what went wrong and the tester gets to put it right, at most twice. If the same checks are merely "unsure" twice in a row, they are not asked for again and the run ends as not confirmed. The command line exits with an error for both failed and not confirmed.
+
+**Click guard**: the screen may change between the screenshot a model looked at and its click, e.g. the click before it opened a list, a panel pops up or the window is resized. The engine looks at the target once more before the click: if the window only moved, the click follows it; if the target changed, the click is held back and the model looks again.
+- By default this is done for clicks that follow another input of the same reply, whose effect the model has not seen. A click at another place then waits up to 0.3 s.
+- For every click: `click_guard: on` in text cases, `click_guard: true` in YAML, `--click-guard` on the command line.
+- Never hold a click back (games that need very fast clicks): `click_guard: off` / `false`, `--no-click-guard`.
+
+ It only compares the screen before the click and does not judge whether a click had an effect.
 
 **Let another model judge** (`review_model: codex-cli:default` in YAML and text cases, `复核模型` in Chinese text cases, `--review-model` on the command line, `review_model` in the config file, or `ZEROFRAME_REVIEW_MODEL`): by default the model that plays also reviews its run. With this set, the fast model still plays and the other one decides from the screenshots whether the run passed. A signed-in Codex subscription is a good judge: a run starts one Codex, keeps it open and closes it at the end. Codex thinks a little longer when it judges (medium) than when it plays (low); `ZEROFRAME_CODEX_EFFORT` sets both.
 
@@ -248,7 +262,7 @@ Models often fill in an account and press the button that leaves the page in one
 - `describe` (the default with a review model of its own): the reviewer first writes what each screenshot shows, then judges. Many screenshots are spread over several larger images so that small text can be read, which uses more image tokens.
 - `close_look`: as `describe`, then each check is judged again on the screenshots its judgement cited and those right before and after them, shown larger, without being told the first verdict. Each thing the check asks for is answered on its own, and one that is not shown keeps the check from passing. Outcomes and the last step are also shown the run's last screenshot. A pass counts only when both judgements pass, and a failure becomes unsure when the second one finds the check met. What the first judgement was unsure about stays unsure and is not looked at again. At most one more model call per check.
 
-Each review's full prompts and replies are saved next to the trace as `stepNNN_verify.txt`.
+Each review's full prompts and replies are saved next to the trace as `stepNNN_verify.txt`, and every picture the reviewer was shown as `stepNNN_verify.jpg`, `_2`, `_3`.
 
 A model request that fails for a passing reason (dropped connection, rate limit, 5xx) is sent again after 1 s and after 3 s, so one dropped connection no longer ends a case; a refused key or a bad request is not retried.
 
@@ -297,7 +311,7 @@ All absolute coordinates default to **`0..1000` window-normalized** space (indep
 | `wait_stable` | `wait_stable 3000` | Block until transitions finish; endlessly looping background animation counts as settled |
 | `checkpoint` | `checkpoint "boss_room"` | Capture labeled QA screenshot into trace; if the screenshot cannot be taken or saved, the checkpoint fails and does not count as reached |
 | `assert` | `assert "Inventory is open"` | Recorded as the model's own claim, not verified; listed separately in reports and JUnit and **never counted as a pass** |
-| `fail` / `done` | `done "Smoke test passed"` | Finish the case. In AI runs `done` is refused when the same reply sends input; otherwise the run's key screenshots (at least one of every distinct screen, both states of a screen that changed notably while on show, and a page revisited with other content, the latest first when they do not all fit; up to 9 screenshots, or 12 when the run went through more screens; repeated screens merged, numbered in time order) plus the current screen go to a review that must name, for every precondition, checked step and expectation, the screenshots and evidence that prove it. Only then does the run pass; a pass without evidence, without a cited screenshot, with contradicting verdicts, citing screenshots that are the same picture, or with steps shown out of order (a screen the run returns to counts as any of its visits) does not count. Missing items go back into the history and the run continues (fails after 3 rejected `done`s) |
+| `fail` / `done` | `done "Smoke test passed"` | Finish the case. In AI runs `done` is refused when the same reply sends input; otherwise the run's key screenshots (at least one of every distinct screen, both states of a screen that changed notably while on show, and a page revisited with other content, the latest first when they do not all fit; up to 9 screenshots, or 12 when the run went through more screens; repeated screens merged, numbered in time order) plus the current screen go to a review that must name, for every precondition, checked step and expectation, the screenshots and evidence that prove it. Only then does the run pass; a pass without evidence, without a cited screenshot, with contradicting verdicts, citing screenshots that are the same picture, or with steps shown out of order (a screen the run returns to counts as any of its visits) does not count. `fail` is reviewed the same way and not simply blamed on the app. Missing items go back into the history and the run continues (at most 3 reviews); see [Passed, failed, not confirmed](#passed-failed-not-confirmed) for how it can end |
 
 ---
 

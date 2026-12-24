@@ -433,7 +433,7 @@ pub fn format_blackbox_case_prompt(
             out.push_str(&format!("- {}\n", exp.trim()));
         }
         out.push_str(
-            "\nRules: Execute EVERY numbered step in order. Never claim a step happened without emitting its action line first. `done` is refused in a reply that also sends input: observe the resulting screen first. Send `done \"<summary>\"` alone once the screen has shown every expected outcome; a reviewer then checks each one on the run's screenshots and the test continues if any is missing. If an expectation fails, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
+            "\nRules: Execute EVERY numbered step in order. Never claim a step happened without emitting its action line first. `done` is refused in a reply that also sends input: observe the resulting screen first. Send `done \"<summary>\"` alone once the screen has shown every expected outcome; a reviewer then checks each one on the run's screenshots and the test continues if any is missing. If an expectation is not met although every step was done right, emit `checkpoint \"bug\"` then `fail \"<reason>\"`.",
         );
     }
     out

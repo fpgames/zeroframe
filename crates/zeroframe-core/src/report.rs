@@ -38,6 +38,13 @@ pub struct SuiteReport {
     pub token_usage: TokenUsage,
 }
 
+impl SuiteReport {
+    /// Cases that count as not passed although nothing shows the app at fault.
+    pub fn inconclusive_cases(&self) -> usize {
+        self.cases.iter().filter(|c| !c.passed && c.report.inconclusive).count()
+    }
+}
+
 /// Read all recorded `TraceEvent` entries from `<trace_dir>/trace.jsonl`.
 pub fn load_trace_events(trace_dir: &Path) -> std::io::Result<Vec<TraceEvent>> {
     let path = trace_dir.join("trace.jsonl");
@@ -67,8 +74,11 @@ pub fn render_run_html(
     trace_dir: Option<&Path>,
 ) -> String {
     let mut body = String::with_capacity(8192);
-    let badge_cls = if report.passed { "pass" } else { "fail" };
-    let badge_txt = if report.passed { "PASSED" } else { "FAILED" };
+    let (badge_cls, badge_txt) = match (report.passed, report.inconclusive) {
+        (true, _) => ("pass", "PASSED"),
+        (_, true) => ("unsure", "NOT CONFIRMED"),
+        _ => ("fail", "FAILED"),
+    };
 
     let _ = write!(
         body,
@@ -151,6 +161,7 @@ pub fn render_run_html(
 /// Generate a single-file, self-contained HTML visual report for an entire multi-case QA suite.
 pub fn render_suite_html(suite: &SuiteReport) -> String {
     let mut body = String::with_capacity(16384);
+    let inconclusive = suite.inconclusive_cases();
     let badge_cls = if suite.passed { "pass" } else { "fail" };
     let badge_txt = if suite.passed { "SUITE PASSED" } else { "SUITE FAILED" };
 
@@ -168,6 +179,7 @@ pub fn render_suite_html(suite: &SuiteReport) -> String {
   <div class="kpi"><span class="k">Total Cases</span><span class="v">{}</span></div>
   <div class="kpi"><span class="k">Passed</span><span class="v ok">{}</span></div>
   <div class="kpi"><span class="k">Failed</span><span class="v {}">{}</span></div>
+  <div class="kpi"><span class="k">Not confirmed</span><span class="v">{}</span></div>
   <div class="kpi"><span class="k">Total Duration</span><span class="v">{} ms</span></div>
   <div class="kpi"><span class="k">Total Tokens</span><span class="v">{}</span><span class="meta">{} turns · {}/{}/{} · {} KB img</span></div>
 </section>"#,
@@ -176,8 +188,9 @@ pub fn render_suite_html(suite: &SuiteReport) -> String {
         html_escape(&suite.timestamp),
         suite.total_cases,
         suite.passed_cases,
-        if suite.failed_cases > 0 { "danger" } else { "" },
-        suite.failed_cases,
+        if suite.failed_cases > inconclusive { "danger" } else { "" },
+        suite.failed_cases.saturating_sub(inconclusive),
+        inconclusive,
         suite.total_ms,
         suite.token_usage.total_tokens,
         suite.token_usage.llm_turns,
@@ -189,8 +202,11 @@ pub fn render_suite_html(suite: &SuiteReport) -> String {
 
     body.push_str(r#"<section class="card"><h2>Test Cases</h2><div class="cases">"#);
     for (idx, case) in suite.cases.iter().enumerate() {
-        let c_cls = if case.passed { "pass" } else { "fail" };
-        let c_txt = if case.passed { "PASS" } else { "FAIL" };
+        let (c_cls, c_txt) = match (case.passed, case.report.inconclusive) {
+            (true, _) => ("pass", "PASS"),
+            (_, true) => ("unsure", "NOT CONFIRMED"),
+            _ => ("fail", "FAIL"),
+        };
         let open_attr = if !case.passed || idx == 0 { " open" } else { "" };
         let trace_dir = case.report.trace_dir.as_deref().map(Path::new);
         let events = trace_dir
@@ -454,6 +470,7 @@ code {{ background: rgba(56,189,248,.12); color: #bae6fd; padding: 2px 6px; bord
 .badge {{ padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 12px; letter-spacing: .05em; white-space: nowrap; }}
 .badge.small {{ padding: 2px 8px; font-size: 11px; }}
 .badge.pass, .tag.pass {{ background: rgba(34,197,94,.16); color: #86efac; border: 1px solid rgba(34,197,94,.35); }}
+.badge.unsure {{ background: rgba(245,158,11,.16); color: #fcd34d; border: 1px solid rgba(245,158,11,.35); }}
 .badge.fail, .tag.fail {{ background: rgba(239,68,68,.16); color: #fca5a5; border: 1px solid rgba(239,68,68,.35); }}
 .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }}
 .kpi {{ background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; }}
@@ -517,18 +534,19 @@ function openModal(src, alt) {{
 
 /// Generate a CI-friendly JUnit XML report for a single ZeroFrame run.
 pub fn render_run_junit_xml(report: &TestReport) -> String {
-    let failures = if report.passed { 0 } else { 1 };
+    let errors = u32::from(!report.passed && report.inconclusive);
+    let failures = u32::from(!report.passed) - errors;
     let secs = report.total_ms as f64 / 1000.0;
     let mut xml = String::with_capacity(1024);
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     xml.push('\n');
     let _ = writeln!(
         xml,
-        r#"<testsuites tests="1" failures="{failures}" time="{secs:.3}">"#
+        r#"<testsuites tests="1" failures="{failures}" errors="{errors}" time="{secs:.3}">"#
     );
     let _ = writeln!(
         xml,
-        r#"  <testsuite name="zeroframe" tests="1" failures="{failures}" time="{secs:.3}">"#
+        r#"  <testsuite name="zeroframe" tests="1" failures="{failures}" errors="{errors}" time="{secs:.3}">"#
     );
     append_junit_testcase(&mut xml, "zeroframe", &report.task, report, report.total_ms);
     xml.push_str("  </testsuite>\n</testsuites>\n");
@@ -538,22 +556,23 @@ pub fn render_run_junit_xml(report: &TestReport) -> String {
 /// Generate a CI-friendly JUnit XML report for a multi-case ZeroFrame test suite.
 pub fn render_suite_junit_xml(suite: &SuiteReport) -> String {
     let secs = suite.total_ms as f64 / 1000.0;
+    // A test that was not carried out right or cannot be judged is an error of the test.
+    let errors = suite.inconclusive_cases();
+    let failures = suite.failed_cases.saturating_sub(errors);
     let mut xml = String::with_capacity(2048);
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     xml.push('\n');
     let _ = writeln!(
         xml,
-        r#"<testsuites name="{}" tests="{}" failures="{}" time="{secs:.3}">"#,
+        r#"<testsuites name="{}" tests="{}" failures="{failures}" errors="{errors}" time="{secs:.3}">"#,
         xml_escape(&suite.name),
-        suite.total_cases,
-        suite.failed_cases
+        suite.total_cases
     );
     let _ = writeln!(
         xml,
-        r#"  <testsuite name="{}" tests="{}" failures="{}" time="{secs:.3}" timestamp="{}">"#,
+        r#"  <testsuite name="{}" tests="{}" failures="{failures}" errors="{errors}" time="{secs:.3}" timestamp="{}">"#,
         xml_escape(&suite.name),
         suite.total_cases,
-        suite.failed_cases,
         xml_escape(&suite.timestamp)
     );
     for case in &suite.cases {
@@ -585,16 +604,20 @@ fn append_junit_testcase(
             .filter(|c| !c.passed())
             .map(|c| format!("expectation not met ({}): {} - {}", c.verdict, c.subject(), c.evidence))
             .collect();
-        let msg = if !report.anomalies.is_empty() {
+        let msg = if report.inconclusive {
+            report.summary.clone()
+        } else if !report.anomalies.is_empty() {
             report.anomalies.join("; ")
         } else if !unmet.is_empty() {
             unmet.join("; ")
         } else {
             report.summary.clone()
         };
+        let (tag, kind) =
+            if report.inconclusive { ("error", "NotConfirmed") } else { ("failure", "BlackBoxTestFailure") };
         let _ = writeln!(
             xml,
-            r#"      <failure message="{}" type="BlackBoxTestFailure">{}</failure>"#,
+            r#"      <{tag} message="{}" type="{kind}">{}</{tag}>"#,
             xml_escape(&msg),
             xml_escape(&report.summary),
         );
@@ -668,6 +691,7 @@ mod tests {
             run_id: "run-test1".into(),
             task: "Smoke <Title> & Lobby".into(),
             passed: false,
+            inconclusive: false,
             total_steps: 2,
             total_actions: 3,
             total_ms: 1450,
@@ -723,5 +747,13 @@ mod tests {
         assert!(xml.contains("<testsuites tests=\"1\" failures=\"1\""));
         assert!(xml.contains("Smoke &lt;Title&gt; &amp; Lobby"));
         assert!(xml.contains("<failure message=\"GameFreeze detected\""));
+
+        // Nothing shows the app at fault: neither a pass nor a failure.
+        let open = TestReport { inconclusive: true, summary: "NOT CONFIRMED: a step was left out".into(), ..report };
+        let html = render_run_html(&open, &events, None);
+        assert!(html.contains("NOT CONFIRMED</span>") && !html.contains(">FAILED<"));
+        let xml = render_run_junit_xml(&open);
+        assert!(xml.contains("tests=\"1\" failures=\"0\" errors=\"1\""), "{xml}");
+        assert!(xml.contains("<error message=\"NOT CONFIRMED: a step was left out\""), "{xml}");
     }
 }

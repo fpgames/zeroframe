@@ -212,9 +212,13 @@ enum Command {
         #[arg(long)]
         review: Option<String>,
         /// Hold back a click when its target changed since the screenshot it was planned on
-        /// (also ZEROFRAME_CLICK_GUARD=1)
-        #[arg(long)]
+        /// (also ZEROFRAME_CLICK_GUARD=1; default: only a click that follows another input of the
+        /// same reply)
+        #[arg(long, conflicts_with = "no_click_guard")]
         click_guard: bool,
+        /// Never hold a click back, only record the click checks
+        #[arg(long)]
+        no_click_guard: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -557,6 +561,7 @@ async fn main() -> Result<()> {
                     run_id: rec.run_id().to_string(),
                     task: script.display().to_string(),
                     passed,
+                    inconclusive: false,
                     total_steps: 1,
                     total_actions: res.outcomes.len() as u32,
                     total_ms: res.total_ms,
@@ -598,13 +603,7 @@ async fn main() -> Result<()> {
             dry_run,
         } => {
             let review_override = review.as_deref().map(parse_review_mode).transpose()?;
-            let click_guard_override = if no_click_guard {
-                Some(false)
-            } else if click_guard || click_guard_from_env() {
-                Some(true)
-            } else {
-                None
-            };
+            let click_guard_override = click_guard_choice(click_guard, no_click_guard);
             let (spec, base_dir) = if let Some(inline) = text {
                 (
                     TestSuiteSpec::from_text_cases(&inline, "Inline Text QA Suite")?,
@@ -648,8 +647,12 @@ async fn main() -> Result<()> {
             let report = runner.run(&spec, &base_dir, opts, stop).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.passed {
+                let open = match report.inconclusive_cases() {
+                    0 => String::new(),
+                    n => format!(", {n} not confirmed (a person has to look)"),
+                };
                 anyhow::bail!(
-                    "Test suite `{}` failed: {}/{} cases passed",
+                    "Test suite `{}` failed: {}/{} cases passed{open}",
                     report.name,
                     report.passed_cases,
                     report.total_cases
@@ -674,10 +677,10 @@ async fn main() -> Result<()> {
             trace_dir,
             review,
             click_guard,
+            no_click_guard,
             dry_run,
         } => {
             let review_mode = review.as_deref().map(parse_review_mode).transpose()?;
-            let click_guard = click_guard || click_guard_from_env();
             let resolved = cfg.resolve_provider(model.as_deref())?;
             eprintln!(
                 "[ZeroFrame] provider={} ({:?}) model={} coord={:?}",
@@ -706,7 +709,7 @@ async fn main() -> Result<()> {
                 max_steps,
                 trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
                 review_mode,
-                click_guard,
+                click_guard: click_guard_choice(click_guard, no_click_guard),
                 ..Default::default()
             };
             let stop = Arc::new(AtomicBool::new(false));
@@ -811,6 +814,7 @@ async fn main() -> Result<()> {
                     runs.push(serde_json::json!({
                         "passed": passed,
                         "error": failed,
+                        "cause": outcome.cause,
                         "verification": outcome.checks,
                         "transcript": outcome.transcript,
                     }));
@@ -951,11 +955,13 @@ async fn run_benchmarks(platform: &Arc<dyn DesktopPlatform>, frames: usize) -> R
     Ok(())
 }
 
-/// `ZEROFRAME_CLICK_GUARD=1` (or `true`, `on`) turns the click guard on.
-fn click_guard_from_env() -> bool {
-    std::env::var("ZEROFRAME_CLICK_GUARD")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-        .unwrap_or(false)
+/// What the flags say, else `ZEROFRAME_CLICK_GUARD=1` (or `true`, `on`); `None`: not asked for.
+fn click_guard_choice(on: bool, off: bool) -> Option<bool> {
+    let env = || {
+        std::env::var("ZEROFRAME_CLICK_GUARD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    };
+    if off { Some(false) } else { (on || env()).then_some(true) }
 }
 
 fn parse_review_mode(s: &str) -> Result<ReviewMode> {

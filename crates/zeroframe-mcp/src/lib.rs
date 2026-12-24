@@ -75,7 +75,7 @@ impl SessionState {
 pub struct TaskRecord {
     pub task_id: String,
     pub task: String,
-    pub status: String, // "running" | "done" | "failed" | "stopped"
+    pub status: String, // "running" | "done" | "failed" | "not_confirmed" | "stopped"
     pub report: Option<TestReport>,
     pub error: Option<String>,
 }
@@ -208,7 +208,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_task_status",
-            "description": "Read status, report, checkpoints, and detected anomalies of an autonomous task. Optionally wait up to `wait_seconds` for completion.",
+            "description": "Read status, report, checkpoints, and detected anomalies of an autonomous task (running, done, failed, stopped, or not_confirmed: not passed, but nothing shows the app at fault). Optionally wait up to `wait_seconds` for completion.",
             "inputSchema": {
                 "type": "object",
                 "required": ["task_id"],
@@ -686,7 +686,12 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 if let Some(rec) = guard.tasks.get_mut(&tid_clone) {
                     match res {
                         Ok(rep) => {
-                            rec.status = if rep.passed { "done" } else { "failed" }.into();
+                            rec.status = match (rep.passed, rep.inconclusive) {
+                                (true, _) => "done",
+                                (_, true) => "not_confirmed",
+                                _ => "failed",
+                            }
+                            .into();
                             rec.report = Some(rep);
                         }
                         Err(e) => {

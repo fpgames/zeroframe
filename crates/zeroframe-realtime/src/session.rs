@@ -15,7 +15,8 @@ use zeroframe_core::{
     TestReport, TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget,
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
-use zeroframe_engine::prompt::{build_verify_system_prompt, build_verify_user_prompt, parse_verdicts};
+use zeroframe_engine::claim::{Claim, Next, Refused};
+use zeroframe_engine::prompt::{build_verify_system_prompt, build_verify_user_prompt, parse_cause, parse_verdicts};
 use zeroframe_engine::review::{ReviewMode, checklist, input_log_line, review_log};
 use zeroframe_engine::screen::Reacted;
 use zeroframe_engine::{
@@ -189,7 +190,9 @@ impl RealtimeAgentRunner {
         let mut last_reacted: Option<Reacted> = None;
         let mut unverified_claims: Vec<String> = Vec::new();
         let mut verification: Vec<ExpectationCheck> = Vec::new();
-        let mut rejected_done = 0u32;
+        let mut refused = Refused::default();
+        // Nothing showed the app at fault.
+        let mut inconclusive = false;
         let mut keyframes = KeyframeLog::default();
         let mut typed_text = TypedText::default();
         let mut screen_reactions = 0u32;
@@ -324,7 +327,7 @@ impl RealtimeAgentRunner {
             let mut finished_run = false;
             // After `done`/`fail` the rest of the reply is read but not executed.
             let mut ignore_rest = false;
-            let mut claimed_done: Option<String> = None;
+            let mut claimed: Option<Claim> = None;
             let turn_deadline = Instant::now() + Duration::from_millis(opts.turn_timeout_ms);
 
             loop {
@@ -349,6 +352,7 @@ impl RealtimeAgentRunner {
                     Ok(Ok(Some(raw))) => raw,
                     Ok(Ok(None)) => {
                         summary = "Realtime WebSocket closed by server".into();
+                        inconclusive = true;
                         finished_run = true;
                         break;
                     }
@@ -363,6 +367,7 @@ impl RealtimeAgentRunner {
                             });
                         }
                         summary = msg;
+                        inconclusive = true;
                         finished_run = true;
                         break;
                     }
@@ -386,6 +391,7 @@ impl RealtimeAgentRunner {
                             });
                         }
                         summary = msg;
+                        inconclusive = true;
                         finished_run = true;
                         break;
                     }
@@ -404,13 +410,18 @@ impl RealtimeAgentRunner {
                     if ignore_rest || stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Action::Done { summary: s } = &action {
+                    if let Action::Done { .. } | Action::Fail { .. } = &action {
                         if step_inputs > 0 {
                             history.push(format!(
-                                "done \"{s}\" -> REJECTED: the same reply sent input. Look at the new screen first."
+                                "{} -> REJECTED: the same reply sent input. Look at the new screen first.",
+                                action.to_dsl()
                             ));
                         } else {
-                            claimed_done = Some(s.clone());
+                            claimed = match action {
+                                Action::Done { summary } => Some(Claim::Done(summary)),
+                                Action::Fail { reason } => Some(Claim::Fail(reason)),
+                                _ => None,
+                            };
                         }
                         ignore_rest = true;
                         break;
@@ -454,8 +465,8 @@ impl RealtimeAgentRunner {
                                 detail: msg.clone(),
                             });
                         }
-                        passed = false;
                         summary = msg;
+                        inconclusive = true;
                         finished_run = true;
                         ignore_rest = true;
                         break;
@@ -468,14 +479,6 @@ impl RealtimeAgentRunner {
                             checkpoints.push(label);
                         }
                         Action::Assert { expectation } => unverified_claims.push(expectation),
-                        Action::Fail { reason } => {
-                            passed = false;
-                            summary = format!("FAIL: {reason}");
-                            anomalies.push(summary.clone());
-                            finished_run = true;
-                            ignore_rest = true;
-                            break;
-                        }
                         _ => {}
                     }
                 }
@@ -499,7 +502,7 @@ impl RealtimeAgentRunner {
             if step_inputs == 0 {
                 keyframes.learned(watch.ambient().as_ref());
             }
-            if let Some(claim) = claimed_done.filter(|_| !finished_run) {
+            if let Some(claim) = claimed.filter(|_| !finished_run) {
                 let fresh = self
                     .platform
                     .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
@@ -539,6 +542,7 @@ impl RealtimeAgentRunner {
                     shots.jpeg.len(),
                     reply.as_deref().unwrap_or(""),
                 );
+                let cause = reply.as_ref().ok().and_then(|text| parse_cause(text));
                 let checks = match reply {
                     Ok(text) => parse_verdicts(&text, &checks, &shots),
                     Err(e) => checks
@@ -565,35 +569,27 @@ impl RealtimeAgentRunner {
                         });
                     }
                 }
-                let all_pass = !checks.is_empty() && checks.iter().all(ExpectationCheck::passed);
                 verification = checks;
-                if all_pass {
-                    passed = true;
-                    summary = claim;
-                    break;
+                match refused.weigh(&claim, &verification, cause.as_ref(), step == opts.max_turns) {
+                    Next::Pass(said) => {
+                        passed = true;
+                        summary = said;
+                        break;
+                    }
+                    Next::GoOn(told) => {
+                        history.push(told);
+                        cached_frame = Some(fresh);
+                        continue;
+                    }
+                    Next::Stop { summary: why, inconclusive: open } => {
+                        summary = why;
+                        inconclusive = open;
+                        if !open {
+                            anomalies.push(summary.clone());
+                        }
+                        break;
+                    }
                 }
-                rejected_done += 1;
-                let unmet: Vec<String> = verification
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| !c.passed())
-                    .map(|(i, c)| format!("{}. {} - {}: {}", i + 1, c.subject(), c.verdict, c.evidence))
-                    .collect();
-                history.push(format!(
-                    "done \"{claim}\" -> REJECTED by the reviewer: {}",
-                    unmet.join("; ")
-                ));
-                if rejected_done >= 3 {
-                    passed = false;
-                    summary = format!(
-                        "FAIL: expectations not shown on screen after {rejected_done} done claims: {}",
-                        unmet.join("; ")
-                    );
-                    anomalies.push(summary.clone());
-                    break;
-                }
-                cached_frame = Some(fresh);
-                continue;
             }
 
             if finished_run {
@@ -618,6 +614,8 @@ impl RealtimeAgentRunner {
                 "Reached max_turns ({}) without a verified done/fail",
                 opts.max_turns
             );
+            // A screen that no longer reacts is the app's, until shown otherwise.
+            inconclusive = unchanged_streak < opts.freeze_threshold_steps;
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
@@ -625,6 +623,7 @@ impl RealtimeAgentRunner {
             run_id,
             task: opts.task,
             passed,
+            inconclusive,
             total_steps: last_step,
             total_actions,
             total_ms,

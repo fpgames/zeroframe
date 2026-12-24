@@ -18,14 +18,13 @@ use crate::executor::{
     execute_action, wait_for_screen_stable,
 };
 use crate::prompt::{build_system_prompt, build_user_prompt};
+use crate::claim::{Claim, Next, Refused};
 use crate::click_guard::{ClickCheck, ClickGuard};
 use crate::review::{CheckItem, KeyframeLog, ReviewMode, checklist, input_log_line, review_log};
 use crate::typed::TypedText;
-use crate::reviewer::{ReviewInput, review};
+use crate::reviewer::{ReviewInput, ReviewOutput, review};
 use crate::screen::{Reacted, ScreenWatch};
 
-/// After this many `done` claims the reviewer could not confirm, the run fails.
-const MAX_REJECTED_DONE: u32 = 3;
 /// How often the screen is sampled while the model thinks, to learn its own animation.
 const THINK_SAMPLE_MS: u64 = 150;
 const MAX_THINK_SAMPLES: u32 = 12;
@@ -58,8 +57,9 @@ pub struct RunOptions {
     pub game_testing: bool,
     pub trace_dir: Option<PathBuf>,
     /// Hold back a click whose target changed since the screenshot it was planned on (see
-    /// [`crate::click_guard`]). Off: the comparison is only recorded.
-    pub click_guard: bool,
+    /// [`crate::click_guard`]). `None`: only clicks that follow another input of the same reply,
+    /// whose effect the agent has not seen. Off: the comparison is only recorded.
+    pub click_guard: Option<bool>,
 }
 
 impl Default for RunOptions {
@@ -81,7 +81,7 @@ impl Default for RunOptions {
             settle_timeout_ms: 900,
             freeze_threshold_steps: 4,
             game_testing: true,
-            click_guard: false,
+            click_guard: None,
             trace_dir: None,
         }
     }
@@ -129,7 +129,8 @@ impl AgentRunner {
 
     /// Execute an autonomous black-box test / desktop task with streaming action execution,
     /// RTT-compensated WaitBudget, adaptive screen settling, and game crash/freeze anomaly detection.
-    /// A run passes only when a separate review of a fresh screenshot confirms every expectation.
+    /// A run passes only when a separate review of a fresh screenshot confirms every expectation,
+    /// and a failure the agent reports is reviewed the same way before it counts.
     pub async fn run(&self, mut opts: RunOptions, stop: Arc<AtomicBool>) -> anyhow::Result<TestReport> {
         opts.target = bind_target(&self.platform, &opts.target, opts.mode).await?;
         let run_id = format!("run-{}", &Uuid::new_v4().to_string()[..8]);
@@ -161,12 +162,14 @@ impl AgentRunner {
         let mut unverified_claims: Vec<String> = Vec::new();
         let mut verification: Vec<ExpectationCheck> = Vec::new();
         let mut facts = RunFacts::default();
-        let mut rejected_done = 0u32;
+        let mut refused = Refused::default();
         let mut total_actions = 0u32;
         let mut token_usage = TokenUsage::default();
         let mut bound_pid: Option<u32> = None;
         let mut unchanged_streak = 0u32;
         let mut passed = false;
+        // Nothing showed the app at fault.
+        let mut inconclusive = false;
         let mut summary = String::new();
         let mut cached_frame: Option<CapturedFrame> = None;
         let mut last_step = 0u32;
@@ -180,6 +183,7 @@ impl AgentRunner {
             last_step = step;
             if stop.load(Ordering::Relaxed) {
                 summary = "Stopped by user/agent".into();
+                inconclusive = true;
                 break;
             }
 
@@ -316,6 +320,7 @@ impl AgentRunner {
                         });
                     }
                     summary = msg;
+                    inconclusive = true;
                     break;
                 }
             };
@@ -329,7 +334,7 @@ impl AgentRunner {
             let mut step_output = String::new();
             let mut finished_run = false;
             let mut end_reply = false;
-            let mut claimed_done: Option<String> = None;
+            let mut claimed: Option<Claim> = None;
             let mut sampler = tokio::time::interval(Duration::from_millis(THINK_SAMPLE_MS));
             sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             sampler.tick().await;
@@ -386,14 +391,19 @@ impl AgentRunner {
                 }
 
                 for action in actions {
-                    if let Action::Done { summary: s } = &action {
+                    if let Action::Done { .. } | Action::Fail { .. } = &action {
                         if step_inputs > 0 {
                             // Its effect has not been seen yet; it cannot prove anything.
                             history.push(format!(
-                                "done \"{s}\" -> REJECTED: the same reply sent input. Look at the new screen first."
+                                "{} -> REJECTED: the same reply sent input. Look at the new screen first.",
+                                action.to_dsl()
                             ));
                         } else {
-                            claimed_done = Some(s.clone());
+                            claimed = match action {
+                                Action::Done { summary } => Some(Claim::Done(summary)),
+                                Action::Fail { reason } => Some(Claim::Fail(reason)),
+                                _ => None,
+                            };
                         }
                         end_reply = true;
                         break;
@@ -467,7 +477,7 @@ impl AgentRunner {
                                 detail: msg.clone(),
                             });
                         }
-                        passed = false;
+                        inconclusive = true;
                         summary = msg;
                         finished_run = true;
                         end_reply = true;
@@ -482,14 +492,6 @@ impl AgentRunner {
                             checkpoints.push(label);
                         }
                         Action::Assert { expectation } => unverified_claims.push(expectation),
-                        Action::Fail { reason } => {
-                            passed = false;
-                            summary = format!("FAIL: {reason}");
-                            anomalies.push(summary.clone());
-                            finished_run = true;
-                            end_reply = true;
-                            break;
-                        }
                         _ => {}
                     }
                 }
@@ -509,46 +511,50 @@ impl AgentRunner {
             if step_inputs == 0 {
                 keyframes.learned(watch.ambient().as_ref());
             }
-            if let Some(claim) = claimed_done.filter(|_| !finished_run) {
-                let (fresh, checks) = self
+            if let Some(claim) = claimed.filter(|_| !finished_run) {
+                let (fresh, review) = self
                     .verify(&opts, &checks, &facts, &keyframes, &watch, &anomalies, &input_log, step, &mut trace, &mut token_usage)
                     .await;
-                let all_pass = !checks.is_empty() && checks.iter().all(ExpectationCheck::passed);
-                verification = checks;
-                if all_pass {
-                    passed = true;
-                    summary = claim;
-                    break;
+                verification = review.checks;
+                let next = refused.weigh(&claim, &verification, review.cause.as_ref(), step == opts.max_steps);
+                if let Some(ref mut rec) = trace {
+                    let _ = rec.record(&TraceEvent::Action {
+                        step,
+                        dsl: claim.to_dsl(),
+                        exec_ms: 0,
+                        wait_saved_ms: 0,
+                        ok: true,
+                        error: None,
+                        note: Some(next.told().to_string()),
+                    });
                 }
-                rejected_done += 1;
-                let unmet: Vec<String> = verification
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| !c.passed())
-                    .map(|(i, c)| format!("{}. {} - {}: {}", i + 1, c.subject(), c.verdict, c.evidence))
-                    .collect();
-                history.push(format!(
-                    "done \"{claim}\" -> REJECTED by the reviewer: {}",
-                    unmet.join("; ")
-                ));
-                if rejected_done >= MAX_REJECTED_DONE {
-                    passed = false;
-                    summary = format!(
-                        "FAIL: expectations not shown on screen after {rejected_done} done claims: {}",
-                        unmet.join("; ")
-                    );
-                    anomalies.push(summary.clone());
-                    if let Some(ref mut rec) = trace {
-                        let _ = rec.record(&TraceEvent::Anomaly {
-                            step,
-                            kind: AnomalyKind::AssertionFailed,
-                            detail: summary.clone(),
-                        });
+                match next {
+                    Next::Pass(said) => {
+                        passed = true;
+                        summary = said;
+                        break;
                     }
-                    break;
+                    Next::GoOn(told) => {
+                        history.push(told);
+                        cached_frame = fresh;
+                        continue;
+                    }
+                    Next::Stop { summary: why, inconclusive: open } => {
+                        summary = why;
+                        inconclusive = open;
+                        if !open {
+                            anomalies.push(summary.clone());
+                            if let Some(ref mut rec) = trace {
+                                let _ = rec.record(&TraceEvent::Anomaly {
+                                    step,
+                                    kind: AnomalyKind::AssertionFailed,
+                                    detail: summary.clone(),
+                                });
+                            }
+                        }
+                        break;
+                    }
                 }
-                cached_frame = fresh;
-                continue;
             }
 
             if finished_run {
@@ -574,6 +580,16 @@ impl AgentRunner {
                 "Reached max_steps ({}) without a verified done/fail",
                 opts.max_steps
             );
+            // A screen that no longer reacts is the app's, until shown otherwise.
+            inconclusive = unchanged_streak < opts.freeze_threshold_steps;
+        }
+        if inconclusive
+            && let Some(pid) = bound_pid
+            && !self.platform.is_pid_alive(pid)
+        {
+            inconclusive = false;
+            summary = format!("Target process pid={pid} exited unexpectedly (possible game crash)");
+            anomalies.push(summary.clone());
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
@@ -582,6 +598,7 @@ impl AgentRunner {
             run_id,
             task: opts.task,
             passed,
+            inconclusive,
             total_steps: last_step,
             total_actions,
             total_ms,
@@ -627,12 +644,15 @@ impl AgentRunner {
         step: u32,
         trace: &mut Option<TestTraceRecorder>,
         token_usage: &mut TokenUsage,
-    ) -> (Option<CapturedFrame>, Vec<ExpectationCheck>) {
-        let unsure = |why: String| -> Vec<ExpectationCheck> {
-            checks
+    ) -> (Option<CapturedFrame>, ReviewOutput) {
+        let unsure = |why: String| ReviewOutput {
+            checks: checks
                 .iter()
                 .map(|c| ExpectationCheck::unsure(&c.text, why.clone()).with_kind(c.kind.name()))
-                .collect()
+                .collect(),
+            cause: None,
+            transcript: String::new(),
+            error: None,
         };
         let frame = match self
             .platform
@@ -644,11 +664,15 @@ impl AgentRunner {
         };
         // The run's screens in time order, the current one last.
         let shots = keyframes.review_image(&frame, watch.ambient().as_ref());
-        let shot_path = trace.as_ref().and_then(|rec| {
-            rec.save_screenshot(&format!("step{step:03}_verify"), &shots.jpeg)
-                .ok()
-                .map(|p| p.display().to_string())
-        });
+        let mut shot_path = None;
+        if let Some(rec) = trace.as_ref() {
+            // Every page the reviewer is shown.
+            for (i, page) in shots.pages(opts.review_mode).iter().enumerate() {
+                let page_no = if i == 0 { String::new() } else { format!("_{}", i + 1) };
+                let saved = rec.save_screenshot(&format!("step{step:03}_verify{page_no}"), &page.0).ok();
+                shot_path = shot_path.or(saved.map(|p| p.display().to_string()));
+            }
+        }
         if let Some(rec) = trace.as_mut() {
             let _ = rec.record(&TraceEvent::Checkpoint {
                 step,
@@ -688,12 +712,11 @@ impl AgentRunner {
             token_usage,
         )
         .await;
-        let checks = outcome.checks;
         if let Some(rec) = trace.as_ref() {
             let _ = rec.save_text(&format!("step{step:03}_verify"), &outcome.transcript);
         }
         if let Some(rec) = trace.as_mut() {
-            for c in &checks {
+            for c in &outcome.checks {
                 let cited = if c.frames.is_empty() {
                     String::new()
                 } else {
@@ -708,6 +731,6 @@ impl AgentRunner {
                 });
             }
         }
-        (Some(frame), checks)
+        (Some(frame), outcome)
     }
 }
