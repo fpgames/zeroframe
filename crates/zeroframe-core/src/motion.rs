@@ -160,7 +160,15 @@ pub struct AmbientModel {
     /// Largest mean per-frame change seen from the animation alone.
     motion_level: f32,
     pairs: u32,
+    /// Per block of `REGION_BLOCK` cells: in how many frame pairs something in it moved.
+    block_moves: Vec<u8>,
+    /// Per cell: its largest change between two frames.
+    largest_step: Vec<u8>,
 }
+
+/// Frame pairs a block must move in to count as animating on and on, not changing once: more than
+/// a popup takes to fade in.
+const REPEAT_PAIRS: u8 = 4;
 
 impl AmbientModel {
     pub fn learn(&mut self, frame: &LumaGrid) {
@@ -168,15 +176,58 @@ impl AmbientModel {
             self.first = Some(frame.clone());
             self.last = Some(frame.clone());
             self.mask = Some(MotionMask::for_grid(frame));
+            self.block_moves = vec![0; frame.cols.div_ceil(REGION_BLOCK) * frame.rows.div_ceil(REGION_BLOCK)];
+            self.largest_step = vec![0; frame.samples.len()];
             return;
         };
         let (Some(last), Some(mask)) = (self.last.as_ref(), self.mask.as_mut()) else { return };
         mask.mark_changes(last, frame, MOTION_DELTA);
         // A slow drift never crosses the threshold between two frames, but does against the first.
         mask.mark_changes(first, frame, CHANGE_DELTA);
+        if mask.fits(last) && mask.fits(frame) {
+            let block_cols = frame.cols.div_ceil(REGION_BLOCK);
+            let mut moved = vec![0u8; self.block_moves.len()];
+            for (i, (&a, &b)) in last.samples.iter().zip(&frame.samples).enumerate() {
+                let d = a.abs_diff(b);
+                self.largest_step[i] = self.largest_step[i].max(d);
+                if d > MOTION_DELTA {
+                    let block = i / frame.cols / REGION_BLOCK * block_cols + i % frame.cols / REGION_BLOCK;
+                    moved[block] = moved[block].saturating_add(1);
+                }
+            }
+            for (total, &cells) in self.block_moves.iter_mut().zip(&moved) {
+                // One stray cell is not motion.
+                *total = total.saturating_add((cells >= 2) as u8);
+            }
+        }
         self.motion_level = self.motion_level.max(mean_delta(last, frame));
         self.pairs += 1;
         self.last = Some(frame.clone());
+    }
+
+    /// Like [`mask`](Self::mask), but only what animates on and on: blocks in which something moved
+    /// in several frame pairs (a sweep passes each cell only now and then, but its area never
+    /// rests), and cells that drifted away from the first frame without ever jumping. A change
+    /// that happened once while learning (a popup appeared) is left out, so it still counts as a
+    /// change of the screen.
+    pub fn repeating_mask(&self) -> Option<MotionMask> {
+        let (first, last) = (self.first.as_ref()?, self.last.as_ref()?);
+        let mut drift = MotionMask::for_grid(first);
+        if !drift.fits(last) {
+            return Some(drift);
+        }
+        for i in 0..first.samples.len() {
+            if first.samples[i].abs_diff(last.samples[i]) > CHANGE_DELTA && self.largest_step[i] <= CHANGE_DELTA {
+                drift.mark_around(i);
+            }
+        }
+        let mut m = drift.to_regions(REGION_BLOCK, 2);
+        let block_cols = first.cols.div_ceil(REGION_BLOCK);
+        for (i, cell) in m.cells.iter_mut().enumerate() {
+            let block = i / first.cols / REGION_BLOCK * block_cols + i % first.cols / REGION_BLOCK;
+            *cell |= self.block_moves[block] >= REPEAT_PAIRS;
+        }
+        Some(m)
     }
 
     /// At least two frame pairs were seen.
@@ -383,6 +434,36 @@ mod tests {
             a.learn(&f);
         }
         a
+    }
+
+    #[test]
+    fn a_menu_that_opened_while_learning_is_not_taken_for_animation_that_repeats() {
+        // The menu opens halfway through: learned as moving, but it moved only once.
+        let ambient = learned((0..8).map(|t| animated(t, t >= 4)));
+        let all = ambient.mask().unwrap();
+        let repeating = ambient.repeating_mask().unwrap();
+        let menu = 110 * 256 + 130;
+        let band = 20 * 256 + 100;
+        assert!(all.contains(menu) && all.contains(band));
+        assert!(!repeating.contains(menu), "a one-off change is not animation");
+        assert!(repeating.contains(band), "the band keeps moving");
+    }
+
+    #[test]
+    fn a_sweep_that_passes_each_cell_only_once_is_animation_that_repeats() {
+        // A bright line two cells wide crosses the screen: no cell moves in more than a few pairs.
+        let line = |t: usize| {
+            let mut g = LumaGrid::solid(60);
+            for r in 0..g.rows {
+                for c in t * 2..t * 2 + 2 {
+                    g.samples[r * g.cols + 64 + c] = 200;
+                }
+            }
+            g
+        };
+        let repeating = learned((0..5).map(line)).repeating_mask().unwrap();
+        assert!(repeating.contains(80 * 256 + 64 + 7), "the block the line went through");
+        assert!(!repeating.contains(80 * 256 + 140), "nothing moved here");
     }
 
     #[test]

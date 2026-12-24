@@ -109,13 +109,18 @@ pub enum TraceEvent {
     },
     /// What a sent click did: `seen` (the screen changed beyond its own animation, `after_ms`
     /// after sending), `none` (nothing within the effect window or by the next look) or `unknown`
-    /// (another input followed before anything changed, or the run ended).
+    /// (another input followed before anything changed, or the run ended; or the screen changed
+    /// `after_ms` after it while an earlier click was still unanswered, so either may have done it).
     ClickEffect {
         step: u32,
         id: u32,
         effect: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_ms: Option<u64>,
+        /// Cells of the 256x160 grid that differed, beyond the screen's own animation, when the
+        /// change was seen: a hover highlight is a few dozen, a new page thousands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cells: Option<u32>,
         how: String,
     },
     SessionEnd {

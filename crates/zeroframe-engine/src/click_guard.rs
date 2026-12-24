@@ -5,9 +5,19 @@
 //! and the area around the target must look the same (the screen's own animation ignored). If the
 //! window only moved, the click follows it. After a click is sent, frames are watched in the
 //! background for the screen's reaction, so a click that was sent is told apart from one that did
-//! something. On the same target and the same unchanged screen, a click is not sent again while
-//! the last one's effect is still unknown, not repeated in the same reply after it did nothing,
-//! and never sent a third time after two did nothing.
+//! something. A click waits a moment for the effect of the click before it, so a late reaction is
+//! not credited to the wrong click; a change that cannot be told apart is recorded as unclear. On
+//! the same target and the same unchanged screen, a click is not sent again while the last one's
+//! effect is still unknown, not repeated in the same reply after it did nothing, and never sent a
+//! third time after two did nothing.
+//!
+//! The area around the target is compared leaving out only what animates on and on: a popup that
+//! appeared while the agent was thinking still counts as a change. Before a click is held back
+//! for that, the area is watched for up to 0.4 s: if it never rests, it is animation that had not
+//! been learned yet, and the click is sent (with the guard off this extra look is skipped, so
+//! `would not send` in the trace may name a few clicks the guard would have sent). When it is held
+//! because the screen changed for real, what was learned meanwhile as the screen's own animation
+//! is forgotten, so the change does not hide later effects.
 //!
 //! Only `click` (single, double, any button) is checked. Keys, typing, holds, chords, drags,
 //! scrolls and relative mouse moves pass as they are, and so does a click on a target that did
@@ -20,21 +30,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zeroframe_core::motion::CHANGE_DELTA;
+use zeroframe_core::motion::{CHANGE_DELTA, MOTION_DELTA};
 use zeroframe_core::{
-    CaptureMapping, CaptureTarget, CapturedFrame, ExecutionMode, LumaGrid, MotionMask, TestTraceRecorder, TraceEvent,
+    AmbientModel, CaptureMapping, CaptureTarget, CapturedFrame, ExecutionMode, LumaGrid, MotionMask, TestTraceRecorder, TraceEvent,
     change_score,
 };
 use zeroframe_dsl::Action;
 use zeroframe_platform::DesktopPlatform;
 
-use crate::executor::{ActionOutcome, ExecutionContext};
+use crate::executor::{ActionOutcome, ExecutionContext, learn_if_unknown};
 
 /// How long after a click the screen is watched for its reaction.
 pub const EFFECT_WINDOW_MS: u64 = 1500;
 const EFFECT_SAMPLE_MS: u64 = 25;
-/// How long a click on a target whose last click is still pending waits for that effect.
+/// How long a click waits for the effect of an earlier click that is still unanswered.
 const PENDING_GRACE_MS: u64 = 250;
+/// Before a click is held back for a changed target area: looks at whether the area just keeps
+/// moving, and the time between them. Together longer than a popup takes to fade in.
+const MOVING_LOOKS: u32 = 8;
+const MOVING_LOOK_MS: u64 = 50;
 /// Cells (of the 256x160 grid) around the target compared before a click: a 9x9 area.
 const AREA_RADIUS: isize = 4;
 /// Share of that area that may differ before the target counts as moved or covered.
@@ -55,6 +69,9 @@ enum Effect {
     Seen(u64),
     None,
     Unknown,
+    /// The screen changed this many ms after the click, but an earlier click was still unanswered
+    /// when it was sent: either may have done it.
+    Unclear(u64),
 }
 
 impl Effect {
@@ -63,7 +80,14 @@ impl Effect {
             Self::Pending => "pending",
             Self::Seen(_) => "seen",
             Self::None => "none",
-            Self::Unknown => "unknown",
+            Self::Unknown | Self::Unclear(_) => "unknown",
+        }
+    }
+
+    fn after_ms(self) -> Option<u64> {
+        match self {
+            Self::Seen(ms) | Self::Unclear(ms) => Some(ms),
+            _ => None,
         }
     }
 }
@@ -72,6 +96,8 @@ impl Effect {
 struct EffectState {
     effect: Effect,
     how: &'static str,
+    /// Changed cells when the change was seen.
+    cells: Option<u32>,
 }
 
 impl EffectState {
@@ -82,7 +108,18 @@ impl EffectState {
             self.how = how;
         }
     }
+
+    /// The screen changed `ms` after the click, by `cells` cells.
+    fn changed(&mut self, ms: u64, cells: usize, overlapped: bool, how: &'static str) {
+        if self.effect == Effect::Pending {
+            self.effect = if overlapped { Effect::Unclear(ms) } else { Effect::Seen(ms) };
+            self.how = if overlapped { OVERLAPPED } else { how };
+            self.cells = Some(cells.min(u32::MAX as usize) as u32);
+        }
+    }
 }
+
+const OVERLAPPED: &str = "the screen changed, but an earlier click was still unanswered when this one was sent";
 
 struct Attempt {
     id: u32,
@@ -97,6 +134,8 @@ struct Attempt {
     state: Arc<Mutex<EffectState>>,
     /// Another input was sent after it: later changes are not its doing.
     followed: bool,
+    /// An earlier click was still unanswered when it was sent.
+    overlapped: bool,
     reported: bool,
 }
 
@@ -107,6 +146,11 @@ impl Attempt {
 
     fn settle(&self, effect: Effect, how: &'static str) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).settle(effect, how);
+    }
+
+    fn changed(&self, cells: usize, how: &'static str) {
+        let ms = self.since_sent();
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).changed(ms, cells, self.overlapped, how);
     }
 
     fn since_sent(&self) -> u64 {
@@ -171,8 +215,9 @@ fn cell_of(g: &LumaGrid, at: (f64, f64)) -> (isize, isize) {
     )
 }
 
-/// Share of the cells around `at` that differ between `a` and `b`, cells in `mask` left out.
-fn area_change(a: &LumaGrid, b: &LumaGrid, at: (f64, f64), mask: &MotionMask) -> f32 {
+/// Share of the cells around `at` that differ by more than `delta` between `a` and `b`, cells in
+/// `mask` left out.
+fn area_change(a: &LumaGrid, b: &LumaGrid, at: (f64, f64), mask: &MotionMask, delta: u8) -> f32 {
     if a.cols != b.cols || a.rows != b.rows || a.samples.len() != b.samples.len() {
         return 1.0;
     }
@@ -188,7 +233,7 @@ fn area_change(a: &LumaGrid, b: &LumaGrid, at: (f64, f64), mask: &MotionMask) ->
                 continue;
             }
             total += 1;
-            if a.samples[i].abs_diff(b.samples[i]) > CHANGE_DELTA {
+            if a.samples[i].abs_diff(b.samples[i]) > delta {
                 changed += 1;
             }
         }
@@ -196,12 +241,17 @@ fn area_change(a: &LumaGrid, b: &LumaGrid, at: (f64, f64), mask: &MotionMask) ->
     if total == 0 { 0.0 } else { changed as f32 / total as f32 }
 }
 
+/// Cells in which `now` differs from `before`, cells in `mask` left out.
+fn changed_cells(before: &LumaGrid, now: &LumaGrid, mask: &MotionMask) -> usize {
+    if before.cols != now.cols || before.rows != now.rows || before.samples.len() != now.samples.len() {
+        return now.samples.len().max(EFFECT_CELLS);
+    }
+    change_score(before, now, mask).outside
+}
+
 /// Whether `now` differs from `before` beyond `mask`.
 fn reacted(before: &LumaGrid, now: &LumaGrid, mask: &MotionMask) -> bool {
-    if before.cols != now.cols || before.rows != now.rows || before.samples.len() != now.samples.len() {
-        return true;
-    }
-    change_score(before, now, mask).outside >= EFFECT_CELLS
+    changed_cells(before, now, mask) >= EFFECT_CELLS
 }
 
 /// Two points close enough to aim at the same target.
@@ -241,34 +291,32 @@ impl ClickGuard {
         self.reply += 1;
         let mut lines = Vec::new();
         for a in self.attempts.iter_mut().filter(|a| !a.reported) {
-            let changed = !a.followed && reacted(&a.before, &frame.luma, &a.mask);
+            let cells = if a.followed { 0 } else { changed_cells(&a.before, &frame.luma, &a.mask) };
+            let changed = cells >= EFFECT_CELLS;
             match a.effect() {
-                Effect::Pending if changed => a.settle(Effect::Seen(a.since_sent()), "by the next look"),
+                Effect::Pending if changed => a.changed(cells, "by the next look"),
                 Effect::Pending if a.since_sent() >= EFFECT_WINDOW_MS => a.settle(Effect::None, "by the next look"),
                 Effect::Pending => continue,
                 Effect::None if changed => {
                     // A slow screen (loading) reacted after the effect window.
                     let mut st = a.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.effect = Effect::Seen(a.sent.elapsed().as_millis() as u64);
-                    st.how = "late, by the next look";
+                    st.effect = Effect::Pending;
+                    st.changed(a.sent.elapsed().as_millis() as u64, cells, a.overlapped, "late, by the next look");
                 }
                 _ => {}
             }
             a.reported = true;
-            let (effect, how) = {
+            let (effect, how, cells) = {
                 let st = a.state.lock().unwrap_or_else(|e| e.into_inner());
-                (st.effect, st.how)
-            };
-            let after_ms = match effect {
-                Effect::Seen(ms) => Some(ms),
-                _ => None,
+                (st.effect, st.how, st.cells)
             };
             if let Some(rec) = trace.as_deref_mut() {
                 let _ = rec.record(&TraceEvent::ClickEffect {
                     step,
                     id: a.id,
                     effect: effect.name().into(),
-                    after_ms,
+                    after_ms: effect.after_ms(),
+                    cells,
                     how: how.into(),
                 });
             }
@@ -277,6 +325,10 @@ impl ClickGuard {
                     Effect::Seen(ms) => format!("effect of `{}` (step {}): the screen reacted after {ms} ms", a.dsl, a.step),
                     Effect::None => format!(
                         "effect of `{}` (step {}): NO VISIBLE EFFECT - the screen did not change (its own animation ignored)",
+                        a.dsl, a.step
+                    ),
+                    Effect::Unclear(ms) => format!(
+                        "effect of `{}` (step {}): unclear - the screen changed {ms} ms after it, but the click before it had not shown its effect yet, so either may have caused it",
                         a.dsl, a.step
                     ),
                     _ => continue,
@@ -300,13 +352,21 @@ impl ClickGuard {
             return ClickCheck::NotAClick;
         }
         let decided_ms = unix_ms();
+        // Otherwise the animation would pass for a changed target or for the click's effect. (The
+        // executor does the same before any input: this only does it earlier.)
+        learn_if_unknown(platform, ctx).await;
         let at = ctx.mapping.to_fraction(*x, *y, ctx.coord_space);
         let at = (at.x, at.y);
-        let mut mask = ctx
-            .watch
-            .ambient()
-            .filter(|a| a.is_ready())
+        // The screen's own animation: all of it for telling an effect, only what keeps moving for
+        // telling whether the target's area changed (a popup that appeared once is a change).
+        let ambient = ctx.watch.ambient().filter(|a| a.is_ready());
+        let mut mask = ambient
+            .as_ref()
             .and_then(|a| a.mask())
+            .unwrap_or_else(|| MotionMask::for_grid(&observed.luma));
+        let mut area_mask = ambient
+            .as_ref()
+            .and_then(|a| a.repeating_mask())
             .unwrap_or_else(|| MotionMask::for_grid(&observed.luma));
         let mut planned = PlannedClick {
             id: self.next_id,
@@ -332,35 +392,72 @@ impl ClickGuard {
             return ClickCheck::Send(planned);
         };
         self.settle_pending(&now.luma);
-        // The last click on this target may still be on its way to the screen: give it a moment
-        // (only when it may hold this click back; with the guard off, timing stays as it was).
-        if self.enabled && self.pending_near(at) {
+        // The click before may still be on its way to the screen: give it a moment, so its effect
+        // is not taken for this click's (with the guard off, timing stays as it was).
+        if self.enabled && self.pending_any() {
             let deadline = Instant::now() + Duration::from_millis(PENDING_GRACE_MS);
-            while self.pending_near(at) && Instant::now() < deadline {
+            while self.pending_any() && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(EFFECT_SAMPLE_MS)).await;
-            }
-            if let Ok(f) = capture().await {
-                self.settle_pending(&f.luma);
-                now = f;
+                if let Ok(f) = capture().await {
+                    self.settle_pending(&f.luma);
+                    now = f;
+                }
             }
         }
         ctx.watch.saw(&now.luma);
+        // Too little of an animation may have been learned (a quick model, a slow computer). Before
+        // holding the click back, look whether the area just keeps moving: that is no change.
+        if self.enabled
+            && same_window(&observed.mapping, &now.mapping)
+            && area_change(&observed.luma, &now.luma, at, &area_mask, CHANGE_DELTA) >= TARGET_CHANGED_SHARE
+            && !self.reacted_here(at)
+            && !self.changed_again(at)
+        {
+            let none = MotionMask::for_grid(&now.luma);
+            let mut moving = AmbientModel::default();
+            moving.learn(&now.luma);
+            let mut still = 0;
+            for _ in 0..MOVING_LOOKS {
+                tokio::time::sleep(Duration::from_millis(MOVING_LOOK_MS)).await;
+                let Ok(f) = capture().await else { continue };
+                ctx.watch.saw(&f.luma);
+                moving.learn(&f.luma);
+                let moved = area_change(&now.luma, &f.luma, at, &none, MOTION_DELTA) > 0.0;
+                still = if moved { 0 } else { still + 1 };
+                now = f;
+                // Two looks alike: it changed once (a popup) and has come to rest.
+                if still >= 2 || !same_window(&observed.mapping, &now.mapping) {
+                    break;
+                }
+            }
+            if still < 2
+                && let Some(m) = moving.repeating_mask()
+            {
+                mask.union(&m);
+                area_mask.union(&m);
+            }
+        }
         planned.preclick = Some((now.seq, now.timestamp_ms));
         if pointer_shown(&ctx.target, ctx.mode) {
             // The pointer itself moves to the target and is part of the picture.
             let (cx, cy) = cell_of(&now.luma, at);
             mask.mark_disc(cx, cy, POINTER_RADIUS);
+            area_mask.mark_disc(cx, cy, POINTER_RADIUS);
             if let Ok(p) = platform.cursor_position() {
                 let f = now.mapping.to_norm1000(p);
                 let (px, py) = cell_of(&now.luma, (f.x / 1000.0, f.y / 1000.0));
                 mask.mark_disc(px, py, POINTER_RADIUS);
+                area_mask.mark_disc(px, py, POINTER_RADIUS);
             }
         }
         planned.mask = mask.clone();
         planned.before = Some(now.luma.clone());
 
         let mut hold: Option<String> = None;
+        // Held back because the screen changed for real (`true`: a new window size or scale).
+        let mut real_change: Option<bool> = None;
         if !same_window(&observed.mapping, &now.mapping) {
+            real_change = Some(true);
             hold = Some(format!(
                 "the window changed size or scale since the screenshot ({:.0}x{:.0} at {:.2}x, now {:.0}x{:.0} at {:.2}x)",
                 observed.mapping.target_rect.width,
@@ -371,17 +468,18 @@ impl ClickGuard {
                 now.mapping.scale_factor
             ));
         } else {
-            let change = area_change(&observed.luma, &now.luma, at, &mask);
+            let change = area_change(&observed.luma, &now.luma, at, &area_mask, CHANGE_DELTA);
             planned.target_change = Some(change);
             if change < TARGET_CHANGED_SHARE || self.reacted_here(at) {
                 // Unchanged, or changed by a click on this same target in this reply (a button
                 // pressed again on purpose).
-            } else if self.stale.iter().any(|&(p, r)| r + 1 == self.reply && near(p, at)) {
+            } else if self.changed_again(at) {
                 planned.reason = Some(format!(
                     "the area around the target changed again ({:.0}%) after a fresh look: it changes by itself; sent",
                     change * 100.0
                 ));
             } else {
+                real_change = Some(false);
                 hold = Some(format!(
                     "the area around the target changed since the screenshot ({:.0}% of it differs): the target may have moved, changed or been covered",
                     change * 100.0
@@ -408,6 +506,10 @@ impl ClickGuard {
         }
         match hold {
             Some(why) if self.enabled => {
+                if let Some(new_layout) = real_change {
+                    // The change is not the screen's own animation: do not let it hide effects.
+                    ctx.watch.discard_learning(new_layout);
+                }
                 planned.reason = Some(why);
                 ClickCheck::Hold(planned)
             }
@@ -422,15 +524,21 @@ impl ClickGuard {
     /// Settle what the last click did, as far as `now` shows.
     fn settle_pending(&self, now: &LumaGrid) {
         for a in self.attempts.iter().filter(|a| !a.followed && a.effect() == Effect::Pending) {
-            if reacted(&a.before, now, &a.mask) {
-                a.settle(Effect::Seen(a.since_sent()), "before the next click");
+            let cells = changed_cells(&a.before, now, &a.mask);
+            if cells >= EFFECT_CELLS {
+                a.changed(cells, "before the next click");
             }
         }
     }
 
-    /// The last click, on this target, has no known effect yet.
-    fn pending_near(&self, at: (f64, f64)) -> bool {
-        self.attempts.iter().any(|a| !a.followed && near(a.at, at) && a.effect() == Effect::Pending)
+    /// The last click has no known effect yet.
+    fn pending_any(&self) -> bool {
+        self.attempts.iter().any(|a| !a.followed && a.effect() == Effect::Pending)
+    }
+
+    /// A click on this target was held back in the last reply because its area had changed.
+    fn changed_again(&self, at: (f64, f64)) -> bool {
+        self.stale.iter().any(|&(p, r)| r + 1 == self.reply && near(p, at))
     }
 
     /// A click on this target in this reply made the screen react.
@@ -452,7 +560,7 @@ impl ClickGuard {
                 let mut both = mask.clone();
                 both.union(&a.mask);
                 near(a.at, at)
-                    && area_change(&a.before, now, a.at, &both) < TARGET_CHANGED_SHARE
+                    && area_change(&a.before, now, a.at, &both, CHANGE_DELTA) < TARGET_CHANGED_SHARE
                     && !reacted(&a.before, now, &both)
             })
             .map(|(i, _)| i)
@@ -477,7 +585,7 @@ impl ClickGuard {
         let dead: Vec<&Attempt> = same.iter().map(|&i| &self.attempts[i]).filter(|a| a.effect() == Effect::None).collect();
         planned.earlier_no_effect = dead.len() as u32;
         let last = &self.attempts[*same.last().expect("not empty")];
-        if last.reply == self.reply && matches!(last.effect(), Effect::None | Effect::Unknown) {
+        if last.reply == self.reply && matches!(last.effect(), Effect::None | Effect::Unknown | Effect::Unclear(_)) {
             return Some(
                 "the click on this target a moment ago, in this same reply, showed no effect yet; it is not repeated before the new screen is looked at"
                     .into(),
@@ -521,13 +629,14 @@ impl ClickGuard {
         }
         record_click(&planned, true, Some(sent_ms), self.enabled, trace);
         // Earlier clicks still unanswered can no longer be told apart from this one.
+        let overlapped = self.attempts.iter().any(|a| !a.followed && a.effect() == Effect::Pending);
         self.inputs.fetch_add(1, Ordering::SeqCst);
         for a in self.attempts.iter_mut().filter(|a| !a.followed) {
             a.settle(Effect::Unknown, "another click followed before the screen changed");
             a.followed = true;
         }
         let Some(before) = planned.before else { return };
-        let state = Arc::new(Mutex::new(EffectState { effect: Effect::Pending, how: "" }));
+        let state = Arc::new(Mutex::new(EffectState { effect: Effect::Pending, how: "", cells: None }));
         let attempt = Attempt {
             id: planned.id,
             step: planned.step,
@@ -540,6 +649,7 @@ impl ClickGuard {
             sent_ms,
             state: state.clone(),
             followed: false,
+            overlapped,
             reported: false,
         };
         self.attempts.push(attempt);
@@ -558,12 +668,17 @@ impl ClickGuard {
                 }
                 if let Ok(f) = platform.capture(&target, width, quality).await
                     && inputs.load(Ordering::SeqCst) == epoch
-                    && reacted(&before, &f.luma, &mask)
                 {
-                    // When the frame showing it arrived (to within one sample).
-                    let after = started.elapsed().as_millis() as u64;
-                    state.lock().unwrap_or_else(|e| e.into_inner()).settle(Effect::Seen(after), "within the effect window");
-                    return;
+                    let cells = changed_cells(&before, &f.luma, &mask);
+                    if cells >= EFFECT_CELLS {
+                        // When the frame showing it arrived (to within one sample).
+                        let after = started.elapsed().as_millis() as u64;
+                        state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .changed(after, cells, overlapped, "within the effect window");
+                        return;
+                    }
                 }
                 if started.elapsed() >= Duration::from_millis(EFFECT_WINDOW_MS) {
                     state.lock().unwrap_or_else(|e| e.into_inner()).settle(Effect::None, "within the effect window");
@@ -586,11 +701,11 @@ impl ClickGuard {
         let now = platform.capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality).await.ok();
         for a in self.attempts.iter_mut().filter(|a| !a.followed) {
             if a.effect() == Effect::Pending {
-                match now.as_ref() {
-                    Some(f) if reacted(&a.before, &f.luma, &a.mask) => {
-                        a.settle(Effect::Seen(a.since_sent()), "before the next input")
-                    }
-                    _ => a.settle(Effect::Unknown, "another input followed before the screen changed"),
+                let cells = now.as_ref().map_or(0, |f| changed_cells(&a.before, &f.luma, &a.mask));
+                if cells >= EFFECT_CELLS {
+                    a.changed(cells, "before the next input");
+                } else {
+                    a.settle(Effect::Unknown, "another input followed before the screen changed");
                 }
             }
             a.followed = true;
@@ -608,10 +723,8 @@ impl ClickGuard {
                     step,
                     id: a.id,
                     effect: st.effect.name().into(),
-                    after_ms: match st.effect {
-                        Effect::Seen(ms) => Some(ms),
-                        _ => None,
-                    },
+                    after_ms: st.effect.after_ms(),
+                    cells: st.cells,
                     how: st.how.into(),
                 });
             }

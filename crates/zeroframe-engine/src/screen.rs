@@ -113,6 +113,23 @@ impl ScreenWatch {
         self.with(|s| s.learning = false);
     }
 
+    /// The screen changed for real while its animation was being learned (a popup appeared, the
+    /// window was resized), and the input planned on it was held back: what was learned since
+    /// the last observation is not the screen's own animation. Forget it and learn no more until
+    /// the next observation. With `new_layout` (a new window size or scale), the animation
+    /// learned before does not fit the screen either.
+    pub fn discard_learning(&self, new_layout: bool) {
+        self.with(|s| {
+            if s.learning || new_layout {
+                s.ambient = AmbientModel::default();
+            }
+            if new_layout {
+                s.previous = None;
+            }
+            s.learning = false;
+        });
+    }
+
     pub fn is_learning(&self) -> bool {
         self.with(|s| s.learning)
     }

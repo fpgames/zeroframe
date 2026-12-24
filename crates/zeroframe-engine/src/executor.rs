@@ -237,6 +237,19 @@ fn is_live(mode: ExecutionMode) -> bool {
     matches!(mode, ExecutionMode::Background | ExecutionMode::Foreground)
 }
 
+/// If nothing is known yet about how this screen animates by itself (the model answered before
+/// enough frames were seen), watch it briefly before an input changes it.
+pub(crate) async fn learn_if_unknown(platform: &Arc<dyn DesktopPlatform>, ctx: &ExecutionContext) {
+    if ctx.watch.is_learning() && !ctx.watch.has_ambient() {
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(luma) = grab_luma(platform, ctx).await {
+                ctx.watch.saw(&luma);
+            }
+        }
+    }
+}
+
 /// Watch the untouched screen for a moment to learn what it animates by itself.
 pub async fn learn_animation(platform: &Arc<dyn DesktopPlatform>, ctx: &ExecutionContext, frames: u32) {
     for i in 0..frames {
@@ -408,16 +421,7 @@ pub async fn execute_action(
 
     let live_input = action.is_input() && is_live(ctx.mode);
     if live_input {
-        if ctx.watch.is_learning() && !ctx.watch.has_ambient() {
-            // Nothing is known yet about how this screen animates by itself (the model answered
-            // before enough frames were seen). Watch it briefly before the input changes it.
-            for _ in 0..2 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if let Some(luma) = grab_luma(platform, ctx).await {
-                    ctx.watch.saw(&luma);
-                }
-            }
-        }
+        learn_if_unknown(platform, ctx).await;
         ctx.watch.input();
     }
     let guard = if live_input && ctx.mode == ExecutionMode::Foreground {

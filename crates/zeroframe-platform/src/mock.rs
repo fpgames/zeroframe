@@ -34,6 +34,56 @@ struct MockState {
     refuse_focus: bool,
     /// Another app's window lying on top of this area.
     cover: Option<(Rect, u64, u32)>,
+    /// A click shows its effect only this long after it was sent.
+    effect_delay_ms: u64,
+    /// Effects of clicks not shown yet: when, and the brightness change.
+    pending_effects: Vec<(std::time::Instant, u8)>,
+    /// Clicks in this area do nothing.
+    dead_area: Option<Rect>,
+    /// A rectangle drawn over the picture with this brightness (a popup).
+    patch: Option<(Rect, u8)>,
+    /// Clicks change only this area (a calculator's display), drawn with `effect_luma`.
+    effect_area: Option<Rect>,
+    effect_luma: u8,
+}
+
+impl MockState {
+    /// A click at `at` changes the screen, at once or after the effect delay.
+    fn clicked(&mut self, at: Point) {
+        if self.frozen || self.dead_area.is_some_and(|a| a.contains(at)) {
+            return;
+        }
+        if self.effect_delay_ms == 0 {
+            self.show_effect(23);
+        } else {
+            let due = std::time::Instant::now() + std::time::Duration::from_millis(self.effect_delay_ms);
+            self.pending_effects.push((due, 23));
+        }
+    }
+
+    fn show_effect(&mut self, delta: u8) {
+        if self.effect_area.is_some() {
+            self.effect_luma = self.effect_luma.wrapping_add(delta);
+        } else {
+            self.screen_luma = self.screen_luma.wrapping_add(delta);
+        }
+    }
+
+    fn show_due_effects(&mut self) {
+        let now = std::time::Instant::now();
+        let mut due = Vec::new();
+        self.pending_effects.retain(|&(at, d)| {
+            if at <= now {
+                due.push(d);
+                false
+            } else {
+                true
+            }
+        });
+        for d in due {
+            self.show_effect(d);
+        }
+    }
 }
 
 impl Default for MockPlatform {
@@ -59,6 +109,12 @@ impl MockPlatform {
                 front_pid: None,
                 refuse_focus: false,
                 cover: None,
+                effect_delay_ms: 0,
+                pending_effects: Vec::new(),
+                dead_area: None,
+                patch: None,
+                effect_area: None,
+                effect_luma: 60,
             }),
         }
     }
@@ -120,11 +176,61 @@ impl MockPlatform {
     pub fn set_cover(&self, cover: Option<(Rect, u64, u32)>) {
         self.state.lock().unwrap().cover = cover;
     }
+
+    /// Show the effect of a click only `ms` after it was sent, like a real app redrawing.
+    pub fn set_effect_delay_ms(&self, ms: u64) {
+        self.state.lock().unwrap().effect_delay_ms = ms;
+    }
+
+    /// Clicks in `area` (window points) do nothing, like a blank spot.
+    pub fn set_dead_area(&self, area: Option<Rect>) {
+        self.state.lock().unwrap().dead_area = area;
+    }
+
+    /// Clicks change only `area` (window points), like a calculator's display, not the whole
+    /// picture.
+    pub fn set_effect_area(&self, area: Option<Rect>) {
+        self.state.lock().unwrap().effect_area = area;
+    }
+
+    /// Draw a rectangle (window points) of this brightness over the picture, like a popup.
+    pub fn set_patch(&self, patch: Option<(Rect, u8)>) {
+        self.state.lock().unwrap().patch = patch;
+    }
+
+    /// Give the target window a new size, as when the user drags its border; the picture is
+    /// laid out anew.
+    pub fn resize_window(&self, width: f64, height: f64) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(w) = st.windows.first_mut() {
+            w.bounds.width = width;
+            w.bounds.height = height;
+        }
+        st.screen_luma = st.screen_luma.wrapping_add(41);
+    }
 }
 
-fn encode_frame_jpeg(w: u32, h: u32, luma: u8, quality: u8, band_phase: Option<u64>) -> (Vec<u8>, LumaGrid) {
+fn encode_frame_jpeg(
+    w: u32,
+    h: u32,
+    luma: u8,
+    quality: u8,
+    band_phase: Option<u64>,
+    areas: &[(Rect, u8)],
+    window: Rect,
+) -> (Vec<u8>, LumaGrid) {
     let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> =
         ImageBuffer::from_pixel(w, h, Rgb([luma, luma.saturating_add(10), luma]));
+    for &(r, v) in areas {
+        let (sx, sy) = (w as f64 / window.width.max(1.0), h as f64 / window.height.max(1.0));
+        let (x0, y0) = ((r.x * sx).max(0.0) as u32, (r.y * sy).max(0.0) as u32);
+        let (x1, y1) = ((((r.x + r.width) * sx) as u32).min(w), (((r.y + r.height) * sy) as u32).min(h));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+    }
     if let Some(phase) = band_phase {
         for y in 0..h / 5 {
             for x in 0..w {
@@ -189,7 +295,10 @@ impl DesktopPlatform for MockPlatform {
 
     async fn background_input(&self, win: &TargetWindow, input: BackgroundInput) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        if !st.frozen && !matches!(input, BackgroundInput::Move { .. }) {
+        if let BackgroundInput::Click { at, .. } = &input {
+            // Background points are shares of the window.
+            st.clicked(Point::new(at.x * win.bounds.width, at.y * win.bounds.height));
+        } else if !st.frozen && !matches!(input, BackgroundInput::Move { .. }) {
             st.screen_luma = st.screen_luma.wrapping_add(23);
         }
         st.events.push(format!("bg win={} {input:?}", win.window_id));
@@ -219,8 +328,11 @@ impl DesktopPlatform for MockPlatform {
             .as_millis() as u64;
 
         let mut st = self.state.lock().unwrap();
+        st.show_due_effects();
         let phase = st.animated.then_some(seq);
-        let (jpeg, luma) = encode_frame_jpeg(w, h, st.screen_luma, jpeg_quality, phase);
+        let bounds = window.as_ref().map(|w| w.bounds).unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
+        let areas: Vec<(Rect, u8)> = st.effect_area.map(|a| (a, st.effect_luma)).into_iter().chain(st.patch).collect();
+        let (jpeg, luma) = encode_frame_jpeg(w, h, st.screen_luma, jpeg_quality, phase, &areas, bounds);
         let dirty = st.gate.feed(luma.clone(), w, h);
 
         Ok(CapturedFrame {
@@ -231,9 +343,9 @@ impl DesktopPlatform for MockPlatform {
             jpeg,
             luma,
             mapping: CaptureMapping::full_display(
-                Rect::new(0.0, 0.0, 1280.0, 720.0),
-                1280,
-                720,
+                bounds,
+                bounds.width.max(1.0) as u32,
+                bounds.height.max(1.0) as u32,
                 w,
                 h,
                 1.0,
@@ -275,9 +387,7 @@ impl DesktopPlatform for MockPlatform {
     ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         st.cursor = at;
-        if !st.frozen {
-            st.screen_luma = st.screen_luma.wrapping_add(23);
-        }
+        st.clicked(at);
         st.events
             .push(format!("click {:?}x{} {:.0} {:.0}", button, count, at.x, at.y));
         Ok(())
