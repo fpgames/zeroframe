@@ -8,7 +8,7 @@ use zeroframe_core::{
     WaitBudget,
 };
 use zeroframe_core::motion::{MotionMask, change_score};
-use zeroframe_dsl::Action;
+use zeroframe_dsl::{Action, DEFAULT_WAIT_CHANGE_MS};
 use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
 use serde::Serialize;
 
@@ -497,8 +497,10 @@ pub async fn execute_action(
         }
         Action::WaitChange { timeout_ms } => {
             // On its own after a reply whose input has already shown: only something more can come.
+            // Who asks for longer than usual expects that (a match to be found, a level to load).
             let already = ctx.watch.has_already_shown();
-            let timeout = if already { (*timeout_ms).min(FURTHER_CHANGE_MS) } else { *timeout_ms };
+            let usual = *timeout_ms <= DEFAULT_WAIT_CHANGE_MS;
+            let timeout = if already && usual { (*timeout_ms).min(FURTHER_CHANGE_MS) } else { *timeout_ms };
             wait_for_screen_change(platform, ctx, Duration::from_millis(timeout), stop)
                 .await
                 .map(|changed| {
@@ -506,7 +508,7 @@ pub async fn execute_action(
                     note = Some(if changed {
                         format!("screen changed after {ms} ms")
                     } else if already {
-                        format!("nothing more changed in {ms} ms. Your input before had already changed the screen: the screenshot shows the result, there is no need to repeat it")
+                        format!("nothing more changed in {ms} ms. Your input before had already changed the screen: the screenshot shows the result, there is no need to repeat it. If something more is still to come, give it longer, e.g. `wait_change 30000`")
                     } else if ctx.watch.ambient().and_then(|a| a.mask()).is_some_and(|m| m.hides_most()) {
                         format!("waited {ms} ms, cannot tell whether the screen changed: most of the picture keeps moving by itself. Look yourself, and use `wait <ms>` on such a screen")
                     } else {

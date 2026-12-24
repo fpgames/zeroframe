@@ -13,6 +13,9 @@ pub enum ParseError {
 }
 
 /// Atomic desktop & black-box game-testing action parsed from plain-text DSL lines.
+/// How long `wait_change` waits when the script does not say.
+pub const DEFAULT_WAIT_CHANGE_MS: u64 = 5_000;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
@@ -583,7 +586,7 @@ pub fn parse_line(raw: &str) -> Result<Action, ParseError> {
                 .split_whitespace()
                 .next()
                 .and_then(|t| parse_duration_ms(t).ok())
-                .unwrap_or(5_000);
+                .unwrap_or(DEFAULT_WAIT_CHANGE_MS);
             Ok(Action::WaitChange { timeout_ms })
         }
         "wait_stable" => {
