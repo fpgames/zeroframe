@@ -1323,3 +1323,32 @@ async fn a_picture_that_drifts_by_itself_is_not_taken_for_a_reaction() {
     let res = execute_batch(&platform, &ctx, &script("click 100 100"), &mut WaitBudget::zero(), &AtomicBool::new(false), 1, None).await;
     assert_eq!((res.screen_changed, res.hint.is_none()), (Some(true), true), "{res:#?}");
 }
+
+#[tokio::test]
+async fn on_a_screen_that_moves_all_over_no_reaction_is_neither_claimed_nor_denied() {
+    // The camera never rests: brightness swings over the whole picture whatever is sent.
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_frozen(true);
+    let moving = Arc::new(AtomicBool::new(true));
+    let (m, on) = (mock.clone(), moving.clone());
+    let camera = std::thread::spawn(move || {
+        let mut t = 0u32;
+        while on.load(Ordering::Relaxed) {
+            t += 1;
+            m.set_patch(Some((Rect::new(0.0, 0.0, 1280.0, 720.0), 90 + (t % 8) as u8 * 6)));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    });
+    let provider = Scripted::with(vec!["press d\nwait_change 300\n", "press d\n"], vec![], 700, None);
+    let report = AgentRunner::new(mock, provider.clone())
+        .run(RunOptions { freeze_threshold_steps: 3, max_steps: 6, ..opts("fight") }, Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    moving.store(false, Ordering::Relaxed);
+    camera.join().unwrap();
+    assert_eq!(report.total_steps, 6, "{report:#?}");
+    assert!(!report.anomalies.iter().any(|a| a.contains("freeze") || a.contains("no reaction")), "{report:#?}");
+    let prompts = provider.agent_prompts();
+    assert!(prompts[1].contains("cannot be measured"), "{}", prompts[1]);
+    assert!(prompts[1].contains("cannot tell whether the screen changed"), "{}", prompts[1]);
+}

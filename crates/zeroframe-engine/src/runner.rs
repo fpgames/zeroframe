@@ -234,7 +234,7 @@ impl AgentRunner {
 
             // Did the previous step's input do anything visible, beyond the screen's own animation?
             let shown = if prev_step_inputs > 0 { watch.shown(&frame.luma) } else { None };
-            let reacted = shown.map(|s| s == Reacted::Yes);
+            let reacted = shown.filter(|&s| s != Reacted::CannotTell).map(|s| s == Reacted::Yes);
             if shown.is_some() {
                 facts.last_reacted = shown;
             }
@@ -246,7 +246,7 @@ impl AgentRunner {
                 screen_reactions += 1;
             }
 
-            if let Some(shown) = shown {
+            if let Some(shown) = shown.filter(|&s| s != Reacted::CannotTell) {
                 taken.looked(shown != Reacted::No);
             }
 

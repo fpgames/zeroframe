@@ -254,7 +254,7 @@ impl RealtimeAgentRunner {
 
             // Did the previous turn's input do anything visible, beyond the screen's own animation?
             let shown = if prev_step_inputs > 0 { watch.shown(&frame.luma) } else { None };
-            let reacted = shown.map(|s| s == Reacted::Yes);
+            let reacted = shown.filter(|&s| s != Reacted::CannotTell).map(|s| s == Reacted::Yes);
             watch.begin(&frame.luma);
             keyframes.observed(step, &frame, watch.ambient().as_ref());
             if reacted == Some(true) {
@@ -265,7 +265,7 @@ impl RealtimeAgentRunner {
                 Some(true) => unchanged_streak = 0,
                 None => {}
             }
-            if let Some(shown) = shown {
+            if let Some(shown) = shown.filter(|&s| s != Reacted::CannotTell) {
                 taken.looked(shown != Reacted::No);
             }
             if opts.mode == ExecutionMode::Background

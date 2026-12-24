@@ -57,6 +57,8 @@ pub enum Reacted {
     /// not nothing.
     Barely,
     No,
+    /// Most of the picture moves by itself all the time, as in a fight with a moving camera.
+    CannotTell,
 }
 
 impl Reacted {
@@ -65,6 +67,7 @@ impl Reacted {
             Self::Yes => "yes",
             Self::Barely => "only a small part of the picture changed",
             Self::No => "no",
+            Self::CannotTell => "cannot be measured, most of the picture keeps moving by itself",
         }
     }
 }
@@ -203,8 +206,11 @@ impl ScreenWatch {
 
     /// Like [`reacted`](Self::reacted), telling a small change from none.
     pub fn shown(&self, frame: &LumaGrid) -> Option<Reacted> {
-        if self.reacted(frame)? {
-            return Some(Reacted::Yes);
+        match self.reacted(frame) {
+            Some(true) => return Some(Reacted::Yes),
+            None if self.with(|s| s.reaction.is_none()) => return None,
+            None => return Some(Reacted::CannotTell),
+            Some(false) => {}
         }
         self.with(|s| {
             let reference = &s.reaction.as_ref()?.reference;
@@ -215,7 +221,8 @@ impl ScreenWatch {
     }
 
     /// Whether the screen changed, beyond its own animation, after the input sent since the last
-    /// observation. `None` when nothing was sent. Judged over the frames captured since; with
+    /// observation. `None` when nothing was sent, or when most of the picture moves by itself and
+    /// nothing more than that was seen. Judged over the frames captured since; with
     /// fewer than two such frames, `frame` is compared directly.
     pub fn reacted(&self, frame: &LumaGrid) -> Option<bool> {
         self.with(|s| {
@@ -223,10 +230,9 @@ impl ScreenWatch {
             if r.seen {
                 return Some(true);
             }
-            if r.frames >= 2 {
-                return Some(false);
-            }
-            Some(changed_beyond_animation(&r.reference, frame, s.ambient(), MIN_REACTION_CELLS))
+            let changed =
+                r.frames < 2 && changed_beyond_animation(&r.reference, frame, s.ambient(), MIN_REACTION_CELLS);
+            (changed || !r.detector.is_blind()).then_some(changed)
         })
     }
 }

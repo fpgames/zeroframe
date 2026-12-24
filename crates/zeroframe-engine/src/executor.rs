@@ -222,12 +222,17 @@ pub async fn execute_batch(
             if let Some(after) = grab_luma(platform, ctx).await {
                 ctx.watch.saw(&after);
                 changed = ctx.watch.reacted(&after);
+                if changed.is_none() {
+                    hint = Some(SCREEN_CHANGES_BY_ITSELF_HINT.to_string());
+                }
                 if changed == Some(true) {
                     if let Some((before, at)) = &untouched
                         && changes_as_much_untouched(platform, ctx, before, &after, at.elapsed()).await
                     {
                         changed = None;
                         hint = Some(SCREEN_CHANGES_BY_ITSELF_HINT.to_string());
+                    } else {
+                        hint = None;
                     }
                     break;
                 }
@@ -497,6 +502,8 @@ pub async fn execute_action(
                     let ms = started.elapsed().as_millis();
                     note = Some(if changed {
                         format!("screen changed after {ms} ms")
+                    } else if ctx.watch.ambient().and_then(|a| a.mask()).is_some_and(|m| m.hides_most()) {
+                        format!("waited {ms} ms, cannot tell whether the screen changed: most of the picture keeps moving by itself. Look yourself, and use `wait <ms>` on such a screen")
                     } else {
                         format!("TIMED OUT after {ms} ms: the screen did not change (its own animation ignored)")
                     });

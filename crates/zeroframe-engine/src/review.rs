@@ -137,15 +137,24 @@ pub(crate) fn mask_of(ambient: Option<&AmbientModel>) -> Option<Idle> {
 }
 
 /// Cells that differ between two screens, ignoring what either was seen animating. What moved only
-/// once while being watched is ignored too, unless a good part of the picture is different.
+/// once while being watched is ignored too, unless a good part of the picture is different. Where
+/// most of the picture keeps moving (a fight with a moving camera), nothing is ignored if a good
+/// part differs: the moments of a fight are not one and the same picture.
 pub(crate) fn changed_cells(a: &LumaGrid, a_idle: Option<&Idle>, b: &LumaGrid, b_idle: Option<&Idle>) -> usize {
-    let outside = |of: fn(&Idle) -> &MotionMask| {
+    let ignored = |of: fn(&Idle) -> &MotionMask| {
         let mut mask = MotionMask::for_grid(b);
         for idle in [a_idle, b_idle].into_iter().flatten() {
             mask.union(of(idle));
         }
-        change_score(a, b, &mask).outside
+        mask
     };
+    if ignored(|i| &i.steady).hides_most() {
+        let whole = change_score(a, b, &MotionMask::for_grid(b)).outside;
+        if share(whole, b) >= NEW_STATE_SHARE {
+            return whole;
+        }
+    }
+    let outside = |of: fn(&Idle) -> &MotionMask| change_score(a, b, &ignored(of)).outside;
     let steady = outside(|i| &i.steady);
     if share(steady, b) >= NEW_STATE_SHARE { steady } else { outside(|i| &i.all) }
 }
@@ -511,7 +520,11 @@ impl KeyframeLog {
         let checkpoints: Vec<usize> = (0..end).filter(|&i| !self.frames[i].checkpoints.is_empty()).collect();
         let all: Vec<usize> = (0..end).collect();
         let mut keep: Vec<usize> = Vec::with_capacity(room);
+        // Where every moment is a screen of its own (a fight), those would leave no room for the
+        // moments the tester found worth a checkpoint.
+        let marked = if one_per_screen > room { spread(&checkpoints, room / 2) } else { Vec::new() };
         for i in std::iter::once(0)
+            .chain(marked)
             .chain(one_each)
             .chain(extras)
             .chain(spread(&lasts, room - 1))
@@ -960,6 +973,38 @@ mod tests {
         assert_eq!(img.labels, vec!["steps 1-2", "now (same picture since step 3)"]);
     }
 
+    /// A moment of a fight: the camera moves on with `t`, so all of the picture differs.
+    fn fight(t: u32) -> CapturedFrame {
+        let mut img = RgbImage::new(640, 384);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let v = if ((x + t * 37) / 40 + (y + t * 23) / 40).is_multiple_of(2) { 40 } else { 200 };
+            *p = Rgb([v, v, v]);
+        }
+        frame_from(img)
+    }
+
+    #[test]
+    fn the_moments_of_a_fight_are_not_one_picture() {
+        let mut ambient = AmbientModel::default();
+        (0..12).for_each(|t| ambient.learn(&fight(t).luma));
+        assert!(ambient.mask().unwrap().hides_most());
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(10), None);
+        for step in 2..30 {
+            log.observed(step, &fight(100 + step), Some(&ambient));
+            log.learned(Some(&ambient));
+            if [9, 15, 21].contains(&step) {
+                log.checkpoint(step, "hit", &fight(200 + step), Some(&ambient));
+            }
+        }
+        // Back in the menu.
+        let img = log.review_image(&frame(120), Some(&ambient));
+        assert_eq!(img.labels.last().unwrap(), "now");
+        assert!(img.len() > 8 && img.len() <= MAX_REVIEW_FRAMES_WIDE, "{:?}", img.labels);
+        assert_eq!(img.details.iter().filter(|d| d.contains("hit")).count(), 3, "{:?}", img.details);
+        assert!(!img.same_picture(3, 4));
+    }
+
     #[test]
     fn a_page_that_came_up_while_waiting_does_not_hide_the_screens_after_it() {
         // The tester waits for a login: while it thinks, the lobby comes up. That is not the
@@ -978,16 +1023,19 @@ mod tests {
         assert_eq!(img.labels, ["step 14", "step 15", "step 16", "step 17", "now"]);
         assert!(img.changed[1..].iter().all(|c| c.unwrap() > 0.9), "{:?}", img.changed);
 
-        // Seen for too short a time, what moved once cannot be told from animation: ignored.
-        let mut brief = AmbientModel::default();
-        for shade in [20, 20, 120] {
-            brief.learn(&frame(shade).luma);
-        }
-        let mut log = KeyframeLog::default();
-        log.observed(1, &frame(20), None);
-        log.learned(Some(&brief));
-        log.observed(2, &frame(120), None);
-        assert_eq!(log.len(), 1);
+        // Seen for too short a time, what moved once cannot be told from animation: ignored, unless
+        // the picture is another one all over.
+        let look = |shown: [CapturedFrame; 3]| {
+            let mut brief = AmbientModel::default();
+            shown.iter().for_each(|f| brief.learn(&f.luma));
+            let mut log = KeyframeLog::default();
+            log.observed(1, &shown[0], None);
+            log.learned(Some(&brief));
+            log.observed(2, &shown[2], None);
+            log.len()
+        };
+        assert_eq!(look([frame(20), frame(20), frame_with_box(20, 0.9)]), 1);
+        assert_eq!(look([frame(20), frame(20), frame(120)]), 2);
     }
 
     #[test]

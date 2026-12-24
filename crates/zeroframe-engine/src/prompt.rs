@@ -83,6 +83,7 @@ pub fn build_user_prompt(
         out.push_str(match reacted {
             Reacted::Yes => "\nScreen reacted to your last inputs: yes",
             Reacted::Barely => "\nScreen reacted to your last inputs: only a small part changed; look whether it is what you meant",
+            Reacted::CannotTell => "\nScreen reacted to your last inputs: cannot be measured, most of the picture keeps moving by itself; look yourself",
             Reacted::No => "\nScreen reacted to your last inputs: NO (its own background animation is ignored)",
         });
     }

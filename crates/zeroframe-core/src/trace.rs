@@ -327,27 +327,21 @@ impl TestTraceRecorder {
 
     /// Save a text file (e.g. a reviewer's prompt and reply) next to the trace.
     pub fn save_text(&self, name: &str, text: &str) -> std::io::Result<PathBuf> {
-        let safe: String = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        let path = self.dir.join(format!("{safe}.txt"));
+        let path = self.dir.join(format!("{}.txt", file_name(name)));
         fs::write(&path, text)?;
         Ok(path)
     }
 
+    /// Save a screenshot under `name`, in whatever script it is written. One already there is kept:
+    /// two checkpoints of the same name are two pictures.
     pub fn save_screenshot(&self, name: &str, jpeg: &[u8]) -> std::io::Result<PathBuf> {
-        let safe: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let path = self.dir.join(format!("{safe}.jpg"));
+        let safe = file_name(name);
+        let mut path = self.dir.join(format!("{safe}.jpg"));
+        let mut n = 2;
+        while path.exists() {
+            path = self.dir.join(format!("{safe}-{n}.jpg"));
+            n += 1;
+        }
         fs::write(&path, jpeg)?;
         Ok(path)
     }
@@ -380,5 +374,29 @@ impl TestTraceRecorder {
 
     pub fn now_iso() -> String {
         Utc::now().to_rfc3339()
+    }
+}
+
+/// `name` as a file name: letters and digits of any script stay as they are.
+fn file_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(80).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshots_never_overwrite_each_other_whatever_their_names() {
+        let base = std::env::temp_dir().join(format!("zf-trace-{}", std::process::id()));
+        let rec = TestTraceRecorder::create(&base, "run").unwrap();
+        let names = ["step1_大厅", "step1_商店", "step1_商店", "step1_a/b", "step1_a:b"];
+        let paths: Vec<PathBuf> =
+            names.iter().enumerate().map(|(i, n)| rec.save_screenshot(n, &[i as u8]).unwrap()).collect();
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(fs::read(path).unwrap(), [i as u8], "{paths:?}");
+        }
+        assert!(paths[0].ends_with("step1_大厅.jpg"), "{paths:?}");
+        let _ = fs::remove_dir_all(base);
     }
 }
