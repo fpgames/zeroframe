@@ -43,6 +43,9 @@ struct MockState {
     /// Clicks change only this area (a calculator's display), drawn with `effect_luma`.
     effect_area: Option<Rect>,
     effect_luma: u8,
+    /// Drawn over the picture once a click has shown its effect (a list it opens).
+    layer: Vec<(Rect, u8)>,
+    layer_open: bool,
 }
 
 impl MockState {
@@ -60,7 +63,9 @@ impl MockState {
     }
 
     fn show_effect(&mut self, delta: u8) {
-        if self.effect_area.is_some() {
+        if !self.layer.is_empty() {
+            self.layer_open = true;
+        } else if self.effect_area.is_some() {
             self.effect_luma = self.effect_luma.wrapping_add(delta);
         } else {
             self.screen_luma = self.screen_luma.wrapping_add(delta);
@@ -112,6 +117,8 @@ impl MockPlatform {
                 patch: None,
                 effect_area: None,
                 effect_luma: 60,
+                layer: Vec::new(),
+                layer_open: false,
             }),
         }
     }
@@ -185,20 +192,31 @@ impl MockPlatform {
         self.state.lock().unwrap().effect_area = area;
     }
 
+    /// A click opens a list or panel drawn from these rectangles (window points, brightness), in
+    /// order, instead of changing the whole picture.
+    pub fn set_layer(&self, layer: Vec<(Rect, u8)>) {
+        self.state.lock().unwrap().layer = layer;
+    }
+
     /// Draw a rectangle (window points) of this brightness over the picture, like a popup.
     pub fn set_patch(&self, patch: Option<(Rect, u8)>) {
         self.state.lock().unwrap().patch = patch;
     }
 
     /// Give the target window a new size, as when the user drags its border; the picture is
-    /// laid out anew.
+    /// laid out anew, at once or after the effect delay.
     pub fn resize_window(&self, width: f64, height: f64) {
         let mut st = self.state.lock().unwrap();
         if let Some(w) = st.windows.first_mut() {
             w.bounds.width = width;
             w.bounds.height = height;
         }
-        st.screen_luma = st.screen_luma.wrapping_add(41);
+        if st.effect_delay_ms == 0 {
+            st.show_effect(41);
+        } else {
+            let due = std::time::Instant::now() + std::time::Duration::from_millis(st.effect_delay_ms);
+            st.pending_effects.push((due, 41));
+        }
     }
 }
 
@@ -323,6 +341,8 @@ impl DesktopPlatform for MockPlatform {
         let phase = st.animated.then_some(seq);
         let bounds = window.as_ref().map(|w| w.bounds).unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
         let areas: Vec<(Rect, u8)> = st.effect_area.map(|a| (a, st.effect_luma)).into_iter().chain(st.patch).collect();
+        let layer = if st.layer_open { st.layer.as_slice() } else { &[] };
+        let areas: Vec<(Rect, u8)> = areas.into_iter().chain(layer.iter().copied()).collect();
         let (jpeg, luma) = encode_frame_jpeg(w, h, st.screen_luma, jpeg_quality, phase, &areas, bounds);
         let dirty = st.gate.feed(luma.clone(), w, h);
 

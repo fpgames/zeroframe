@@ -810,6 +810,56 @@ async fn a_click_waits_for_what_the_click_before_it_opens() {
 }
 
 #[tokio::test]
+async fn a_list_as_dark_as_the_target_it_covers_holds_the_click_back() {
+    // The screen is plain and dark. The list opened by the first click is hardly brighter where the
+    // second target lies, with an option's text in the row above and in the row below.
+    let list = |x: f64| {
+        let text = |y: f64| (Rect::new(x + 20.0, y, 160.0, 22.0), 200);
+        vec![(Rect::new(x, 290.0, 330.0, 120.0), 45), text(300.0), text(384.0)]
+    };
+    for (x, covered) in [(900.0, true), (100.0, false)] {
+        for on in [true, false] {
+            let mock = Arc::new(MockPlatform::new());
+            mock.set_effect_delay_ms(80);
+            mock.set_layer(list(x));
+            let provider = Scripted::new(vec!["click 778 300\nclick 778 488\n", "click 778 488\n", "fail \"end\"\n"], vec![]);
+            let clicks = guarded(&mock, &provider, on).await;
+            assert_eq!(were_sent(&clicks), [true, !(covered && on), true], "list at {x}, guard {on}: {clicks:#?}");
+            // Less than a click on something that itself changed shows.
+            assert!(clicks[1]["target_change"].as_f64().unwrap() < 0.25, "{clicks:#?}");
+            if covered && on {
+                assert!(clicks[1]["reason"].as_str().unwrap().contains("something new is drawn there"), "{clicks:#?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn after_a_resize_the_agent_is_shown_the_window_as_drawn_at_its_new_size() {
+    // Just before the click the window gets its new size, but goes on showing the old picture for
+    // another 200 ms.
+    let mock = Arc::new(MockPlatform::new());
+    let m = mock.clone();
+    let provider = Scripted::thinking(
+        vec!["click 300 300\n", "click 300 300\n", "fail \"end\"\n"],
+        900,
+        Some(Box::new(move |turn| {
+            if turn == 0 {
+                let m = m.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(850));
+                    m.set_effect_delay_ms(200);
+                    m.resize_window(1000.0, 720.0);
+                    m.set_effect_delay_ms(0);
+                });
+            }
+        })),
+    );
+    let clicks = guarded(&mock, &provider, true).await;
+    assert_eq!(were_sent(&clicks), [false, true], "{clicks:#?}");
+}
+
+#[tokio::test]
 async fn a_click_planned_before_the_window_was_resized_is_held_back_once() {
     let mock = Arc::new(MockPlatform::new());
     let m = mock.clone();

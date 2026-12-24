@@ -12,8 +12,13 @@
 //! screen's own animation is forgotten, so the change does not hide later reactions.
 //!
 //! A click that follows another input of the same reply waits until that input had [`FOLLOW_MS`] to
-//! show: a list it opened may be about to cover the target. A target clicked again in the same reply
-//! is not compared: its own reaction would look like a change.
+//! show: a list it opened may be about to cover the target. The target may be as plain as the list
+//! (dark on dark), so such a click is also held back when the whole area shifted a little and
+//! something plainly new was drawn right around it. A target clicked again in the same reply is not
+//! compared: its own reaction would look like a change.
+//!
+//! After a click held back for a new window size, the guard waits until the window has drawn itself
+//! at that size, so the agent does not plan on the old picture.
 //!
 //! The guard does not judge what a click did, and never holds one back for being a repeat. Whether
 //! a few changed pixels are the click's effect or the screen's own twitch cannot be told reliably
@@ -49,6 +54,14 @@ const MOVING_LOOK_MS: u64 = 50;
 const AREA_RADIUS: isize = 4;
 /// Share of that area that may differ before the target counts as moved or covered.
 const TARGET_CHANGED_SHARE: f32 = 0.25;
+/// A layer drawn over a plain target: nearly all of the area differs by at least a little, and this
+/// share of the wider surroundings (25x25 cells) differs plainly.
+const LAYER_DELTA: u8 = MOTION_DELTA - 1;
+const LAYER_AREA_SHARE: f32 = 0.75;
+const LAYER_RADIUS: isize = 12;
+const LAYER_NEAR_SHARE: f32 = 0.15;
+/// The longest wait for a resized window to draw itself, from [`FOLLOW_MS`] on.
+const RESIZED_LOOKS: u32 = 8;
 /// Clicks this close (share of the width, of the height) aim at the same target.
 const SAME_TARGET: (f64, f64) = (0.016, 0.02);
 /// Around the pointer, on whole-display captures that show it, changes do not count.
@@ -108,16 +121,16 @@ fn cell_of(g: &LumaGrid, at: (f64, f64)) -> (isize, isize) {
     )
 }
 
-/// Share of the cells around `at` that differ by more than `delta` between `a` and `b`, cells in
-/// `mask` left out.
-fn area_change(a: &LumaGrid, b: &LumaGrid, at: (f64, f64), mask: &MotionMask, delta: u8) -> f32 {
+/// Share of the cells within `radius` of `at` that differ by more than `delta` between `a` and `b`,
+/// cells in `mask` left out.
+fn area_change(a: &LumaGrid, b: &LumaGrid, at: (f64, f64), radius: isize, mask: &MotionMask, delta: u8) -> f32 {
     if a.cols != b.cols || a.rows != b.rows || a.samples.len() != b.samples.len() {
         return 1.0;
     }
     let (cx, cy) = cell_of(a, at);
     let (mut total, mut changed) = (0u32, 0u32);
-    for y in cy - AREA_RADIUS..=cy + AREA_RADIUS {
-        for x in cx - AREA_RADIUS..=cx + AREA_RADIUS {
+    for y in cy - radius..=cy + radius {
+        for x in cx - radius..=cx + radius {
             if x < 0 || y < 0 || x as usize >= a.cols || y as usize >= a.rows {
                 continue;
             }
@@ -134,6 +147,13 @@ fn area_change(a: &LumaGrid, b: &LumaGrid, at: (f64, f64), mask: &MotionMask, de
     if total == 0 { 0.0 } else { changed as f32 / total as f32 }
 }
 
+/// The share of the target's surroundings that is plainly new, when a layer was drawn over the
+/// target that hardly differs from what was there.
+fn layer_over(a: &LumaGrid, b: &LumaGrid, at: (f64, f64), mask: &MotionMask) -> Option<f32> {
+    let near = area_change(a, b, at, LAYER_RADIUS, mask, CHANGE_DELTA);
+    (near >= LAYER_NEAR_SHARE && area_change(a, b, at, AREA_RADIUS, mask, LAYER_DELTA) >= LAYER_AREA_SHARE).then_some(near)
+}
+
 /// Two points close enough to aim at the same target.
 fn near(a: (f64, f64), b: (f64, f64)) -> bool {
     (a.0 - b.0).abs() <= SAME_TARGET.0 && (a.1 - b.1).abs() <= SAME_TARGET.1
@@ -143,6 +163,12 @@ fn same_window(a: &CaptureMapping, b: &CaptureMapping) -> bool {
     (a.target_rect.width - b.target_rect.width).abs() <= 1.0
         && (a.target_rect.height - b.target_rect.height).abs() <= 1.0
         && (a.scale_factor - b.scale_factor).abs() < 0.01
+}
+
+/// More of the picture differs than a window at rest shows from one look to the next.
+fn changed_plainly(a: &LumaGrid, b: &LumaGrid) -> bool {
+    let cells = a.samples.iter().zip(&b.samples).filter(|(x, y)| x.abs_diff(**y) > CHANGE_DELTA).count();
+    a.samples.len() != b.samples.len() || cells * 10 > a.samples.len()
 }
 
 fn moved(a: &CaptureMapping, b: &CaptureMapping) -> bool {
@@ -223,9 +249,15 @@ impl ClickGuard {
         }
         // Pressed again on purpose: its own reaction is no reason to hold it back.
         let again = self.clicked.iter().any(|&p| near(p, at));
+        let follows = self.last_input.is_some();
+        let layer = |now: &CapturedFrame, mask: &MotionMask| {
+            if follows { layer_over(&observed.luma, &now.luma, at, mask) } else { None }
+        };
         let changed = |now: &CapturedFrame, mask: &MotionMask| {
             !same_window(&observed.mapping, &now.mapping)
-                || (!again && area_change(&observed.luma, &now.luma, at, mask, CHANGE_DELTA) >= TARGET_CHANGED_SHARE)
+                || (!again
+                    && (area_change(&observed.luma, &now.luma, at, AREA_RADIUS, mask, CHANGE_DELTA) >= TARGET_CHANGED_SHARE
+                        || layer(now, mask).is_some()))
         };
         if self.enabled
             && !again
@@ -256,7 +288,7 @@ impl ClickGuard {
                 let Ok(f) = capture().await else { continue };
                 ctx.watch.saw(&f.luma);
                 moving.learn(&f.luma);
-                let moved = area_change(&now.luma, &f.luma, at, &none, MOTION_DELTA) > 0.0;
+                let moved = area_change(&now.luma, &f.luma, at, AREA_RADIUS, &none, MOTION_DELTA) > 0.0;
                 still = if moved { 0 } else { still + 1 };
                 now = f;
                 // Two looks alike: it changed once (a popup) and has come to rest.
@@ -285,14 +317,33 @@ impl ClickGuard {
                 now.mapping.scale_factor
             );
             hold = Some((why, true));
+            if self.enabled {
+                // The next look must not show the old picture, or the new one cut off.
+                tokio::time::sleep(Duration::from_millis(FOLLOW_MS)).await;
+                for _ in 0..RESIZED_LOOKS {
+                    let Ok(f) = capture().await else { break };
+                    let rests = same_window(&now.mapping, &f.mapping) && !changed_plainly(&now.luma, &f.luma);
+                    now = f;
+                    if rests {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(MOVING_LOOK_MS)).await;
+                }
+            }
         } else {
-            let change = area_change(&observed.luma, &now.luma, at, &mask, CHANGE_DELTA);
+            let change = area_change(&observed.luma, &now.luma, at, AREA_RADIUS, &mask, CHANGE_DELTA);
             planned.target_change = Some(change);
             if changed(&now, &mask) && changed_again {
                 planned.reason = Some(format!(
                     "the area around the target changed again ({:.0}%) after a fresh look: it changes by itself; sent",
                     change * 100.0
                 ));
+            } else if let Some(near) = layer(&now, &mask).filter(|_| !again && change < TARGET_CHANGED_SHARE) {
+                let why = format!(
+                    "the area around the target changed since the screenshot (something new is drawn there, {:.0}% of the surroundings differ): the target may be covered",
+                    near * 100.0
+                );
+                hold = Some((why, false));
             } else if changed(&now, &mask) {
                 let why = format!(
                     "the area around the target changed since the screenshot ({:.0}% of it differs): the target may have moved, changed or been covered",
