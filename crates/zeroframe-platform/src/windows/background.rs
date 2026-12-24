@@ -620,14 +620,36 @@ fn client_of(hwnd: HWND, screen: POINT) -> POINT {
     p
 }
 
+fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut area = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut area);
+    }
+    (area.right, area.bottom)
+}
+
 fn spot_in(hwnd: HWND, physical: POINT) -> Spot {
+    // As we see the window, enlarged by Windows or not.
+    let (seen, seen_size) = (client_of(hwnd, physical), client_size(hwnd));
     in_dpi_context_of(hwnd, || {
         let mut screen = physical;
-        unsafe {
-            let _ = PhysicalToLogicalPointForPerMonitorDPI(Some(hwnd), &mut screen);
+        if unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(hwnd), &mut screen) }.as_bool() {
+            return Spot { hwnd, client: client_of(hwnd, screen), screen };
         }
-        Spot { hwnd, client: client_of(hwnd, screen), screen }
+        // Windows converts only points on the window. A camera turn or a drag goes on past its edge.
+        let size = client_size(hwnd);
+        let client = POINT { x: rescale(seen.x, seen_size.0, size.0), y: rescale(seen.y, seen_size.1, size.1) };
+        let mut screen = client;
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut screen);
+        }
+        Spot { hwnd, client, screen }
     })
+}
+
+/// `v` on a length of `from`, on one of `to`.
+fn rescale(v: i32, from: i32, to: i32) -> i32 {
+    if from <= 0 || to <= 0 { v } else { (v as f64 * to as f64 / from as f64).round() as i32 }
 }
 
 /// The control under a physical screen point, ignoring whatever other apps are covering the window.
@@ -814,6 +836,16 @@ mod tests {
         assert_eq!(key_message(0x73, true, true, true, 0x3E).0, WM_KEYDOWN);
         // Releasing Alt itself: already up, still a system message.
         assert_eq!(key_message(0xA4, false, false, false, 0x38), (WM_SYSKEYUP, 0xC038_0001));
+    }
+
+    #[test]
+    fn points_past_the_edge_go_on_in_the_windows_own_scale() {
+        // 720 pixels wide on the screen, 480 to the game.
+        assert_eq!(rescale(1062, 720, 480), 708);
+        assert_eq!(rescale(-60, 720, 480), -40);
+        // Not enlarged, or minimized: as it is.
+        assert_eq!(rescale(1062, 720, 720), 1062);
+        assert_eq!(rescale(1062, 0, 0), 1062);
     }
 
     #[test]

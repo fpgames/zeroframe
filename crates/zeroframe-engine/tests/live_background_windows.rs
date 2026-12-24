@@ -554,6 +554,11 @@ async fn covered_same_named_window_is_driven_without_disturbing_the_user() {
 
     // An older game that Windows enlarges on a scaled display gets everything where it was aimed,
     // in its own coordinates. (On an unscaled display this is just another game.)
+    // Foreground mode left the real cursor where this window opens: Windows would tell it so.
+    unsafe {
+        let _ = SetCursorPos(GetSystemMetrics(SM_CXSCREEN) - 4, GetSystemMetrics(SM_CYSCREEN) - 4);
+    }
+    std::thread::sleep(Duration::from_millis(200));
     let game = Game::launch_with(&dir, "old", 100, 150, true);
     let id = game.window_id();
     unsafe {
