@@ -20,9 +20,10 @@ use serde_json::{Value, json};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-    InvalidateRect, PAINTSTRUCT,
+    InvalidateRect, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -47,6 +48,8 @@ const TITLE: &str = "ZeroFrame Live Test Game";
 struct GameState {
     path: PathBuf,
     window_id: u64,
+    /// Its client area as the game itself sees it.
+    client: (i32, i32),
     clicks: u32,
     right_clicks: u32,
     double_clicks: u32,
@@ -62,6 +65,8 @@ struct GameState {
     jumps: u32,
     scrolls: u32,
     scroll_y: i32,
+    /// Where the wheel was turned, in the client area.
+    scroll_at: (i32, i32),
     typed: Vec<u16>,
     ever_active: bool,
     /// Real activations by the system. ZeroFrame never sends WM_ACTIVATE, so any is a focus steal.
@@ -73,11 +78,13 @@ impl GameState {
     fn save(&self) {
         let v = json!({
             "window_id": self.window_id, "pid": std::process::id(),
+            "client_w": self.client.0, "client_h": self.client.1,
             "clicks": self.clicks, "right_clicks": self.right_clicks,
             "double_clicks": self.double_clicks, "last_x": self.last.0, "last_y": self.last.1,
             "drag_dx": self.drag_dx, "yaw": self.yaw, "pitch": self.pitch,
             "w_held_ms": self.w_held_ms as u64, "sprint_ms": self.sprint_ms as u64,
             "jumps": self.jumps, "scrolls": self.scrolls, "scroll_y": self.scroll_y,
+            "scroll_at_x": self.scroll_at.0, "scroll_at_y": self.scroll_at.1,
             "typed": String::from_utf16_lossy(&self.typed), "ever_active": self.ever_active,
             "real_activations": self.real_activations,
         });
@@ -126,6 +133,10 @@ unsafe extern "system" fn game_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_MOUSEWHEEL => {
                 g.scrolls += 1;
                 g.scroll_y += ((wp.0 >> 16) as u16 as i16 as i32) / 120;
+                // The wheel comes with a screen position.
+                let mut at = POINT { x: p.0, y: p.1 };
+                let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+                g.scroll_at = (at.x, at.y);
             }
             WM_KEYDOWN => match wp.0 {
                 0x20 => g.jumps += 1,
@@ -231,6 +242,11 @@ fn pump() {
 #[test]
 fn fixture_game() {
     let Some(path) = std::env::var_os("ZF_FIXTURE_STATE") else { return };
+    // Without this the game is an older one: on a scaled display Windows enlarges its picture and
+    // it only knows its unscaled size.
+    if std::env::var_os("ZF_FIXTURE_OLD").is_none() {
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.unwrap();
+    }
     let pos: Vec<i32> = std::env::var("ZF_FIXTURE_POS")
         .unwrap()
         .split(',')
@@ -238,10 +254,13 @@ fn fixture_game() {
         .collect();
     register(w!("ZeroFrameFixtureGame"), Some(game_proc));
     let hwnd = open_window(w!("ZeroFrameFixtureGame"), TITLE, pos[0], pos[1], 480, 360);
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.unwrap();
     GAME.with(|g| {
         let mut g = g.borrow_mut();
         g.path = PathBuf::from(path);
         g.window_id = hwnd.0 as usize as u64;
+        g.client = (client.right, client.bottom);
         g.save();
     });
     unsafe {
@@ -260,13 +279,21 @@ struct Game {
 
 impl Game {
     fn launch(dir: &PathBuf, name: &str, x: i32, y: i32) -> Self {
+        Self::launch_with(dir, name, x, y, false)
+    }
+
+    /// `old`: a game that does not know about display scaling.
+    fn launch_with(dir: &PathBuf, name: &str, x: i32, y: i32, old: bool) -> Self {
         let state = dir.join(format!("{name}.json"));
-        let child = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", "fixture_game", "--nocapture", "--test-threads=1"])
             .env("ZF_FIXTURE_STATE", &state)
-            .env("ZF_FIXTURE_POS", format!("{x},{y}"))
-            .spawn()
-            .unwrap();
+            .env("ZF_FIXTURE_POS", format!("{x},{y}"));
+        if old {
+            command.env("ZF_FIXTURE_OLD", "1");
+        }
+        let child = command.spawn().unwrap();
         for _ in 0..200 {
             if state.exists() {
                 break;
@@ -524,5 +551,44 @@ async fn covered_same_named_window_is_driven_without_disturbing_the_user() {
     let err = platform.capture(&target, 1280, 75).await.unwrap_err();
     assert!(matches!(err, PlatformError::TargetNotFound(_)), "{err}");
     println!("game saw: {s}");
+
+    // An older game that Windows enlarges on a scaled display gets everything where it was aimed,
+    // in its own coordinates. (On an unscaled display this is just another game.)
+    let game = Game::launch_with(&dir, "old", 100, 150, true);
+    let id = game.window_id();
+    unsafe {
+        let _ = SetForegroundWindow(hwnd(user));
+    }
+    let target = bind_target(&platform, &CaptureTarget::WindowId(id), ExecutionMode::Background).await.unwrap();
+    let bounds = platform.list_windows().unwrap().into_iter().find(|w| w.window_id == id).unwrap().bounds;
+    let (mut origin, mut area) = (POINT::default(), RECT::default());
+    unsafe {
+        let _ = ClientToScreen(hwnd(id), &mut origin);
+        GetClientRect(hwnd(id), &mut area).unwrap();
+    }
+    let s = game.read();
+    let scale = area.right as f64 / f(&s, "client_w");
+    println!("old game: {bounds:?}, enlarged {scale:.2} times");
+    let expect = |fx: f64, fy: f64| {
+        ((bounds.x + fx * bounds.width - origin.x as f64) / scale, (bounds.y + fy * bounds.height - origin.y as f64) / scale)
+    };
+    let close = |s: &Value, x: &str, y: &str, at: (f64, f64)| {
+        assert!((f(s, x) - at.0).abs() <= 1.5 && (f(s, y) - at.1).abs() <= 1.5, "expected {at:?} in {x}, {y}: {s}");
+    };
+    for (x, y) in [(500, 500), (100, 200), (900, 900)] {
+        act(&platform, &target, &format!("click {x} {y}")).await;
+        close(&game.read(), "last_x", "last_y", expect(x as f64 / 1000.0, y as f64 / 1000.0));
+    }
+    act(&platform, &target, "scroll down at 700 400").await;
+    close(&game.read(), "scroll_at_x", "scroll_at_y", expect(0.7, 0.4));
+    act(&platform, &target, "drag 200 400 600 400 200").await;
+    let s = game.read();
+    assert!((f(&s, "drag_dx") - bounds.width * 0.4 / scale).abs() <= 2.0, "{s}");
+    // Turning the camera goes on past the window's edge.
+    act(&platform, &target, "move 500 500").await;
+    let before = f(&game.read(), "yaw");
+    act(&platform, &target, "aim 1500 0 12").await;
+    let s = game.read();
+    assert!((f(&s, "yaw") - before - 1500.0 / scale).abs() <= 2.0, "yaw was {before}: {s}");
     let _ = std::fs::remove_dir_all(&dir);
 }

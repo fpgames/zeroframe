@@ -561,8 +561,11 @@ fn pack_point(p: POINT) -> isize {
     ((clamp(p.y) << 16) | clamp(p.x)) as isize
 }
 
+/// Positions in `lparam` are in the window's own coordinates already, so the message is sent with the
+/// window's DPI awareness: sent with ours, Windows would scale them once more for an older game.
 fn post(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<()> {
-    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(|e| {
+    let sent = in_dpi_context_of(hwnd, || unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)) });
+    sent.map_err(|e| {
         if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
             PlatformError::PermissionDenied(
                 "this game runs as administrator, so Windows blocks input from normal programs. \
@@ -668,7 +671,7 @@ fn frame_error() -> PlatformError {
 fn click_frame(top: HWND, physical: POINT, button: MouseButton) -> Result<()> {
     let screen = spot_in(top, physical).screen;
     let mut hit = 0usize;
-    unsafe {
+    in_dpi_context_of(top, || unsafe {
         SendMessageTimeoutW(
             top,
             WM_NCHITTEST,
@@ -678,7 +681,7 @@ fn click_frame(top: HWND, physical: POINT, button: MouseButton) -> Result<()> {
             500,
             Some(&mut hit),
         )
-    };
+    });
     if hit == HTCLOSE as usize && button == MouseButton::Left {
         return post(top, WM_SYSCOMMAND, SC_CLOSE as usize, pack_point(screen));
     }
