@@ -155,7 +155,7 @@ pub struct SuiteCaseSpec {
     /// How the reviewer looks at the run. Default: the suite's `review`.
     #[serde(default)]
     pub review: Option<ReviewMode>,
-    /// Check clicks before sending them and hold back blind repeats. Default: the suite's.
+    /// Hold back clicks whose target changed since the screenshot. Default: the suite's.
     #[serde(default)]
     pub click_guard: Option<bool>,
     #[serde(default)]

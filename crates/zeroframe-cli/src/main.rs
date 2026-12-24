@@ -169,7 +169,7 @@ enum Command {
         /// How the reviewer checks AI cases: standard | describe | close_look (over the suite file)
         #[arg(long)]
         review: Option<String>,
-        /// Check each click against the screen right before sending it and hold back blind repeats
+        /// Hold back a click when its target changed since the screenshot it was planned on
         /// (over the suite file; also ZEROFRAME_CLICK_GUARD=1)
         #[arg(long, conflicts_with = "no_click_guard")]
         click_guard: bool,
@@ -202,7 +202,7 @@ enum Command {
         /// How the reviewer checks the result: standard | describe | close_look
         #[arg(long, default_value = "standard")]
         review: String,
-        /// Check each click against the screen right before sending it and hold back blind repeats
+        /// Hold back a click when its target changed since the screenshot it was planned on
         /// (also ZEROFRAME_CLICK_GUARD=1)
         #[arg(long)]
         click_guard: bool,

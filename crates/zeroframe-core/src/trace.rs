@@ -72,8 +72,7 @@ pub enum TraceEvent {
         detail: String,
     },
     /// A click the agent asked for: where it aimed, the frames the decision rests on, whether it
-    /// was sent (and if not, why) and when. Its effect follows as a `click_effect` with the same
-    /// `id`.
+    /// was sent (and if not, why) and when.
     Click {
         step: u32,
         id: u32,
@@ -92,10 +91,6 @@ pub enum TraceEvent {
         /// Share of the area around the target that differs from the planned-on screenshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_change: Option<f32>,
-        /// Which click this is on the same target in the same state (1 = the first).
-        attempt: u32,
-        /// Of the earlier ones, how many showed no effect.
-        earlier_no_effect: u32,
         sent: bool,
         /// Why it was not sent, or what was adjusted before sending.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,23 +101,6 @@ pub enum TraceEvent {
         decided_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sent_ms: Option<u64>,
-    },
-    /// What a sent click did: `seen` (the screen changed beyond its own animation, `after_ms`
-    /// after sending; a small change away from the target only once it stayed), `none` (nothing
-    /// within the effect window or by the next look, or only twitches of the background) or `unknown`
-    /// (another input followed before anything changed, or the run ended; or the screen changed
-    /// `after_ms` after it while an earlier click was still unanswered, so either may have done it).
-    ClickEffect {
-        step: u32,
-        id: u32,
-        effect: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after_ms: Option<u64>,
-        /// Cells of the 256x160 grid that differed, beyond the screen's own animation, when the
-        /// change was seen: a hover highlight is a few dozen, a new page thousands.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cells: Option<u32>,
-        how: String,
     },
     SessionEnd {
         timestamp: String,

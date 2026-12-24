@@ -38,32 +38,17 @@ struct MockState {
     effect_delay_ms: u64,
     /// Effects of clicks not shown yet: when, and the brightness change.
     pending_effects: Vec<(std::time::Instant, u8)>,
-    /// Clicks in this area do nothing.
-    dead_area: Option<Rect>,
     /// A rectangle drawn over the picture with this brightness (a popup).
     patch: Option<(Rect, u8)>,
     /// Clicks change only this area (a calculator's display), drawn with `effect_luma`.
     effect_area: Option<Rect>,
     effect_luma: u8,
-    /// Areas that light up now and then by themselves, and since when.
-    twitches: Vec<Twitch>,
-    twitching_since: std::time::Instant,
-}
-
-/// Part of the background that lights up for `on_ms` every `period_ms`, first after `start_ms`,
-/// like a glint running over a menu.
-#[derive(Debug, Clone, Copy)]
-pub struct Twitch {
-    pub area: Rect,
-    pub start_ms: u64,
-    pub period_ms: u64,
-    pub on_ms: u64,
 }
 
 impl MockState {
-    /// A click at `at` changes the screen, at once or after the effect delay.
-    fn clicked(&mut self, at: Point) {
-        if self.frozen || self.dead_area.is_some_and(|a| a.contains(at)) {
+    /// A click changes the screen, at once or after the effect delay.
+    fn clicked(&mut self) {
+        if self.frozen {
             return;
         }
         if self.effect_delay_ms == 0 {
@@ -124,12 +109,9 @@ impl MockPlatform {
                 cover: None,
                 effect_delay_ms: 0,
                 pending_effects: Vec::new(),
-                dead_area: None,
                 patch: None,
                 effect_area: None,
                 effect_luma: 60,
-                twitches: Vec::new(),
-                twitching_since: std::time::Instant::now(),
             }),
         }
     }
@@ -197,22 +179,10 @@ impl MockPlatform {
         self.state.lock().unwrap().effect_delay_ms = ms;
     }
 
-    /// Clicks in `area` (window points) do nothing, like a blank spot.
-    pub fn set_dead_area(&self, area: Option<Rect>) {
-        self.state.lock().unwrap().dead_area = area;
-    }
-
     /// Clicks change only `area` (window points), like a calculator's display, not the whole
     /// picture.
     pub fn set_effect_area(&self, area: Option<Rect>) {
         self.state.lock().unwrap().effect_area = area;
-    }
-
-    /// Let parts of the background light up now and then, input or not.
-    pub fn set_twitches(&self, twitches: Vec<Twitch>) {
-        let mut st = self.state.lock().unwrap();
-        st.twitches = twitches;
-        st.twitching_since = std::time::Instant::now();
     }
 
     /// Draw a rectangle (window points) of this brightness over the picture, like a popup.
@@ -317,9 +287,8 @@ impl DesktopPlatform for MockPlatform {
 
     async fn background_input(&self, win: &TargetWindow, input: BackgroundInput) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        if let BackgroundInput::Click { at, .. } = &input {
-            // Background points are shares of the window.
-            st.clicked(Point::new(at.x * win.bounds.width, at.y * win.bounds.height));
+        if matches!(input, BackgroundInput::Click { .. }) {
+            st.clicked();
         } else if !st.frozen && !matches!(input, BackgroundInput::Move { .. }) {
             st.screen_luma = st.screen_luma.wrapping_add(23);
         }
@@ -353,10 +322,7 @@ impl DesktopPlatform for MockPlatform {
         st.show_due_effects();
         let phase = st.animated.then_some(seq);
         let bounds = window.as_ref().map(|w| w.bounds).unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
-        let t = st.twitching_since.elapsed().as_millis() as u64;
-        let lit = st.twitches.iter().filter(|w| t >= w.start_ms && (t - w.start_ms) % w.period_ms.max(1) < w.on_ms);
-        let areas: Vec<(Rect, u8)> =
-            st.effect_area.map(|a| (a, st.effect_luma)).into_iter().chain(st.patch).chain(lit.map(|w| (w.area, 230))).collect();
+        let areas: Vec<(Rect, u8)> = st.effect_area.map(|a| (a, st.effect_luma)).into_iter().chain(st.patch).collect();
         let (jpeg, luma) = encode_frame_jpeg(w, h, st.screen_luma, jpeg_quality, phase, &areas, bounds);
         let dirty = st.gate.feed(luma.clone(), w, h);
 
@@ -412,7 +378,7 @@ impl DesktopPlatform for MockPlatform {
     ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         st.cursor = at;
-        st.clicked(at);
+        st.clicked();
         st.events
             .push(format!("click {:?}x{} {:.0} {:.0}", button, count, at.x, at.y));
         Ok(())
