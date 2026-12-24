@@ -561,6 +561,7 @@ impl AgentRunner {
                         break;
                     }
                     Next::GoOn(told) => {
+                        keyframes.sent_back();
                         history.push(told);
                         cached_frame = fresh;
                         continue;

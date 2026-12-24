@@ -594,6 +594,7 @@ impl RealtimeAgentRunner {
                         break;
                     }
                     Next::GoOn(told) => {
+                        keyframes.sent_back();
                         history.push(told);
                         cached_frame = Some(fresh);
                         continue;

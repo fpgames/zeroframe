@@ -85,6 +85,7 @@ pub fn rebuild_review(run_dir: &Path, at_step: Option<u32>, case: Option<ReplayC
                 keyframes.typed(*s, &load_frame(run_dir, path)?, None);
             }
             TraceEvent::Checkpoint { step: s, label, .. } if *s == step && label == "verify" => break,
+            TraceEvent::Checkpoint { label, .. } if label == "verify" => keyframes.sent_back(),
             TraceEvent::Action { step: s, dsl, ok, error, note, .. } if *s <= step => {
                 let Ok(action) = zeroframe_dsl::parse_line(dsl) else { continue };
                 // As `ActionOutcome::history_line` words it.

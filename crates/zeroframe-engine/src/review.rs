@@ -214,6 +214,8 @@ fn with_checkpoints(mut label: String, names: &[String]) -> String {
 #[derive(Clone, Default)]
 pub struct KeyframeLog {
     frames: Vec<Keyframe>,
+    /// How many of them there were each time a review sent the tester back.
+    sent_back: Vec<usize>,
 }
 
 /// The image sent to the reviewer and what the engine knows about each numbered screenshot in it.
@@ -427,6 +429,12 @@ impl KeyframeLog {
         });
     }
 
+    /// A review did not confirm the run and the tester goes on. What it does over is evidence of its
+    /// own, also on pages that were shown before.
+    pub fn sent_back(&mut self) {
+        self.sent_back.push(self.frames.len());
+    }
+
     pub fn len(&self) -> usize {
         self.frames.len()
     }
@@ -435,18 +443,34 @@ impl KeyframeLog {
         self.frames.is_empty()
     }
 
-    /// Of the first `end` screens, back in time order: the first screen; the tester's checkpoints,
+    /// Of the first `end` screens at most `max - 1`, back in time order. What came after a review last
+    /// sent the tester back is chosen by itself and has more than half of the places; what came
+    /// before keeps the others, for often only the last step had to be done over.
+    fn pick(&self, end: usize, now: (&LumaGrid, Option<&Idle>), max: usize) -> Vec<usize> {
+        let most = max - 1;
+        let Some(&redo) = self.sent_back.iter().rev().find(|&&n| n > 0 && n < end) else {
+            return self.pick_from(0, end, now, most);
+        };
+        let later = self.pick_from(redo, end, now, most - redo.min(most * 2 / 5));
+        let mut keep = self.pick_from(0, redo, now, most - later.len());
+        keep.extend(later);
+        keep
+    }
+
+    /// Of the screens from `from` to `end`, back in time order: the first screen; the tester's checkpoints,
     /// the latest first (what was done over after a review sent it back is what counts now); one of
     /// every distinct screen of the run (a page left and returned to is one screen), those on show
     /// longest first, then the latest; latest first, the first state of a screen that changed state
-    /// notably while on show, what was typed on it, and how any other stage ended or began when that
+    /// notably while on show, what was typed on it, and any other screen that
     /// differs notably from all of those and from `now` (the same page with other content, as on a
-    /// revisit); then how each stage ended and began and other screens spread over the run. One that
+    /// revisit, or a dialog on it); then how each stage ended and began and other screens spread over the run. One that
     /// hardly differs from a screenshot already kept comes after all others.
-    /// `MAX_REVIEW_FRAMES - 1` of them, or up to `max - 1` when what is needed takes more.
-    fn pick(&self, end: usize, now: (&LumaGrid, Option<&Idle>), max: usize) -> Vec<usize> {
-        if end < MAX_REVIEW_FRAMES {
-            return (0..end).collect();
+    /// `most` of them if that many are needed, else fewer.
+    fn pick_from(&self, from: usize, end: usize, now: (&LumaGrid, Option<&Idle>), most: usize) -> Vec<usize> {
+        // Where the screenshots are spread over several images there is room for more to begin with.
+        let least = if most >= MAX_REVIEW_FRAMES_WIDE { MAX_REVIEW_FRAMES_WIDE - 1 } else { MAX_REVIEW_FRAMES - 1 }.min(most);
+        if end - from <= least {
+            return (from..end).collect();
         }
         let differs = |a: usize, b: usize| {
             let (a, b) = (&self.frames[a], &self.frames[b]);
@@ -454,8 +478,8 @@ impl KeyframeLog {
         };
         let other_screen = |a: usize, b: usize| differs(a, b) >= NEW_STAGE_SHARE;
         let mut stages: Vec<(usize, usize)> = Vec::new();
-        let mut start = 0;
-        for i in 1..end {
+        let mut start = from;
+        for i in from + 1..end {
             if other_screen(start, i) {
                 stages.push((start, i - 1));
                 start = i;
@@ -490,24 +514,23 @@ impl KeyframeLog {
             .map(|s| s.0)
             .collect();
         let mut needed: Vec<usize> = Vec::new();
-        for i in std::iter::once(0).chain(one_each.iter().copied()).chain(states.iter().copied()) {
+        for i in std::iter::once(from).chain(one_each.iter().copied()).chain(states.iter().copied()) {
             if !needed.contains(&i) {
                 needed.push(i);
             }
         }
         let one_per_screen = needed.len();
-        // Content none of those show: a stage's end or start unlike every screenshot kept so far.
+        // Content none of those show: a stage's end or start, then any other screen, unlike every
+        // screenshot kept so far.
         let unlike_now = |i: usize| {
             let f = &self.frames[i];
             share(changed_cells(now.0, now.1, &f.luma, f.mask.as_ref()), &f.luma) >= NEW_STATE_SHARE
         };
         let mut unseen: Vec<usize> = Vec::new();
-        for &(a, b) in &stages {
-            for i in [b, a] {
-                if !needed.contains(&i) && unlike_now(i) && needed.iter().all(|&k| differs(k, i) >= NEW_STATE_SHARE) {
-                    needed.push(i);
-                    unseen.push(i);
-                }
+        for i in stages.iter().flat_map(|&(a, b)| [b, a]).chain(from..end) {
+            if !needed.contains(&i) && unlike_now(i) && needed.iter().all(|&k| differs(k, i) >= NEW_STATE_SHARE) {
+                needed.push(i);
+                unseen.push(i);
             }
         }
         // What was typed last on each screen, however little of the picture it changed.
@@ -523,15 +546,15 @@ impl KeyframeLog {
         };
         // Checkpoints that show something of their own.
         let mut marked: Vec<usize> = Vec::new();
-        for i in (1..end).rev().filter(|&i| !self.frames[i].checkpoints.is_empty()) {
-            if !near(&[0], i) && !near(&marked, i) {
+        for i in (from + 1..end).rev().filter(|&i| !self.frames[i].checkpoints.is_empty()) {
+            if !near(&[from], i) && !near(&marked, i) {
                 marked.push(i);
             }
         }
         let wanted = needed.len() + marked.iter().filter(|i| !needed.contains(i)).count();
-        let room = wanted.clamp(MAX_REVIEW_FRAMES - 1, max - 1);
-        if end <= room {
-            return (0..end).collect();
+        let room = wanted.clamp(least, most);
+        if end - from <= room {
+            return (from..end).collect();
         }
         // Beyond one per screen, other states and contents of a screen, latest first: the run's
         // early screens (login, start, lobby) already have theirs, and what the case is about
@@ -539,15 +562,15 @@ impl KeyframeLog {
         let mut extras: Vec<usize> = needed.iter().skip(one_per_screen).copied().chain(unseen).collect();
         extras.sort_unstable_by(|a, b| b.cmp(a));
         extras.dedup();
-        let checkpoints: Vec<usize> = (0..end).filter(|&i| !self.frames[i].checkpoints.is_empty()).collect();
-        let all: Vec<usize> = (0..end).collect();
+        let checkpoints: Vec<usize> = (from..end).filter(|&i| !self.frames[i].checkpoints.is_empty()).collect();
+        let all: Vec<usize> = (from..end).collect();
         // The other screens keep a place too, however many checkpoints there are.
         marked.truncate(room * 3 / 5);
-        let order: Vec<usize> = std::iter::once(0)
+        let order: Vec<usize> = std::iter::once(from)
             .chain(marked)
             .chain(one_each)
             .chain(extras)
-            .chain(spread(&lasts, room - 1))
+            .chain(spread(&lasts, room.saturating_sub(1)))
             .chain(firsts)
             .chain(spread(&checkpoints, room))
             .chain(spread(&all, room))
@@ -1061,6 +1084,29 @@ mod tests {
         let quick = log.review_image(&menu(40), None);
         assert!(quick.len() <= MAX_REVIEW_FRAMES_WIDE);
         assert!(moments.iter().all(|m| quick.details.iter().any(|d| d.contains(m))), "{:?}", quick.details);
+    }
+
+    #[test]
+    fn what_is_done_over_is_shown_even_on_pages_seen_before() {
+        let dialog = |shade| frame_with_band(shade, 0.15);
+        let mut log = KeyframeLog::default();
+        // First attempt: the page, the dialog on it, other pages.
+        for (step, f) in [frame(20), dialog(20), frame(20), frame(90), frame(160), frame(20)].iter().enumerate() {
+            log.observed(step as u32 + 1, f, None);
+        }
+        (7..16).for_each(|step| log.observed(step, &frame(if step % 2 == 0 { 20 } else { 90 }), None));
+        log.sent_back();
+        // Done over: the same pages and the same dialog, which covers little of the picture.
+        for (step, f) in [frame(160), frame(20), dialog(20), frame(20), frame(90)].iter().enumerate() {
+            log.observed(step as u32 + 16, f, None);
+        }
+        for mode in [ReviewMode::Standard, ReviewMode::Describe] {
+            let img = log.review_image_up_to(&frame(20), None, mode.max_shots());
+            assert!(img.len() <= mode.max_shots(), "{:?}", img.labels);
+            for shown in ["step 1", "step 2", "step 16", "step 18"] {
+                assert!(img.labels.iter().any(|l| l == shown), "{shown} is missing: {:?}", img.labels);
+            }
+        }
     }
 
     #[test]

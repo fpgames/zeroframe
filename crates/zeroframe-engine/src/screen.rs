@@ -35,6 +35,8 @@ struct WatchState {
     /// Whether the inputs since the last observation changed the screen, judged over the frames
     /// captured since.
     reaction: Option<Reaction>,
+    /// The inputs before the last observation had changed the screen by then.
+    had_shown: bool,
 }
 
 struct Reaction {
@@ -43,6 +45,9 @@ struct Reaction {
     frames: u32,
     seen: bool,
 }
+
+/// How long to look for a further change once the latest input has already shown what it does.
+pub const FURTHER_CHANGE_MS: u64 = 2000;
 
 /// Fewest changed cells (outside animation) that count as the window reacting.
 pub const MIN_REACTION_CELLS: usize = 32;
@@ -85,7 +90,7 @@ impl WatchState {
         self.latest = Some(frame.clone());
         self.seen_since_input = true;
         self.before_input = None;
-        self.reaction = None;
+        self.had_shown = self.reaction.take().is_some_and(|r| r.seen);
     }
 }
 
@@ -187,6 +192,11 @@ impl ScreenWatch {
         self.with(|s| s.before_input.clone())
     }
 
+    /// Nothing was sent since the last observation, and what was sent before it has already shown.
+    pub fn has_already_shown(&self) -> bool {
+        self.with(|s| s.reaction.is_none() && s.had_shown)
+    }
+
     /// A change was seen: further waits look for a change from this frame on.
     pub fn rebase(&self, frame: &LumaGrid) {
         self.with(|s| {
@@ -226,12 +236,14 @@ impl ScreenWatch {
     /// fewer than two such frames, `frame` is compared directly.
     pub fn reacted(&self, frame: &LumaGrid) -> Option<bool> {
         self.with(|s| {
-            let r = s.reaction.as_ref()?;
+            let ambient = s.ambient().cloned();
+            let r = s.reaction.as_mut()?;
             if r.seen {
                 return Some(true);
             }
             let changed =
-                r.frames < 2 && changed_beyond_animation(&r.reference, frame, s.ambient(), MIN_REACTION_CELLS);
+                r.frames < 2 && changed_beyond_animation(&r.reference, frame, ambient.as_ref(), MIN_REACTION_CELLS);
+            r.seen |= changed;
             (changed || !r.detector.is_blind()).then_some(changed)
         })
     }

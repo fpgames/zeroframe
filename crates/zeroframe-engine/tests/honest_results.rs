@@ -1352,3 +1352,17 @@ async fn on_a_screen_that_moves_all_over_no_reaction_is_neither_claimed_nor_deni
     assert!(prompts[1].contains("cannot be measured"), "{}", prompts[1]);
     assert!(prompts[1].contains("cannot tell whether the screen changed"), "{}", prompts[1]);
 }
+
+#[tokio::test]
+async fn a_wait_for_what_has_already_come_is_short_and_says_so() {
+    let provider = Scripted::new(vec!["click 500 500\n", "wait_change 8000\n", "wait_change 300\n", "fail \"end\"\n"], vec![]);
+    let started = Instant::now();
+    let _ = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(opts("open the list"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(7), "{:?}", started.elapsed());
+    let third = &provider.agent_prompts()[2];
+    assert!(third.contains("Your input before had already changed the screen"), "{third}");
+    assert!(!third.contains("TIMED OUT"), "{third}");
+}
