@@ -107,6 +107,7 @@ const JUDGING: &str = r#"- Judge what a check is meant to establish, as a sensib
 - The inputs tell what was sent, the screenshots what came of it: together they are the evidence. pass only when they show everything the check asks for.
 - For something that changes, cite a screenshot before it and one after it that visibly differ, in that order.
 - A slip the tester put right later in the run does not count against a check. What the app did wrong does, even if it went right another time.
+- How things end is judged by the last screenshot: a result reached during the run and undone since does not hold.
 - Tell a screenshot by what is on it, not by the step it was taken at.
 - What is asked for only under a condition holds when that condition never came up.
 - fail only when the evidence goes against what is meant. When it cannot show it, or is too small to read, answer unsure."#;

@@ -49,7 +49,7 @@ impl Next {
 #[derive(Debug, Default)]
 pub struct Refused {
     count: u32,
-    /// The checks left open by the last review, if nothing was wrong with the app or the test.
+    /// The checks left open by the last review, if nothing was found wrong with the app or the test.
     open: Option<Vec<usize>>,
     /// A failure was reported although the reviewer found every check met.
     disputed: bool,
@@ -76,8 +76,9 @@ impl Refused {
             .join("; ");
         let open = (!failed && slip.is_none()).then_some(unmet);
         let settled = match claim {
-            // Asked twice, and the screenshots show no more than before.
-            Claim::Done(_) => open.is_some() && self.open == open,
+            // Screenshots cannot tell, or show no more than the time before. Trying on could only
+            // spoil what was done.
+            Claim::Done(_) => open.is_some() && (matches!(cause, Some(Cause::Unclear(_))) || self.open == open),
             Claim::Fail(_) if all_met => std::mem::replace(&mut self.disputed, true),
             Claim::Fail(_) => slip.is_none(),
         };
@@ -101,7 +102,8 @@ impl Refused {
             return Next::Stop { summary, inconclusive: !failed || slip.is_some() };
         }
 
-        const REDO: &str = "Put it right, or do the affected steps again from their start.";
+        // A model tends to add the missing piece to the wrong one.
+        const REDO: &str = "Adding to a wrong input does not put it right: bring the app back to how it was before the first step that went wrong (clear what was entered, close what was opened), check on the screenshot that it is, then do that step and every step after it again, completely.";
         Next::GoOn(match (claim, slip) {
             (Claim::Done(said), Some(why)) => {
                 format!("done \"{said}\" -> REJECTED by the reviewer: {list}. What went wrong in the test: {why}. {REDO}")
@@ -198,6 +200,10 @@ mod tests {
         let mut refused = Refused::default();
         assert!(matches!(refused.weigh(&done(), &checks(&["pass", "unsure"]), None, false), Next::GoOn(_)));
         assert_eq!(stops(&refused.weigh(&done(), &checks(&["pass", "unsure"]), None, false)), Some(true));
+        // The reviewer says outright that it cannot be told.
+        let unclear = Some(Cause::Unclear("the system's language".into()));
+        let end = Refused::default().weigh(&done(), &checks(&["pass", "unsure"]), unclear.as_ref(), false);
+        assert_eq!(stops(&end), Some(true), "{end:?}");
         // Another check left open, or a step left out, is something new to work on.
         let mut refused = Refused::default();
         refused.weigh(&done(), &checks(&["pass", "unsure"]), None, false);

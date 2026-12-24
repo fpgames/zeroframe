@@ -17,6 +17,10 @@
 //! something plainly new was drawn right around it. A target clicked again in the same reply is not
 //! compared: its own reaction would look like a change.
 //!
+//! A button often looks different while the pointer is on it, as in the screenshot after it was
+//! clicked. Once the pointer has moved on, such a target counts as unchanged when it looks again as
+//! it did before that click.
+//!
 //! After a click held back for a new window size, the guard waits until the window has drawn itself
 //! at that size, so the agent does not plan on the old picture.
 //!
@@ -79,6 +83,8 @@ pub struct PlannedClick {
     decided_ms: u64,
     /// For the agent when held back; for the trace otherwise.
     reason: Option<String>,
+    /// The screen right before the click.
+    look: Option<LumaGrid>,
     /// The window moved since the screenshot: send with its current position.
     pub mapping: Option<CaptureMapping>,
 }
@@ -107,6 +113,11 @@ pub struct ClickGuard {
     clicked: Vec<(f64, f64)>,
     /// When this reply's latest input was sent.
     last_input: Option<Instant>,
+    /// Where the run's last click left the pointer, now and in the screenshot this reply is planned on.
+    pointer: Option<(f64, f64)>,
+    pointer_seen: Option<(f64, f64)>,
+    /// The screen before each target was clicked, with the pointer elsewhere.
+    looks: Vec<((f64, f64), LumaGrid)>,
     /// Clicks held back because their target's area had changed: where, and in which reply.
     stale: Vec<((f64, f64), u32)>,
 }
@@ -178,7 +189,17 @@ fn moved(a: &CaptureMapping, b: &CaptureMapping) -> bool {
 
 impl ClickGuard {
     pub fn new(guard: Option<bool>) -> Self {
-        Self { guard, next_id: 1, reply: 0, clicked: Vec::new(), last_input: None, stale: Vec::new() }
+        Self {
+            guard,
+            next_id: 1,
+            reply: 0,
+            clicked: Vec::new(),
+            last_input: None,
+            pointer: None,
+            pointer_seen: None,
+            looks: Vec::new(),
+            stale: Vec::new(),
+        }
     }
 
     /// Whether the next click is held back if its target changed. The agent has not seen what the
@@ -190,6 +211,7 @@ impl ClickGuard {
     /// The agent is shown a new screen for its next reply.
     pub fn observed(&mut self) {
         self.reply += 1;
+        self.pointer_seen = self.pointer;
         self.clicked.clear();
         self.last_input = None;
     }
@@ -231,6 +253,7 @@ impl ClickGuard {
             target_change: None,
             decided_ms,
             reason: None,
+            look: None,
             mapping: None,
         };
         self.next_id += 1;
@@ -257,11 +280,21 @@ impl ClickGuard {
         let layer = |now: &CapturedFrame, mask: &MotionMask| {
             if follows { layer_over(&observed.luma, &now.luma, at, mask) } else { None }
         };
+        // The pointer was on the target in the screenshot: how the target looked without it.
+        let without_pointer = self
+            .pointer_seen
+            .filter(|&p| near(p, at))
+            .and_then(|_| self.looks.iter().find(|(p, _)| near(*p, at)))
+            .map(|(_, look)| look);
+        let differs = |from: &LumaGrid, now: &CapturedFrame, mask: &MotionMask| {
+            area_change(from, &now.luma, at, AREA_RADIUS, mask, CHANGE_DELTA) >= TARGET_CHANGED_SHARE
+                || (follows && layer_over(from, &now.luma, at, mask).is_some())
+        };
         let changed = |now: &CapturedFrame, mask: &MotionMask| {
             !same_window(&observed.mapping, &now.mapping)
                 || (!again
-                    && (area_change(&observed.luma, &now.luma, at, AREA_RADIUS, mask, CHANGE_DELTA) >= TARGET_CHANGED_SHARE
-                        || layer(now, mask).is_some()))
+                    && differs(&observed.luma, now, mask)
+                    && without_pointer.is_none_or(|look| differs(look, now, mask)))
         };
         if guard
             && !again
@@ -307,6 +340,7 @@ impl ClickGuard {
             }
         }
         planned.preclick = Some((now.seq, now.timestamp_ms));
+        planned.look = Some(now.luma.clone());
 
         // Why the click is held back, and whether that is for a new window size or scale.
         let mut hold: Option<(String, bool)> = None;
@@ -337,7 +371,11 @@ impl ClickGuard {
         } else {
             let change = area_change(&observed.luma, &now.luma, at, AREA_RADIUS, &mask, CHANGE_DELTA);
             planned.target_change = Some(change);
-            if changed(&now, &mask) && changed_again {
+            if !changed(&now, &mask) {
+                if change >= TARGET_CHANGED_SHARE && !again {
+                    planned.reason = Some("the target looks as it did before the pointer was on it: sent".into());
+                }
+            } else if changed_again {
                 planned.reason = Some(format!(
                     "the area around the target changed again ({:.0}%) after a fresh look: it changes by itself; sent",
                     change * 100.0
@@ -348,7 +386,7 @@ impl ClickGuard {
                     near * 100.0
                 );
                 hold = Some((why, false));
-            } else if changed(&now, &mask) {
+            } else {
                 let why = format!(
                     "the area around the target changed since the screenshot ({:.0}% of it differs): the target may have moved, changed or been covered",
                     change * 100.0
@@ -401,6 +439,13 @@ impl ClickGuard {
             return;
         }
         self.clicked.push(planned.at);
+        if !self.pointer.is_some_and(|p| near(p, planned.at))
+            && let Some(look) = planned.look.take()
+        {
+            self.looks.retain(|(p, _)| !near(*p, planned.at));
+            self.looks.push((planned.at, look));
+        }
+        self.pointer = Some(planned.at);
         record_click(&planned, true, Some(unix_ms()), guard, trace);
     }
 }

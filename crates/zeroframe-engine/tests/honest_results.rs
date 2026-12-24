@@ -1216,6 +1216,40 @@ async fn unless_told_otherwise_only_a_click_after_an_unseen_input_is_held_back()
 }
 
 #[tokio::test]
+async fn a_button_that_is_no_longer_lit_by_the_pointer_is_not_held_back() {
+    // `=` is lit in the screenshot taken after it was pressed. The next reply presses another key
+    // first, so the light is gone when `=` follows.
+    let equals = Rect::new(560.0, 600.0, 160.0, 80.0);
+    let script = vec!["click 500 890\n", "click 200 500\nclick 500 890\n", "fail \"end\"\n"];
+    for (covered, sent) in [(false, vec![true, true, true]), (true, vec![true, true, false])] {
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_effect_area(Some(Rect::new(100.0, 40.0, 200.0, 60.0)));
+        mock.set_button(equals, 90, 160);
+        let m = mock.clone();
+        let provider = Scripted::thinking(
+            script.clone(),
+            0,
+            Some(Box::new(move |turn| {
+                if covered && turn == 1 {
+                    // Something else lies there now: neither look fits.
+                    m.set_patch(Some((equals, 230)));
+                }
+            })),
+        );
+        let dir = std::env::temp_dir().join(format!("zf-hover-{}", uuid::Uuid::new_v4()));
+        AgentRunner::new(mock, provider)
+            .run(RunOptions { trace_dir: Some(dir.clone()), ..opts("add up") }, Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap();
+        let clicks = click_events(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(were_sent(&clicks), sent, "covered {covered}: {clicks:#?}");
+        // Compared with the screenshot alone it had changed altogether.
+        assert!(clicks[2]["target_change"].as_f64().unwrap() > 0.9, "{clicks:#?}");
+    }
+}
+
+#[tokio::test]
 async fn every_picture_the_reviewer_was_shown_is_kept() {
     let dir = std::env::temp_dir().join(format!("zf-pages-{}", uuid::Uuid::new_v4()));
     let provider = Scripted::new(
