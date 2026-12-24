@@ -20,8 +20,9 @@ use crate::executor::{
 use crate::prompt::{build_system_prompt, build_user_prompt};
 use crate::click_guard::{ClickCheck, ClickGuard};
 use crate::review::{CheckItem, KeyframeLog, ReviewMode, checklist, input_log_line, review_log};
+use crate::typed::TypedText;
 use crate::reviewer::{ReviewInput, review};
-use crate::screen::ScreenWatch;
+use crate::screen::{Reacted, ScreenWatch};
 
 /// After this many `done` claims the reviewer could not confirm, the run fails.
 const MAX_REJECTED_DONE: u32 = 3;
@@ -92,7 +93,7 @@ struct RunFacts {
     inputs: u32,
     failed_inputs: u32,
     wait_timeouts: u32,
-    last_reacted: Option<bool>,
+    last_reacted: Option<Reacted>,
 }
 
 impl RunFacts {
@@ -112,11 +113,18 @@ impl RunFacts {
 pub struct AgentRunner {
     platform: Arc<dyn DesktopPlatform>,
     provider: Arc<dyn VisionProvider>,
+    reviewer: Arc<dyn VisionProvider>,
 }
 
 impl AgentRunner {
     pub fn new(platform: Arc<dyn DesktopPlatform>, provider: Arc<dyn VisionProvider>) -> Self {
-        Self { platform, provider }
+        Self { platform, reviewer: provider.clone(), provider }
+    }
+
+    /// Have another model than the tester decide whether a run passed.
+    pub fn with_reviewer(mut self, reviewer: Arc<dyn VisionProvider>) -> Self {
+        self.reviewer = reviewer;
+        self
     }
 
     /// Execute an autonomous black-box test / desktop task with streaming action execution,
@@ -137,6 +145,7 @@ impl AgentRunner {
                 timestamp: TestTraceRecorder::now_iso(),
                 target: format!("{:?}", opts.target),
                 task: opts.task.clone(),
+                coords: Some(self.provider.coord_space()),
             });
         }
 
@@ -163,6 +172,7 @@ impl AgentRunner {
         let mut last_step = 0u32;
         let mut prev_step_inputs = 0u32;
         let mut keyframes = KeyframeLog::default();
+        let mut typed_text = TypedText::default();
         let mut screen_reactions = 0u32;
         let mut clicks = ClickGuard::new(opts.click_guard);
 
@@ -214,13 +224,10 @@ impl AgentRunner {
             }
 
             // Did the previous step's input do anything visible, beyond the screen's own animation?
-            let reacted = if prev_step_inputs > 0 {
-                watch.reacted(&frame.luma)
-            } else {
-                None
-            };
-            if reacted.is_some() {
-                facts.last_reacted = reacted;
+            let shown = if prev_step_inputs > 0 { watch.shown(&frame.luma) } else { None };
+            let reacted = shown.map(|s| s == Reacted::Yes);
+            if shown.is_some() {
+                facts.last_reacted = shown;
             }
             clicks.observed();
             // From here until the next input, frames teach what the screen does by itself.
@@ -285,13 +292,14 @@ impl AgentRunner {
                 watch: watch.clone(),
             };
 
-            let user_prompt = build_user_prompt(&opts.task, step, &frame, coord_space, reacted, &history);
+            let user_prompt = build_user_prompt(&opts.task, step, &frame, coord_space, shown, &history);
             let req = VisionRequest {
                 system: system.clone(),
                 user: user_prompt.clone(),
-                jpeg: Some(frame.jpeg.clone()),
+                images: vec![frame.jpeg.clone()],
                 max_tokens: 400,
                 temperature: 0.1,
+                thorough: false,
             };
 
             let req_started = Instant::now();
@@ -418,6 +426,9 @@ impl AgentRunner {
                     }
                     step_actions += 1;
                     total_actions += 1;
+                    typed_text
+                        .before_action(&self.platform, &ctx, &action, step, &stop, &mut keyframes, trace.as_mut())
+                        .await;
                     let mut outcome = execute_action(
                         &self.platform,
                         moved_ctx.as_ref().unwrap_or(&ctx),
@@ -432,6 +443,7 @@ impl AgentRunner {
                         clicks.sent(planned, &outcome, trace.as_mut());
                     }
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
+                    typed_text.after_action(&action, &outcome);
                     if action.is_input() {
                         step_inputs += 1;
                         if step_inputs == 1 {
@@ -650,10 +662,7 @@ impl AgentRunner {
             facts.inputs, facts.failed_inputs
         )];
         if let Some(r) = facts.last_reacted {
-            measured.push(format!(
-                "Screen reacted to the latest inputs: {}",
-                if r { "yes" } else { "no" }
-            ));
+            measured.push(format!("Screen reacted to the latest inputs: {}", r.words()));
         }
         if facts.wait_timeouts > 0 {
             measured.push(format!("wait_change/wait_stable timeouts: {}", facts.wait_timeouts));
@@ -665,13 +674,15 @@ impl AgentRunner {
 
         let task = opts.review_task.as_deref().unwrap_or(&opts.task);
         let outcome = review(
-            self.provider.as_ref(),
+            self.reviewer.as_ref(),
             &ReviewInput {
                 task,
                 checks,
                 shots: &shots,
                 inputs,
                 facts: &measured,
+                // The inputs are the tester's, so are their positions.
+                coords: self.provider.coord_space(),
                 mode: opts.review_mode,
             },
             token_usage,

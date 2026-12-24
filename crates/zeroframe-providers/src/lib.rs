@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod cli_bridge;
+mod codex_server;
 pub mod config;
 pub mod http;
 
@@ -48,9 +49,12 @@ pub type TextStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
 pub struct VisionRequest {
     pub system: String,
     pub user: String,
-    pub jpeg: Option<Vec<u8>>,
+    /// JPEGs, in the order the prompt speaks of them.
+    pub images: Vec<Vec<u8>>,
     pub max_tokens: u32,
     pub temperature: f32,
+    /// Accuracy matters more than speed (a review): a provider that can think longer should.
+    pub thorough: bool,
 }
 
 #[async_trait]
@@ -130,7 +134,7 @@ mod retry_tests {
     }
 
     fn req() -> VisionRequest {
-        VisionRequest { system: String::new(), user: String::new(), jpeg: None, max_tokens: 1, temperature: 0.0 }
+        VisionRequest { system: String::new(), user: String::new(), images: Vec::new(), max_tokens: 1, temperature: 0.0, thorough: false }
     }
 
     #[tokio::test]

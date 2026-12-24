@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use zeroframe_core::{CaptureMapping, CapturedFrame, LumaGrid, Rect, TraceEvent, load_trace_events};
+use zeroframe_core::{CaptureMapping, CapturedFrame, CoordSpace, LumaGrid, Rect, TraceEvent, load_trace_events};
 
 use crate::review::{CheckItem, CheckKind, KeyframeLog, ReviewImage, checklist, input_log_text, review_log};
 use crate::suite::SuiteCaseSpec;
@@ -23,6 +23,8 @@ pub struct ReplayedReview {
     pub shots: ReviewImage,
     pub inputs: Vec<String>,
     pub facts: Vec<String>,
+    /// The unit of the positions in `inputs`. Runs saved without it are taken to use thousandths.
+    pub coords: CoordSpace,
 }
 
 /// The case a run belongs to, when known: its checks then come from the case, not the trace.
@@ -58,13 +60,17 @@ pub fn rebuild_review(run_dir: &Path, at_step: Option<u32>, case: Option<ReplayC
     let mut keyframes = KeyframeLog::default();
     let mut now: Option<CapturedFrame> = None;
     let mut task = String::new();
+    let mut coords = CoordSpace::default();
     let mut inputs: Vec<String> = Vec::new();
     let (mut sent, mut failed) = (0u32, 0u32);
     let mut anomalies: Vec<String> = Vec::new();
     let mut recorded_checks: Vec<String> = Vec::new();
     for event in &events {
         match event {
-            TraceEvent::SessionStart { task: t, .. } => task = t.clone(),
+            TraceEvent::SessionStart { task: t, coords: c, .. } => {
+                task = t.clone();
+                coords = c.unwrap_or_default();
+            }
             TraceEvent::Observe { step: s, screenshot_path: Some(path), .. } if *s <= step => {
                 let frame = load_frame(run_dir, path)?;
                 keyframes.observed(*s, &frame, None);
@@ -74,6 +80,9 @@ pub fn rebuild_review(run_dir: &Path, at_step: Option<u32>, case: Option<ReplayC
                 let frame = load_frame(run_dir, path)?;
                 keyframes.checkpoint(*s, label, &frame, None);
                 now = Some(frame);
+            }
+            TraceEvent::Typed { step: s, screenshot_path: Some(path) } if *s <= step => {
+                keyframes.typed(*s, &load_frame(run_dir, path)?, None);
             }
             TraceEvent::Checkpoint { step: s, label, .. } if *s == step && label == "verify" => break,
             TraceEvent::Action { step: s, dsl, ok, error, note, .. } if *s <= step => {
@@ -127,7 +136,7 @@ pub fn rebuild_review(run_dir: &Path, at_step: Option<u32>, case: Option<ReplayC
         facts.push(format!("Anomaly: {a}"));
     }
     let inputs = review_log(&inputs);
-    Ok(ReplayedReview { step, task, checks, shots, inputs, facts })
+    Ok(ReplayedReview { step, task, checks, shots, inputs, facts, coords })
 }
 
 /// `[precondition] x`, `[step 2/3] x` or `x` (an expected outcome), as written by

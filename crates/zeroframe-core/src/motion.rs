@@ -241,6 +241,11 @@ impl AmbientModel {
         self.mask.as_ref().map(|m| m.to_regions(REGION_BLOCK, 2))
     }
 
+    /// Frame pairs seen.
+    pub fn pairs(&self) -> u32 {
+        self.pairs
+    }
+
     pub fn motion_level(&self) -> f32 {
         self.motion_level
     }

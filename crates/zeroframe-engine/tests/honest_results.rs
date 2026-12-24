@@ -68,7 +68,7 @@ impl Scripted {
 }
 
 fn is_review(r: &VisionRequest) -> bool {
-    r.system.contains("strict QA reviewer")
+    r.system.contains("experienced QA reviewer")
 }
 
 #[async_trait]
@@ -401,8 +401,9 @@ async fn the_reviewer_sees_the_runs_screens_in_time_order() {
     for words in ["shop_open", "shop opened and closed", "checkpoint", "claim"] {
         assert!(!review.user.contains(words), "the tester's words `{words}` reached the reviewer: {}", review.user);
     }
-    let sheet = image::load_from_memory(review.jpeg.as_deref().unwrap()).unwrap();
-    assert!(sheet.width() > 1280 && sheet.width() <= 1568, "a contact sheet, not one frame: {}", sheet.width());
+    let sheet = image::load_from_memory(&review.images[0]).unwrap();
+    // Three screenshots, as large as they fit.
+    assert!(sheet.height() > sheet.width() && sheet.height() <= 1568, "{}x{}", sheet.width(), sheet.height());
 }
 
 #[tokio::test]
@@ -590,9 +591,9 @@ async fn a_closer_look_must_confirm_every_pass() {
         vec!["click 500 500\n", "done \"shop open\"\n", "done \"shop open\"\n"],
         vec![
             "#1: lobby\n#2: shop dialog\npass 1 #2 \"shop dialog\"\n",
-            "#2: settings page with a volume slider\nreject \"it is the settings page, not the shop\"\n",
+            "#2: settings page with a volume slider\nfail #2 \"the settings page, not the shop\"\n",
             "#1: lobby\n#2: shop dialog\npass 1 #2 \"shop dialog with items\"\n",
-            "#2: shop dialog listing items and prices\nconfirm\n",
+            "#2: shop dialog listing items and prices\npass #2 \"the shop items\"\n",
         ],
     );
     let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
@@ -612,12 +613,13 @@ async fn a_closer_look_must_confirm_every_pass() {
     let requests = provider.requests.lock().unwrap().clone();
     let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
     assert!(reviews[0].system.contains("First, before judging anything, write one line per screenshot"));
-    assert!(reviews[1].system.contains("closer look"));
-    assert!(reviews[1].user.contains("The first review passed it. Evidence named: \"shop dialog\""), "{}", reviews[1].user);
+    // Judged again from scratch: the first review's words are not passed on.
+    assert!(reviews[1].user.contains("Check: [expected] The shop is open"), "{}", reviews[1].user);
+    assert!(!reviews[1].user.contains("shop dialog"), "{}", reviews[1].user);
     assert!(reviews[1].user.contains("#2 now"), "{}", reviews[1].user);
     // The rejected closer look sent the tester back to work with the reason.
     let retry = provider.agent_prompts().last().cloned().unwrap();
-    assert!(retry.contains("did not confirm it: it is the settings page"), "{retry}");
+    assert!(retry.contains("did not confirm it: the settings page"), "{retry}");
     // Every review's prompts and replies are kept next to the trace.
     let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
     let transcripts: Vec<String> = std::fs::read_dir(&run_dir)
@@ -627,7 +629,7 @@ async fn a_closer_look_must_confirm_every_pass() {
         .map(|e| std::fs::read_to_string(e.path()).unwrap())
         .collect();
     assert_eq!(transcripts.len(), 2);
-    assert!(transcripts.iter().any(|t| t.contains("== closer look: The shop is open (#2) ==") && t.contains("reject")));
+    assert!(transcripts.iter().any(|t| t.contains("== closer look: The shop is open (#1, #2) ==") && t.contains("fail #2")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -636,16 +638,16 @@ async fn a_closer_look_turns_a_misread_failure_into_unsure() {
     let provider = Scripted::new(
         vec!["click 500 500\n", "done \"room open\"\n", "done \"room open\"\n"],
         vec![
-            "#1: lobby\n#2: room\nfail 1 #2 \"a login button on the 2P seat\"\n",
-            "#2: room, 1P seated, a yellow play-with-bot button on the 2P seat\nreject \"it is the play-with-bot button, there is no login button\"\n",
-            "#1: lobby\n#2: room\npass 1 #2 \"room with 1P seated\"\n",
-            "#2: room, 1P seated\nconfirm\n",
+            "#1: lobby\n#2: room\nfail 1 #2 \"a login page\"\n",
+            "#2: room with a player seated\npass #2 \"the room with a player seated\"\n",
+            "#1: lobby\n#2: room\npass 1 #2 \"room with a player seated\"\n",
+            "#2: room with a player seated\npass #2 \"the room with a player seated\"\n",
         ],
     );
     let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
         .run(
             RunOptions {
-                expectations: vec!["The room is open with 1P seated".into()],
+                expectations: vec!["The room is open with a player seated".into()],
                 review_mode: zeroframe_engine::ReviewMode::CloseLook,
                 ..opts("open a room")
             },
@@ -657,10 +659,10 @@ async fn a_closer_look_turns_a_misread_failure_into_unsure() {
     assert_eq!(provider.reviews(), 4);
     let requests = provider.requests.lock().unwrap().clone();
     let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
-    assert!(reviews[1].user.contains("The first review failed it."), "{}", reviews[1].user);
+    assert!(!reviews[1].user.contains("login page"), "{}", reviews[1].user);
     // The tester is told the failure was not confirmed, not that the run failed.
     let retry = provider.agent_prompts().last().cloned().unwrap();
-    assert!(retry.contains("did not confirm the failure: it is the play-with-bot button"), "{retry}");
+    assert!(retry.contains("did not confirm the failure: it found the check met"), "{retry}");
 }
 
 #[tokio::test]
@@ -702,7 +704,7 @@ async fn a_saved_run_can_be_reviewed_again_offline() {
     assert_eq!(rebuilt.inputs.len(), 2);
 
     // Reviewed again, here with a closer look.
-    let again = Scripted::new(vec![], vec!["#1: lobby\n#2: shop\n#3: lobby\npass 1 #2,#3 \"shop, then lobby\"\n", "#2: shop\n#3: lobby\nconfirm\n"]);
+    let again = Scripted::new(vec![], vec!["#1: lobby\n#2: shop\n#3: lobby\npass 1 #2,#3 \"shop, then lobby\"\n", "#2: shop\n#3: lobby\npass #2 \"shop\"\npass #3 \"lobby\"\n"]);
     let mut usage = zeroframe_core::TokenUsage::default();
     let out = zeroframe_engine::review(
         again.as_ref(),
@@ -712,6 +714,7 @@ async fn a_saved_run_can_be_reviewed_again_offline() {
             shots: &rebuilt.shots,
             inputs: &rebuilt.inputs,
             facts: &rebuilt.facts,
+            coords: rebuilt.coords,
             mode: zeroframe_engine::ReviewMode::CloseLook,
         },
         &mut usage,
@@ -720,6 +723,156 @@ async fn a_saved_run_can_be_reviewed_again_offline() {
     assert!(out.checks[0].passed(), "{:#?}", out.checks);
     assert_eq!(usage.llm_turns, 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run whose one reply fills in the account and leaves the screen: the review it got.
+async fn review_of(agent: Vec<&'static str>, mock: MockPlatform, trace_dir: Option<std::path::PathBuf>) -> VisionRequest {
+    let provider = Scripted::new(agent, vec!["pass 1 #1 \"seen\"\n"]);
+    AgentRunner::new(Arc::new(mock), provider.clone())
+        .run(
+            RunOptions {
+                preconditions: vec!["Logged in with account test02".into()],
+                trace_dir,
+                max_steps: 3,
+                ..opts("log in")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    provider.requests.lock().unwrap().iter().find(|r| is_review(r)).cloned().unwrap()
+}
+
+#[tokio::test]
+async fn typed_text_is_shown_to_the_reviewer_before_the_next_click_leaves_the_screen() {
+    let dir = std::env::temp_dir().join(format!("zf-typed-{}", uuid::Uuid::new_v4()));
+    let agent = vec!["click 500 300\ntype \"test02\"\nclick 500 600\n", "done \"logged in\"\n"];
+    let review = review_of(agent, MockPlatform::new(), Some(dir.clone())).await;
+    assert!(review.user.contains("#1 step 1\n"), "{}", review.user);
+    assert!(review.user.contains("#2 step 1, right after typing: "), "{}", review.user);
+    assert!(review.user.contains("#3 now (same picture since step 2)"), "{}", review.user);
+
+    // The saved run gives an offline review the same screenshots.
+    let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let rebuilt = zeroframe_engine::rebuild_review(&run_dir, None, None).unwrap();
+    assert_eq!(rebuilt.shots.labels, vec!["step 1", "step 1, right after typing", "now (same picture since step 2)"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn typing_gets_no_screenshot_of_its_own_when_it_showed_nothing_or_nothing_followed() {
+    // The next step's screenshot already shows the text.
+    let review = review_of(vec!["type \"test02\"\n", "done \"typed\"\n"], MockPlatform::new(), None).await;
+    assert!(!review.user.contains("after typing"), "{}", review.user);
+    // The window did not react: a screenshot would only show the old text as if it were the new.
+    let frozen = MockPlatform::new();
+    frozen.set_frozen(true);
+    let review = review_of(vec!["type \"test02\"\nclick 500 600\n", "done \"logged in\"\n"], frozen, None).await;
+    assert!(!review.user.contains("after typing"), "{}", review.user);
+}
+
+#[tokio::test]
+async fn an_old_value_cited_as_a_failure_is_not_a_failure_when_the_closer_look_sees_the_new_one() {
+    let provider = Scripted::new(
+        vec!["click 500 300\ntype \"test02\"\nclick 500 600\n", "done \"logged in\"\n", "done \"logged in\"\n"],
+        vec![
+            "#1: login\n#2: login\n#3: lobby\nfail 1 #1 \"the field still says test01\"\npass 2 #3 \"lobby\"\n",
+            "#1: login, test01\n#2: login, account test02\npass #2 \"test02\"\n",
+            "#1: login\n#2: login\n#3: lobby\npass 1 #2 \"account test02\"\npass 2 #3 \"lobby\"\n",
+            "#2: login, account test02\npass #2 \"test02\"\n",
+            "#3: lobby\npass #3 \"the lobby\"\n",
+        ],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                preconditions: vec!["Logged in with account test02".into()],
+                expectations: vec!["The lobby is shown".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                ..opts("log in")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    let requests = provider.requests.lock().unwrap().clone();
+    let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
+    assert_eq!(reviews.len(), 5);
+    assert!(!reviews[1].user.contains("test01"), "{}", reviews[1].user);
+    // Unsure after the first review, never a pass made out of a failure.
+    let retry = &requests.iter().rfind(|r| !is_review(r)).unwrap().user;
+    assert!(retry.contains("did not confirm the failure: it found the check met"), "{retry}");
+}
+
+#[tokio::test]
+async fn what_the_first_review_could_not_tell_stays_unsure() {
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "done \"open\"\n", "fail \"end\"\n"],
+        vec!["#1: lobby\n#2: a list\nunsure 1 #2 \"the entries are too small to count\"\n"],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The list has five entries".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                ..opts("open the list")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed, "{report:#?}");
+    // Nothing a closer look finds could change it, so none is asked for.
+    assert_eq!(provider.reviews(), 1);
+    let told = provider.agent_prompts().last().cloned().unwrap();
+    assert!(told.contains("unsure: the entries are too small to count"), "{told}");
+    // The reviewer knows what the positions of the inputs are.
+    let requests = provider.requests.lock().unwrap().clone();
+    let first = requests.iter().find(|r| is_review(r)).unwrap();
+    assert!(first.user.contains("positions are in thousandths of the window's width and height"), "{}", first.user);
+}
+
+#[tokio::test]
+async fn proving_one_part_of_a_check_does_not_pass_the_rest() {
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "press esc\n", "click 300 300\n", "done \"played\"\n", "fail \"end\"\n"],
+        vec![
+            "#1: lobby\n#2: hero menu\n#3: lobby\n#4: hero menu\npass 1 #1,#2 \"the menu shows the hero, then the lobby\"\n",
+            "#1: lobby\n#2: hero menu\n#3: lobby\n#4: hero menu\npass #2 \"the hero\"\nunsure \"no arena\"\npass #3 \"the lobby\"\n",
+        ],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The menu shows the hero; the arena is visible; at the end the lobby is back".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                ..opts("play a round")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed, "{report:#?}");
+    let requests = provider.requests.lock().unwrap().clone();
+    let reviews: Vec<&VisionRequest> = requests.iter().filter(|r| is_review(r)).collect();
+    assert_eq!(reviews.len(), 2);
+    let look = &reviews[1].user;
+    // How it ended up is judged with the run's last screenshot in view, cited or not.
+    assert!(look.contains("#4 now") && look.contains("The run's last screenshot is #4."), "{look}");
+    let told = provider.agent_prompts().last().cloned().unwrap();
+    assert!(told.contains("did not confirm it: no arena"), "{told}");
+}
+
+#[tokio::test]
+async fn a_character_appearing_is_not_called_no_reaction() {
+    // `741` becomes `741 +`: 3x4 cells.
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_effect_area(Some(Rect::new(1000.0, 100.0, 15.0, 18.0)));
+    let provider = Scripted::new(vec!["click 700 700\nwait 300\n", "fail \"end\"\n"], vec![]);
+    let _ = AgentRunner::new(mock, provider.clone()).run(opts("press +"), Arc::new(AtomicBool::new(false))).await.unwrap();
+    let second = &provider.agent_prompts()[1];
+    assert!(second.contains("only a small part changed"), "{second}");
 }
 
 /// The `click` events of the run saved under `dir`.
@@ -916,4 +1069,65 @@ async fn a_target_in_an_animated_area_is_not_held_back() {
         assert_eq!(were_sent(&clicks), [true], "after {think_ms} ms: {clicks:#?}");
         assert!(clicks[0]["reason"].is_null(), "after {think_ms} ms: {clicks:#?}");
     }
+}
+
+#[tokio::test]
+async fn another_model_can_decide_whether_a_case_passed() {
+    let yaml = r#"
+name: "two models"
+window: "DemoGame"
+cases:
+  - name: "open the shop"
+    kind: ai
+    task: "Open the shop"
+    max_steps: 2
+"#;
+    // The tester would pass its own run; the reviewer does not.
+    let tester = Scripted::new(vec!["click 500 500\n", "done \"open\"\n"], vec!["pass 1 #2 \"shop\"\n"]);
+    let reviewer = Scripted::new(vec![], vec!["fail 1 #2 \"still the lobby\"\n"]);
+    let report = zeroframe_engine::SuiteRunner::new(Arc::new(MockPlatform::new()))
+        .run(
+            &zeroframe_engine::TestSuiteSpec::from_yaml_str(yaml).unwrap(),
+            std::path::Path::new("."),
+            zeroframe_engine::SuiteRunOptions {
+                provider_override: Some(tester.clone()),
+                reviewer_override: Some(reviewer.clone()),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.cases[0].report.passed, "{report:#?}");
+    assert_eq!((tester.reviews(), reviewer.reviews()), (0, 1));
+    assert!(reviewer.agent_prompts().is_empty(), "the reviewer must not play");
+    // Only the reviewer is given time to think.
+    assert!(tester.requests.lock().unwrap().iter().all(|r| !r.thorough));
+    assert!(reviewer.requests.lock().unwrap().iter().all(|r| r.thorough));
+}
+
+#[tokio::test]
+async fn a_failure_stands_when_the_closer_look_does_not_find_the_check_met() {
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "done \"open\"\n", "fail \"end\"\n"],
+        vec![
+            "#1: lobby\n#2: lobby\nfail 1 #2 \"still the lobby\"\n",
+            "#2: lobby\nunsure \"no shop to be seen\"\n",
+        ],
+    );
+    let report = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
+        .run(
+            RunOptions {
+                expectations: vec!["The shop is open".into()],
+                review_mode: zeroframe_engine::ReviewMode::CloseLook,
+                ..opts("open the shop")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed, "{report:#?}");
+    let retry = provider.agent_prompts().last().cloned().unwrap();
+    assert!(retry.contains("still the lobby"), "{retry}");
+    assert!(!retry.contains("did not confirm the failure"), "{retry}");
 }

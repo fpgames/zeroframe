@@ -218,7 +218,7 @@ Expected: Lobby renders with no crash or freeze
 " --trace-dir runs/shop
 ```
 
-**Preconditions and step checks**: with only `Expected:` lines the review checks outcomes. When a case also requires *how* it is done (log in with a given account, enter through a given menu), declare it as a precondition or turn on step checks; the review then confirms each was done as written, steps in order:
+**Preconditions and step checks**: with only `Expected:` lines the review checks outcomes. When a case also requires *how* it is done (log in with a given account, enter through a given menu), declare it as a precondition or turn on step checks; the review then confirms each was really done, steps in order:
 
 ```markdown
 check_steps: yes
@@ -235,12 +235,18 @@ Expected:
 
 In YAML use `preconditions:` and `check_steps: true` (suite-wide or per case). The reviewer sees only the screenshots, their step numbers, how much each differs from the previous one as measured by the engine, and the inputs actually sent; never the tester's checkpoint names or summary.
 
+Models often fill in an account and press the button that leaves the page in one reply. The engine then keeps one more screenshot, taken right after typing and before that click, so the reviewer sees what was entered and not only the field's old value. If typing changed nothing on screen, no such screenshot is kept.
+
+**Write cases in plain words**: the review judges whether what a check is meant to establish holds, not its wording. Another way to the same result is fine unless the case is about that way. It sees only the screenshots and the inputs sent, so what the screen cannot show (a system setting, data on a server) is answered "unsure".
+
 **Click guard** (off by default; `click_guard: on` in text cases, `click_guard: true` in YAML, `--click-guard` on the command line): the screen may change between the screenshot a model looked at and its click, e.g. a panel pops up or the window is resized. With the guard on, the engine looks at the target once more before each click: if the window only moved, the click follows it; if the target changed, the click is held back and the model looks again. It only compares the screen before the click and does not judge whether a click had an effect.
+
+**Let another model judge** (`review_model: codex-cli:default` in YAML and text cases, `复核模型` in Chinese text cases, `--review-model` on the command line, `review_model` in the config file, or `ZEROFRAME_REVIEW_MODEL`): by default the model that plays also reviews its run. With this set, the fast model still plays and the other one decides from the screenshots whether the run passed. A signed-in Codex subscription is a good judge: a run starts one Codex, keeps it open and closes it at the end. Codex thinks a little longer when it judges (medium) than when it plays (low); `ZEROFRAME_CODEX_EFFORT` sets both.
 
 **Review modes** (`review: close_look` in YAML, `review: close_look` / `复核: 细看` in text cases, `--review close_look` on the command line):
 - `standard` (default): one review.
-- `describe`: the reviewer first writes what each screenshot shows (screen, tab, readable text), then judges.
-- `close_look`: as `describe`, then the cited screenshots of each judgement are looked at again alone, shown larger: a pass must be confirmed there, and a failure that is not confirmed becomes unsure instead (so a misread button does not fail a run). One more model call per check.
+- `describe` (the default with a review model of its own): the reviewer first writes what each screenshot shows, then judges. Many screenshots are spread over several larger images so that small text can be read, which uses more image tokens.
+- `close_look`: as `describe`, then each check is judged again on the screenshots its judgement cited and those right before and after them, shown larger, without being told the first verdict. Each thing the check asks for is answered on its own, and one that is not shown keeps the check from passing. Outcomes and the last step are also shown the run's last screenshot. A pass counts only when both judgements pass, and a failure becomes unsure when the second one finds the check met. What the first judgement was unsure about stays unsure and is not looked at again. At most one more model call per check.
 
 Each review's full prompts and replies are saved next to the trace as `stepNNN_verify.txt`.
 

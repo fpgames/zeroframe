@@ -24,11 +24,16 @@ pub const MAX_REVIEW_FRAMES_WIDE: usize = 12;
 /// Cells of the 256x160 grid that must differ, beyond the screen's own animation, for two
 /// screenshots to count as different pictures. Low enough that a few typed characters count.
 pub const SAME_PICTURE_CELLS: usize = 16;
+/// The same for a screenshot taken right after typing, where a character or two may be all that
+/// changed: more than a blinking text cursor.
+pub const TYPED_TEXT_CELLS: usize = 6;
 /// A change over this share of the picture starts a new stage of the run (another page or screen).
 const NEW_STAGE_SHARE: f32 = 0.2;
 /// Within one screen, a change over this share of the picture is a new state of it (a seat filled,
 /// a panel opened): its first screenshot is kept as well as its last.
 const NEW_STATE_SHARE: f32 = 0.1;
+/// Screenshots on one image when small text has to be readable.
+const PAGE_SHOTS: usize = 4;
 /// Input log lines the reviewer sees, in time order.
 pub const REVIEW_LOG_LINES: usize = 40;
 /// Of those, the first lines of the run (how it began, e.g. the login), kept however long it gets.
@@ -62,6 +67,20 @@ pub enum ReviewMode {
 }
 
 impl ReviewMode {
+    /// The mode when none was asked for. Whoever sets another model to judge wants it right more
+    /// than quick, so it describes what it sees first.
+    pub fn default_for(separate_reviewer: bool) -> Self {
+        if separate_reviewer { Self::Describe } else { Self::Standard }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Describe => "describe",
+            Self::CloseLook => "close_look",
+        }
+    }
+
     pub fn describes(self) -> bool {
         self != Self::Standard
     }
@@ -83,22 +102,57 @@ struct Keyframe {
     jpeg: Vec<u8>,
     luma: LumaGrid,
     /// The screen's own animation, learned while it was on show.
-    mask: Option<MotionMask>,
+    mask: Option<Idle>,
     /// Checkpoints taken on this picture. For the human report only: the reviewer never sees them.
     checkpoints: Vec<String>,
+    /// Taken right after typing, before the step's next input.
+    typed: bool,
 }
 
-fn mask_of(ambient: Option<&AmbientModel>) -> Option<MotionMask> {
-    ambient.filter(|a| a.is_ready()).and_then(|a| a.mask())
+/// What a screen was seen doing by itself.
+#[derive(Clone)]
+pub(crate) struct Idle {
+    /// Everything that moved while no input was sent.
+    all: MotionMask,
+    /// Only what moved again and again. A page that came up while the screen was watched (a login
+    /// going through while the tester waits) moved once: it is in `all`, not in here.
+    steady: MotionMask,
 }
 
-/// Cells that differ between two screens, ignoring what either was seen animating.
-fn changed_cells(a: &LumaGrid, a_mask: Option<&MotionMask>, b: &LumaGrid, b_mask: Option<&MotionMask>) -> usize {
-    let mut mask = MotionMask::for_grid(b);
-    for m in [a_mask, b_mask].into_iter().flatten() {
-        mask.union(m);
+/// Frame pairs that must have been seen before "moved only once" can be told from animation.
+const STEADY_PAIRS: u32 = 6;
+
+impl Idle {
+    fn union(&mut self, other: &Idle) {
+        self.all.union(&other.all);
+        self.steady.union(&other.steady);
     }
-    change_score(a, b, &mask).outside
+}
+
+pub(crate) fn mask_of(ambient: Option<&AmbientModel>) -> Option<Idle> {
+    let ambient = ambient.filter(|a| a.is_ready())?;
+    let all = ambient.mask()?;
+    let steady = ambient.repeating_mask().filter(|_| ambient.pairs() >= STEADY_PAIRS).unwrap_or_else(|| all.clone());
+    Some(Idle { all, steady })
+}
+
+/// Cells that differ between two screens, ignoring what either was seen animating. What moved only
+/// once while being watched is ignored too, unless a good part of the picture is different.
+pub(crate) fn changed_cells(a: &LumaGrid, a_idle: Option<&Idle>, b: &LumaGrid, b_idle: Option<&Idle>) -> usize {
+    let outside = |of: fn(&Idle) -> &MotionMask| {
+        let mut mask = MotionMask::for_grid(b);
+        for idle in [a_idle, b_idle].into_iter().flatten() {
+            mask.union(of(idle));
+        }
+        change_score(a, b, &mask).outside
+    };
+    let steady = outside(|i| &i.steady);
+    if share(steady, b) >= NEW_STATE_SHARE { steady } else { outside(|i| &i.all) }
+}
+
+/// Cells that must differ for two screenshots to count as different pictures.
+fn picture_cells(typed: bool) -> usize {
+    if typed { TYPED_TEXT_CELLS } else { SAME_PICTURE_CELLS }
 }
 
 fn share(cells: usize, grid: &LumaGrid) -> f32 {
@@ -107,7 +161,12 @@ fn share(cells: usize, grid: &LumaGrid) -> f32 {
 
 impl Keyframe {
     fn label(&self) -> String {
-        step_label(self.first_step, self.last_step)
+        let steps = step_label(self.first_step, self.last_step);
+        match self.typed {
+            false => steps,
+            true if self.first_step == self.last_step => format!("{steps}, right after typing"),
+            true => format!("{steps}, first seen right after typing"),
+        }
     }
 
     fn detail(&self) -> String {
@@ -155,6 +214,8 @@ pub struct ReviewImage {
     /// `similar[a * n + b]`: screenshots `#a+1` and `#b+1` show the same screen (the same page,
     /// perhaps with small changes), so the reviewer cannot tell them apart by what screen it is.
     similar: Vec<bool>,
+    /// Taken right after typing.
+    typed: Vec<bool>,
     /// Each screenshot on its own, for a closer look.
     tiles: Vec<Vec<u8>>,
     tile_aspect: f64,
@@ -173,11 +234,22 @@ impl ReviewImage {
             changed: (0..n).map(|i| (i > 0).then_some(1.0)).collect(),
             same: (0..n * n).map(|k| k / n == k % n).collect(),
             similar: (0..n * n).map(|k| k / n == k % n).collect(),
+            typed: vec![false; n],
             tiles: Vec::new(),
             tile_aspect: 9.0 / 16.0,
             tile_width: 1280,
             labels,
         }
+    }
+
+    /// What the reviewer gets to see: all screenshots in one image for a quick `standard` review,
+    /// else spread over several, so that small text can be read.
+    pub fn pages(&self, mode: ReviewMode) -> Vec<(Vec<u8>, u32, u32)> {
+        let all: Vec<usize> = (1..=self.tiles.len()).collect();
+        let pages: Option<Vec<_>> = (mode.describes() && all.len() > PAGE_SHOTS)
+            .then(|| all.chunks(PAGE_SHOTS).map(|shots| self.close_sheet(shots)).collect())
+            .flatten();
+        pages.unwrap_or_else(|| vec![(self.jpeg.clone(), self.width, self.height)])
     }
 
     /// Only the screenshots `shots` (numbered from 1), larger, each badge keeping its number in the
@@ -251,6 +323,8 @@ impl ReviewImage {
                 if let Some(share) = self.changed.get(i).copied().flatten() {
                     if self.same_picture(i, i + 1) {
                         line.push_str(&format!(": same picture as #{i}"));
+                    } else if share < 0.01 && self.typed.get(i) == Some(&true) {
+                        line.push_str(&format!(": {:.2}% of the picture differs from #{i} (text was typed in between)", share * 100.0));
                     } else if share < 0.01 {
                         line.push_str(&format!(": {:.1}% of the picture differs from #{i} (almost the same)", share * 100.0));
                     } else {
@@ -262,7 +336,7 @@ impl ReviewImage {
             .collect()
     }
 
-    fn measured(&mut self, shots: &[(&LumaGrid, Option<&MotionMask>)]) {
+    fn measured(&mut self, shots: &[(&LumaGrid, Option<&Idle>)]) {
         let n = shots.len();
         let cells = |a: usize, b: usize| changed_cells(shots[a].0, shots[a].1, shots[b].0, shots[b].1);
         self.changed = (0..n).map(|i| (i > 0).then(|| share(cells(i - 1, i), shots[i].0))).collect();
@@ -272,7 +346,9 @@ impl ReviewImage {
                 (a != b).then(|| cells(a.min(b), a.max(b)))
             })
             .collect();
-        self.same = pairs.iter().map(|c| c.is_none_or(|c| c < SAME_PICTURE_CELLS)).collect();
+        self.same = (0..n * n)
+            .map(|k| pairs[k].is_none_or(|c| c < picture_cells(self.typed[k / n] || self.typed[k % n])))
+            .collect();
         self.similar = (0..n * n)
             .map(|k| pairs[k].is_none_or(|c| share(c, shots[k % n].0) < NEW_STAGE_SHARE))
             .collect();
@@ -282,12 +358,17 @@ impl ReviewImage {
 impl KeyframeLog {
     /// The screen the agent saw at the start of `step`.
     pub fn observed(&mut self, step: u32, frame: &CapturedFrame, ambient: Option<&AmbientModel>) {
-        self.add(step, frame, None, ambient);
+        self.add(step, frame, None, false, ambient);
+    }
+
+    /// The screen right after text was typed, kept when another input follows in the same step.
+    pub fn typed(&mut self, step: u32, frame: &CapturedFrame, ambient: Option<&AmbientModel>) {
+        self.add(step, frame, None, true, ambient);
     }
 
     /// A checkpoint screenshot. `name` goes to the report only: it is the tester's own words.
     pub fn checkpoint(&mut self, step: u32, name: &str, frame: &CapturedFrame, ambient: Option<&AmbientModel>) {
-        self.add(step, frame, Some(name), ambient);
+        self.add(step, frame, Some(name), false, ambient);
     }
 
     /// What the screen did by itself while the latest screen was on show (learned before the
@@ -301,7 +382,7 @@ impl KeyframeLog {
         }
     }
 
-    fn add(&mut self, step: u32, frame: &CapturedFrame, name: Option<&str>, ambient: Option<&AmbientModel>) {
+    fn add(&mut self, step: u32, frame: &CapturedFrame, name: Option<&str>, typed: bool, ambient: Option<&AmbientModel>) {
         let now_mask = mask_of(ambient);
         if let Some(last) = self.frames.last_mut() {
             let mut known = last.mask.clone();
@@ -310,7 +391,7 @@ impl KeyframeLog {
             } else if known.is_none() {
                 known = now_mask.clone();
             }
-            if changed_cells(&last.luma, known.as_ref(), &frame.luma, None) < SAME_PICTURE_CELLS {
+            if changed_cells(&last.luma, known.as_ref(), &frame.luma, None) < picture_cells(typed || last.typed) {
                 last.last_step = step;
                 last.checkpoints.extend(name.map(str::to_string));
                 return;
@@ -323,6 +404,7 @@ impl KeyframeLog {
             luma: frame.luma.clone(),
             mask: None,
             checkpoints: name.map(str::to_string).into_iter().collect(),
+            typed,
         });
     }
 
@@ -337,12 +419,12 @@ impl KeyframeLog {
     /// Of the first `end` screens, back in time order: the first screen; one of every distinct
     /// screen of the run (a page left and returned to is one screen), those on show longest first,
     /// then the latest; latest first, the first state of a screen that changed state notably while
-    /// on show and how any other stage ended or began when that differs notably from all of those
+    /// on show, what was typed on it, and how any other stage ended or began when that differs notably from all of those
     /// and from `now` (the same page with other content, as on a revisit); then how each stage
     /// ended and began,
     /// checkpoints and other screens spread over the run. `MAX_REVIEW_FRAMES - 1` of them, or up to
     /// `MAX_REVIEW_FRAMES_WIDE - 1` when the distinct screens and states need it.
-    fn pick(&self, end: usize, now: (&LumaGrid, Option<&MotionMask>)) -> Vec<usize> {
+    fn pick(&self, end: usize, now: (&LumaGrid, Option<&Idle>)) -> Vec<usize> {
         if end < MAX_REVIEW_FRAMES {
             return (0..end).collect();
         }
@@ -408,6 +490,14 @@ impl KeyframeLog {
                 }
             }
         }
+        // What was typed last on each screen, however little of the picture it changed.
+        for &(a, b) in &stages {
+            if let Some(i) = (a..=b).rev().find(|&i| self.frames[i].typed)
+                && !needed.contains(&i)
+            {
+                needed.push(i);
+            }
+        }
         let room = needed.len().clamp(MAX_REVIEW_FRAMES - 1, MAX_REVIEW_FRAMES_WIDE - 1);
         if end <= room {
             return (0..end).collect();
@@ -449,7 +539,7 @@ impl KeyframeLog {
         let mut now_label = "now".to_string();
         let mut now_detail = now_label.clone();
         if let Some(last) = self.frames.last()
-            && changed_cells(&last.luma, last.mask.as_ref(), &now.luma, now_mask.as_ref()) < SAME_PICTURE_CELLS
+            && changed_cells(&last.luma, last.mask.as_ref(), &now.luma, now_mask.as_ref()) < picture_cells(last.typed)
         {
             end -= 1;
             now_label = format!("now (same picture since step {})", last.first_step);
@@ -459,9 +549,11 @@ impl KeyframeLog {
             self.pick(end, (&now.luma, now_mask.as_ref())).into_iter().map(|i| &self.frames[i]).collect();
         let mut labels: Vec<String> = earlier.iter().map(|k| k.label()).collect();
         let mut details: Vec<String> = earlier.iter().map(|k| k.detail()).collect();
+        let mut typed: Vec<bool> = earlier.iter().map(|k| k.typed).collect();
+        typed.push(false);
         labels.push(now_label.clone());
         details.push(now_detail.clone());
-        let mut measures: Vec<(&LumaGrid, Option<&MotionMask>)> =
+        let mut measures: Vec<(&LumaGrid, Option<&Idle>)> =
             earlier.iter().map(|k| (&k.luma, k.mask.as_ref())).collect();
         measures.push((&now.luma, now_mask.as_ref()));
 
@@ -494,6 +586,7 @@ impl KeyframeLog {
                     changed: Vec::new(),
                     same: Vec::new(),
                     similar: Vec::new(),
+                    typed,
                     tiles: tiles.iter().map(|t| t.to_vec()).collect(),
                     tile_aspect: aspect,
                     tile_width: now.width,
@@ -600,17 +693,24 @@ const GAP: u32 = 6;
 /// `max_tile_w`, the screenshots' own width.
 fn contact_sheet(tiles: &[&[u8]], numbers: &[u32], aspect: f64, max_tile_w: u32) -> Option<(Vec<u8>, u32, u32)> {
     let n = tiles.len() as u32;
-    let cols = if n <= 4 { 2 } else { 3 }.min(n.max(1));
+    // As many columns as show the screenshots largest.
+    let (cols, tile_w, tile_h) = (1..=n.max(1))
+        .filter_map(|cols| {
+            let rows = n.div_ceil(cols);
+            let budget = 1568.0 * 784.0;
+            let tallest = (1568.0 - (GAP * (rows + 1)) as f64) / rows as f64;
+            let width = (budget * cols as f64 / (rows as f64 * aspect)).sqrt().min(1568.0);
+            let tile_w = ((width as u32).saturating_sub(GAP * (cols + 1)) / cols)
+                .min((tallest / aspect) as u32)
+                .clamp(64, max_tile_w.max(64));
+            let tile_h = ((tile_w as f64 * aspect).round() as u32).max(36);
+            let fits = tile_w * cols + GAP * (cols + 1) <= 1568 && tile_h * rows + GAP * (rows + 1) <= 1568;
+            fits.then_some((cols, tile_w, tile_h))
+        })
+        .max_by_key(|&(cols, tile_w, _)| (tile_w, cols))?;
     let rows = n.div_ceil(cols);
-    let budget = 1568.0 * 784.0;
-    let width = ((budget * cols as f64 / (rows as f64 * aspect)).sqrt()).min(1568.0);
-    let tile_w = ((width as u32).saturating_sub(GAP * (cols + 1)) / cols).clamp(64, max_tile_w.max(64));
-    let tile_h = ((tile_w as f64 * aspect).round() as u32).max(36);
     let sheet_w = tile_w * cols + GAP * (cols + 1);
     let sheet_h = tile_h * rows + GAP * (rows + 1);
-    if sheet_h > 1568 {
-        return None;
-    }
     let mut sheet = RgbImage::from_pixel(sheet_w, sheet_h, Rgb([24, 24, 24]));
     for (i, jpeg) in tiles.iter().enumerate() {
         let (c, r) = (i as u32 % cols, i as u32 / cols);
@@ -758,6 +858,82 @@ mod tests {
         assert!(img.same_picture(2, 2));
     }
 
+    /// `shade` with a bright box `cells` cells wide and one high, like a character or two of text.
+    fn frame_with_text(shade: u8, cells: u32) -> CapturedFrame {
+        let mut f = frame(shade);
+        for i in 0..cells as usize {
+            f.luma.samples[i] = 255;
+        }
+        f
+    }
+
+    #[test]
+    fn a_careful_review_gets_its_screenshots_large_enough_to_read() {
+        let mut log = KeyframeLog::default();
+        for i in 1..=11u32 {
+            log.observed(i, &frame((i * 20) as u8), None);
+        }
+        let img = log.review_image(&frame(240), None);
+        assert_eq!(img.len(), 12);
+        assert_eq!(img.pages(ReviewMode::Standard), vec![(img.jpeg.clone(), img.width, img.height)]);
+        let pages = img.pages(ReviewMode::Describe);
+        assert_eq!(pages.len(), 3);
+        for (k, page) in pages.iter().enumerate() {
+            // Two by two, each badge keeping its screenshot's number.
+            assert_eq!(Some(page), img.close_sheet(&[4 * k + 1, 4 * k + 2, 4 * k + 3, 4 * k + 4]).as_ref());
+            assert!(page.1 <= 1568 && page.2 <= 1568 && page.1 / 2 > img.width / 4 * 3 / 2, "{}x{}", page.1, page.2);
+        }
+        // Few screenshots are large enough already.
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(60), None);
+        assert_eq!(log.review_image(&frame(200), None).pages(ReviewMode::Describe).len(), 1);
+    }
+
+    #[test]
+    fn typed_text_is_its_own_screenshot_however_small() {
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(60), None);
+        log.typed(1, &frame_with_text(60, 8), None);
+        log.observed(2, &frame(60), None); // the page took it back
+        let img = log.review_image(&frame(200), None);
+        assert_eq!(img.labels, vec!["step 1", "step 1, right after typing", "step 2", "now"]);
+        assert!(!img.same_picture(1, 2) && !img.same_picture(2, 3) && img.same_picture(1, 3));
+        let lines = img.shot_lines();
+        assert!(lines[1].ends_with("0.02% of the picture differs from #1 (text was typed in between)"), "{lines:?}");
+
+        // A text cursor blinking is not text, and the same change seen without typing is noise.
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(60), None);
+        log.typed(1, &frame_with_text(60, 3), None);
+        log.observed(2, &frame_with_text(60, 8), None);
+        assert_eq!(log.len(), 1);
+
+        // The click after it did nothing: the page stays as it was typed.
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(60), None);
+        log.typed(1, &frame_with_text(60, 8), None);
+        log.observed(2, &frame_with_text(60, 8), None);
+        let img = log.review_image(&frame(200), None);
+        assert_eq!(img.labels, vec!["step 1", "steps 1-2, first seen right after typing", "now"]);
+    }
+
+    #[test]
+    fn typed_text_is_kept_in_a_long_run() {
+        // The account is typed on a login page that is left and later returned to, where other
+        // text is typed; twelve more pages follow.
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(10), None);
+        log.observed(2, &frame(30), None);
+        log.observed(3, &frame(10), None);
+        log.typed(3, &frame_with_text(10, 8), None);
+        for step in 4..=15u32 {
+            log.observed(step, &frame(30 + step as u8 * 12), None);
+        }
+        let img = log.review_image(&frame(250), None);
+        assert!(img.labels.len() <= MAX_REVIEW_FRAMES_WIDE);
+        assert!(img.labels.iter().any(|l| l == "step 3, right after typing"), "{:?}", img.labels);
+    }
+
     #[test]
     fn a_pages_own_idle_animation_does_not_make_it_a_new_screenshot() {
         // A select page whose character idles (the box at the top flickers), then the same page again.
@@ -785,6 +961,36 @@ mod tests {
     }
 
     #[test]
+    fn a_page_that_came_up_while_waiting_does_not_hide_the_screens_after_it() {
+        // The tester waits for a login: while it thinks, the lobby comes up. That is not the
+        // login page's animation.
+        let mut ambient = AmbientModel::default();
+        for i in 0..10 {
+            ambient.learn(&frame(if i < 5 { 20 } else { 120 }).luma);
+        }
+        let mut log = KeyframeLog::default();
+        log.observed(14, &frame(20), None);
+        log.learned(Some(&ambient));
+        for (step, shade) in [(15, 120), (16, 220), (17, 170)] {
+            log.observed(step, &frame(shade), Some(&ambient));
+        }
+        let img = log.review_image(&frame(120), None);
+        assert_eq!(img.labels, ["step 14", "step 15", "step 16", "step 17", "now"]);
+        assert!(img.changed[1..].iter().all(|c| c.unwrap() > 0.9), "{:?}", img.changed);
+
+        // Seen for too short a time, what moved once cannot be told from animation: ignored.
+        let mut brief = AmbientModel::default();
+        for shade in [20, 20, 120] {
+            brief.learn(&frame(shade).luma);
+        }
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(20), None);
+        log.learned(Some(&brief));
+        log.observed(2, &frame(120), None);
+        assert_eq!(log.len(), 1);
+    }
+
+    #[test]
     fn a_closer_look_keeps_the_screenshots_numbers() {
         let mut log = KeyframeLog::default();
         log.observed(1, &frame(20), None);
@@ -798,6 +1004,17 @@ mod tests {
         let (_, w2, _) = img.close_sheet(&[2, 4]).unwrap();
         assert!(w2 > w, "two tiles side by side");
         assert!(img.close_sheet(&[9]).is_none());
+        // Large screenshots are stacked, as wide as they fit, not squeezed side by side.
+        let jpeg = |w, h| {
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, 80).encode_image(&RgbImage::new(w, h)).unwrap();
+            out
+        };
+        let (wide, tall) = (jpeg(1280, 720), jpeg(484, 801));
+        let (_, w, h) = contact_sheet(&[&wide, &wide], &[1, 2], 720.0 / 1280.0, 1280).unwrap();
+        assert!(w > 1000 && h <= 1568, "{w}x{h}");
+        let (_, w, h) = contact_sheet(&[&tall, &tall], &[1, 2], 801.0 / 484.0, 484).unwrap();
+        assert!(w > 960 && h <= 1568, "{w}x{h}");
     }
 
     #[test]

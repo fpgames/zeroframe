@@ -6,7 +6,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use zeroframe_core::{AmbientModel, ChangeDetector, LumaGrid, changed_beyond_animation};
+use zeroframe_core::motion::change_score;
+use zeroframe_core::{AmbientModel, ChangeDetector, LumaGrid, MotionMask, changed_beyond_animation};
 
 #[derive(Clone, Default)]
 pub struct ScreenWatch(Arc<Mutex<WatchState>>);
@@ -45,6 +46,28 @@ struct Reaction {
 
 /// Fewest changed cells (outside animation) that count as the window reacting.
 pub const MIN_REACTION_CELLS: usize = 32;
+/// Fewest changed cells worth telling about: a few characters.
+const MIN_SMALL_CHANGE_CELLS: usize = 6;
+
+/// What the inputs since the last observation did to the screen, its own animation left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reacted {
+    Yes,
+    /// Too little changed to count as a reaction (a character on a display, text in a field), but
+    /// not nothing.
+    Barely,
+    No,
+}
+
+impl Reacted {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::Barely => "only a small part of the picture changed",
+            Self::No => "no",
+        }
+    }
+}
 
 impl WatchState {
     fn ambient(&self) -> Option<&AmbientModel> {
@@ -176,6 +199,19 @@ impl ScreenWatch {
 
     pub fn has_ambient(&self) -> bool {
         self.with(|s| s.ambient().is_some())
+    }
+
+    /// Like [`reacted`](Self::reacted), telling a small change from none.
+    pub fn shown(&self, frame: &LumaGrid) -> Option<Reacted> {
+        if self.reacted(frame)? {
+            return Some(Reacted::Yes);
+        }
+        self.with(|s| {
+            let reference = &s.reaction.as_ref()?.reference;
+            let mask = s.ambient().filter(|a| a.is_ready()).and_then(|a| a.mask()).unwrap_or_else(|| MotionMask::for_grid(frame));
+            let few = change_score(reference, frame, &mask).outside >= MIN_SMALL_CHANGE_CELLS;
+            Some(if few { Reacted::Barely } else { Reacted::No })
+        })
     }
 
     /// Whether the screen changed, beyond its own animation, after the input sent since the last

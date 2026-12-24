@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -25,7 +25,7 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::{Action, parse_script};
 use zeroframe_platform::DesktopPlatform;
-use zeroframe_providers::{VisionProvider, ZeroFrameConfig, build_provider};
+use zeroframe_providers::{ResolvedProvider, VisionProvider, ZeroFrameConfig, build_provider};
 
 use crate::executor::{
     BACKGROUND_NO_EFFECT_HINT, ExecutionContext, bind_target, ensure_target_focused, execute_action,
@@ -234,6 +234,9 @@ pub struct TestSuiteSpec {
     pub window: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Model that decides whether AI cases passed. Default: the one that ran them.
+    #[serde(default)]
+    pub review_model: Option<String>,
     #[serde(default)]
     pub mode: Option<ExecutionMode>,
     #[serde(default)]
@@ -322,6 +325,10 @@ pub struct SuiteRunOptions {
     pub config: ZeroFrameConfig,
     /// Optional pre-built vision provider (primarily for deterministic testing of AI suite cases).
     pub provider_override: Option<Arc<dyn VisionProvider>>,
+    /// Same for the reviewer.
+    pub reviewer_override: Option<Arc<dyn VisionProvider>>,
+    /// Model that reviews every AI case, over what the suite says.
+    pub review_model_override: Option<String>,
     /// Review mode for every AI case, over what the suite says.
     pub review_override: Option<ReviewMode>,
     /// Click guard for every AI case, over what the suite says.
@@ -340,6 +347,8 @@ impl Default for SuiteRunOptions {
             junit_path: None,
             config: ZeroFrameConfig::default(),
             provider_override: None,
+            reviewer_override: None,
+            review_model_override: None,
             review_override: None,
             click_guard_override: None,
         }
@@ -348,11 +357,25 @@ impl Default for SuiteRunOptions {
 
 pub struct SuiteRunner {
     platform: Arc<dyn DesktopPlatform>,
+    /// Models already in use, by `provider:model`: one connection, or one running CLI, serves all
+    /// cases of a suite.
+    providers: Mutex<HashMap<String, Arc<dyn VisionProvider>>>,
 }
 
 impl SuiteRunner {
     pub fn new(platform: Arc<dyn DesktopPlatform>) -> Self {
-        Self { platform }
+        Self { platform, providers: Mutex::default() }
+    }
+
+    fn provider(&self, resolved: ResolvedProvider) -> Result<Arc<dyn VisionProvider>> {
+        let key = format!("{}:{}", resolved.id, resolved.model);
+        let mut providers = self.providers.lock().unwrap();
+        if let Some(provider) = providers.get(&key) {
+            return Ok(provider.clone());
+        }
+        let provider = build_provider(resolved)?;
+        providers.insert(key, provider.clone());
+        Ok(provider)
     }
 
     pub async fn run(
@@ -614,6 +637,7 @@ impl SuiteRunner {
                 timestamp: TestTraceRecorder::now_iso(),
                 target: format!("{target:?}"),
                 task: case.name.clone(),
+                coords: None,
             });
         }
 
@@ -1021,10 +1045,19 @@ impl SuiteRunner {
                 .or(opts.model_override.as_deref())
                 .or(spec.model.as_deref());
             let resolved = opts.config.resolve_provider(model_spec)?;
-            build_provider(resolved)?
+            self.provider(resolved)?
         };
 
-        let runner = AgentRunner::new(Arc::clone(&self.platform), provider);
+        let review_model = opts.review_model_override.as_deref().or(spec.review_model.as_deref());
+        let reviewer = match &opts.reviewer_override {
+            Some(p) => Some(Arc::clone(p)),
+            // A scripted tester reviews its own runs.
+            None if opts.provider_override.is_some() => None,
+            None => opts.config.resolve_reviewer(review_model)?.map(|r| self.provider(r)).transpose()?,
+        };
+        let default_mode = ReviewMode::default_for(reviewer.is_some());
+        let reviewer = reviewer.unwrap_or_else(|| provider.clone());
+        let runner = AgentRunner::new(Arc::clone(&self.platform), provider).with_reviewer(reviewer);
         let check_steps = case.check_steps.unwrap_or(spec.check_steps);
         let run_opts = RunOptions {
             task,
@@ -1032,7 +1065,7 @@ impl SuiteRunner {
             preconditions: case.preconditions.clone(),
             checked_steps: if check_steps { case.steps.clone() } else { Vec::new() },
             review_task: Some(case.review_context(check_steps)),
-            review_mode: opts.review_override.or(case.review).or(spec.review).unwrap_or_default(),
+            review_mode: opts.review_override.or(case.review).or(spec.review).unwrap_or(default_mode),
             target: target.clone(),
             mode,
             cursor_speed: spec.cursor_speed.unwrap_or(CursorSpeed::Fast),

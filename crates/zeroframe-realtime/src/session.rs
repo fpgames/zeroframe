@@ -17,8 +17,9 @@ use zeroframe_core::{
 use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_engine::prompt::{build_verify_system_prompt, build_verify_user_prompt, parse_verdicts};
 use zeroframe_engine::review::{ReviewMode, checklist, input_log_line, review_log};
+use zeroframe_engine::screen::Reacted;
 use zeroframe_engine::{
-    ExecutionContext, KeyframeLog, ScreenWatch, bind_target, build_system_prompt, build_user_prompt,
+    ExecutionContext, KeyframeLog, ScreenWatch, TypedText, bind_target, build_system_prompt, build_user_prompt,
     ensure_target_focused, execute_action, executor::wait_for_screen_stable,
 };
 use zeroframe_platform::DesktopPlatform;
@@ -163,6 +164,7 @@ impl RealtimeAgentRunner {
                 timestamp: TestTraceRecorder::now_iso(),
                 target: format!("{:?}", opts.target),
                 task: opts.task.clone(),
+                coords: Some(opts.coord_space),
             });
         }
 
@@ -184,11 +186,12 @@ impl RealtimeAgentRunner {
         let mut last_step = 0u32;
         let watch = ScreenWatch::default();
         let mut prev_step_inputs = 0u32;
-        let mut last_reacted: Option<bool> = None;
+        let mut last_reacted: Option<Reacted> = None;
         let mut unverified_claims: Vec<String> = Vec::new();
         let mut verification: Vec<ExpectationCheck> = Vec::new();
         let mut rejected_done = 0u32;
         let mut keyframes = KeyframeLog::default();
+        let mut typed_text = TypedText::default();
         let mut screen_reactions = 0u32;
         let checks = checklist(&opts.task, &opts.preconditions, &opts.checked_steps, &opts.expectations);
         let mut input_log: Vec<String> = Vec::new();
@@ -244,11 +247,8 @@ impl RealtimeAgentRunner {
             }
 
             // Did the previous turn's input do anything visible, beyond the screen's own animation?
-            let reacted = if prev_step_inputs > 0 {
-                watch.reacted(&frame.luma)
-            } else {
-                None
-            };
+            let shown = if prev_step_inputs > 0 { watch.shown(&frame.luma) } else { None };
+            let reacted = shown.map(|s| s == Reacted::Yes);
             watch.begin(&frame.luma);
             keyframes.observed(step, &frame, watch.ambient().as_ref());
             if reacted == Some(true) {
@@ -259,8 +259,8 @@ impl RealtimeAgentRunner {
                 Some(true) => unchanged_streak = 0,
                 None => {}
             }
-            if reacted.is_some() {
-                last_reacted = reacted;
+            if shown.is_some() {
+                last_reacted = shown;
             }
 
             if let Some(ref mut rec) = trace {
@@ -306,7 +306,7 @@ impl RealtimeAgentRunner {
             };
 
             let user_prompt =
-                build_user_prompt(&opts.task, step, &frame, opts.coord_space, reacted, &history);
+                build_user_prompt(&opts.task, step, &frame, opts.coord_space, shown, &history);
 
             // Push fresh JPEG frame + turn trigger over the open persistent WebSocket.
             let req_started = Instant::now();
@@ -417,6 +417,9 @@ impl RealtimeAgentRunner {
                     }
                     step_actions += 1;
                     total_actions += 1;
+                    typed_text
+                        .before_action(&self.platform, &ctx, &action, step, &stop, &mut keyframes, trace.as_mut())
+                        .await;
                     let mut outcome = execute_action(
                         &self.platform,
                         &ctx,
@@ -428,6 +431,7 @@ impl RealtimeAgentRunner {
                     )
                     .await;
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
+                    typed_text.after_action(&action, &outcome);
                     if action.is_input() {
                         step_inputs += 1;
                         if step_inputs == 1 {
@@ -515,17 +519,14 @@ impl RealtimeAgentRunner {
                 }
                 let mut facts = vec![format!("Actions run: {total_actions}")];
                 if let Some(r) = last_reacted {
-                    facts.push(format!(
-                        "Screen reacted to the latest inputs: {}",
-                        if r { "yes" } else { "no" }
-                    ));
+                    facts.push(format!("Screen reacted to the latest inputs: {}", r.words()));
                 }
                 let inputs = &review_log(&input_log);
                 // The session's instructions are the agent's; this turn carries the reviewer's own.
                 let prompt = format!(
                     "{}\n\n{}",
                     build_verify_system_prompt(),
-                    build_verify_user_prompt(&opts.task, &checks, &shots, inputs, &facts, ReviewMode::Standard)
+                    build_verify_user_prompt(&opts.task, &checks, &shots, inputs, &facts, opts.coord_space, ReviewMode::Standard)
                 );
                 let reply = self
                     .realtime_reply(transport, opts.provider, &shots.jpeg, &prompt, opts.turn_timeout_ms)

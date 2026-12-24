@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::catalog::AuthMode;
+use crate::codex_server::{CodexServer, effort};
 use crate::config::ResolvedProvider;
 use crate::http::tokio_stream_from_rx;
 use crate::{ProviderError, Result, TextStream, VisionProvider, VisionRequest};
@@ -74,7 +76,7 @@ pub fn find_cli_binary(program: &str, custom: &str) -> Option<PathBuf> {
     None
 }
 
-fn spawn_base(program: &Path) -> Command {
+pub(crate) fn spawn_base(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -140,7 +142,7 @@ impl VisionProvider for ClaudeCliProvider {
         }
 
         let mut content = Vec::new();
-        if let Some(ref jpeg) = req.jpeg {
+        for jpeg in &req.images {
             let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
             content.push(json!({
                 "type": "image",
@@ -220,10 +222,18 @@ impl VisionProvider for ClaudeCliProvider {
     }
 }
 
-/// ChatGPT Plus/Pro subscription bridge via `codex exec` (read-only ephemeral sandbox, image attached via `-i`).
+/// ChatGPT Plus/Pro subscription bridge: one `codex app-server` for all requests (see
+/// [`crate::codex_server`]). A Codex too old for that is run once per request with `codex exec`.
 pub struct CodexCliProvider {
     resolved: ResolvedProvider,
     program: PathBuf,
+    server: tokio::sync::Mutex<Server>,
+}
+
+enum Server {
+    NotStarted,
+    Running(Arc<CodexServer>),
+    Unavailable,
 }
 
 impl CodexCliProvider {
@@ -234,26 +244,38 @@ impl CodexCliProvider {
                 hint: "install Codex CLI (`npm i -g @openai/codex`) and run `codex login`".into(),
             }
         })?;
-        Ok(Self { resolved, program })
-    }
-}
-
-#[async_trait]
-impl VisionProvider for CodexCliProvider {
-    fn id(&self) -> &str {
-        &self.resolved.id
-    }
-    fn model(&self) -> &str {
-        &self.resolved.model
-    }
-    fn coord_space(&self) -> CoordSpace {
-        self.resolved.coord_space
-    }
-    fn auth_mode(&self) -> AuthMode {
-        AuthMode::SubscriptionCli
+        Ok(Self { resolved, program, server: tokio::sync::Mutex::new(Server::NotStarted) })
     }
 
-    async fn stream(&self, req: VisionRequest) -> Result<TextStream> {
+    fn model_arg(&self) -> Option<&str> {
+        safe_model_arg(&self.resolved.model).filter(|m| *m != "default")
+    }
+
+    /// The running Codex, started if need be; `None` if this one cannot stay open.
+    async fn server(&self) -> Result<Option<Arc<CodexServer>>> {
+        let mut server = self.server.lock().await;
+        match &*server {
+            Server::Running(running) if running.is_open() => return Ok(Some(running.clone())),
+            Server::Unavailable => return Ok(None),
+            _ => {}
+        }
+        match CodexServer::start(&self.program).await {
+            Ok(started) => {
+                let started = Arc::new(started);
+                *server = Server::Running(started.clone());
+                Ok(Some(started))
+            }
+            Err(e @ ProviderError::MissingCredentials { .. }) => Err(e),
+            Err(e) => {
+                tracing::warn!("Codex cannot stay open, starting it for every request: {e}");
+                *server = Server::Unavailable;
+                Ok(None)
+            }
+        }
+    }
+
+    /// `codex exec`: started for this request alone (read-only, images attached via `-i`).
+    async fn exec(&self, prompt: String, images: &[Vec<u8>], effort: String) -> Result<TextStream> {
         let dir = std::env::temp_dir().join(format!("zeroframe-codex-{}", Uuid::new_v4()));
         tokio::fs::create_dir_all(&dir)
             .await
@@ -264,8 +286,8 @@ impl VisionProvider for CodexCliProvider {
         let answer_path = dir.join("answer.txt");
         let mut cmd = spawn_base(&self.program);
         cmd.arg("exec");
-        if let Some(ref jpeg) = req.jpeg {
-            let shot = dir.join("frame.jpg");
+        for (i, jpeg) in images.iter().enumerate() {
+            let shot = dir.join(format!("frame{}.jpg", i + 1));
             tokio::fs::write(&shot, jpeg)
                 .await
                 .map_err(|e| ProviderError::CliFailed {
@@ -280,19 +302,12 @@ impl VisionProvider for CodexCliProvider {
             "-s",
             "read-only",
             "-c",
-            "model_reasoning_effort=low",
+            &format!("model_reasoning_effort={effort}"),
         ]);
-        if let Some(m) = safe_model_arg(&self.resolved.model)
-            && m != "default"
-        {
+        if let Some(m) = self.model_arg() {
             cmd.args(["-m", m]);
         }
         cmd.arg("-C").arg(&dir).arg("-o").arg(&answer_path).arg("-");
-
-        let prompt = format!(
-            "{}\n\nDo not run commands or read files. Reply ONLY with action lines.\n\n{}",
-            req.system, req.user
-        );
 
         let (tx, rx) = mpsc::channel::<Result<String>>(8);
         tokio::spawn(async move {
@@ -321,9 +336,13 @@ impl VisionProvider for CodexCliProvider {
                 if !text.trim().is_empty() {
                     Ok(text)
                 } else {
+                    // Only a Codex that cannot stay open is run this way.
                     Err(ProviderError::CliFailed {
                         program: "codex".into(),
-                        detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                        detail: format!(
+                            "{} (this Codex may be too old; update it with `npm i -g @openai/codex@latest`)",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
                     })
                 }
             }
@@ -333,6 +352,34 @@ impl VisionProvider for CodexCliProvider {
         });
 
         Ok(Box::pin(tokio_stream_from_rx(rx)))
+    }
+}
+
+#[async_trait]
+impl VisionProvider for CodexCliProvider {
+    fn id(&self) -> &str {
+        &self.resolved.id
+    }
+    fn model(&self) -> &str {
+        &self.resolved.model
+    }
+    fn coord_space(&self) -> CoordSpace {
+        self.resolved.coord_space
+    }
+    fn auth_mode(&self) -> AuthMode {
+        AuthMode::SubscriptionCli
+    }
+
+    async fn stream(&self, req: VisionRequest) -> Result<TextStream> {
+        let prompt = format!(
+            "{}\n\nDo not run commands or read files. Reply only in the format asked for.\n\n{}",
+            req.system, req.user
+        );
+        let effort = effort(req.thorough);
+        match self.server().await? {
+            Some(server) => server.ask(self.model_arg(), prompt, &req.images, effort).await,
+            None => self.exec(prompt, &req.images, effort).await,
+        }
     }
 }
 
@@ -378,8 +425,8 @@ impl VisionProvider for GeminiCliProvider {
                 detail: e.to_string(),
             })?;
         let mut prompt = format!("{}\n\n{}", req.system, req.user);
-        if let Some(ref jpeg) = req.jpeg {
-            let shot = dir.join("frame.jpg");
+        for (i, jpeg) in req.images.iter().enumerate() {
+            let shot = dir.join(format!("frame{}.jpg", i + 1));
             tokio::fs::write(&shot, jpeg)
                 .await
                 .map_err(|e| ProviderError::CliFailed {

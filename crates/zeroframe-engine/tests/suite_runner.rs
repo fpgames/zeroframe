@@ -28,7 +28,7 @@ impl VisionProvider for FlakyAiProvider {
         AuthMode::Local
     }
     async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
-        let text = if req.system.contains("strict QA reviewer") {
+        let text = if req.system.contains("experienced QA reviewer") {
             "pass 1 #1 \"shop dialog with items visible\"\n"
         } else {
             match self.calls.fetch_add(1, Ordering::SeqCst) {
@@ -247,7 +247,7 @@ async fn plain_text_markdown_blackbox_cases_drive_ai_and_report_token_usage() {
                 "unexpected prompt: {}",
                 req.user
             );
-            let out = if req.system.contains("strict QA reviewer") {
+            let out = if req.system.contains("experienced QA reviewer") {
                 // The case's expectation is what gets checked; the tester's instructions are not repeated.
                 assert!(
                     req.user.contains("1. [expected] 大厅界面成功渲染") || req.user.contains("1. [expected] 画面流畅无卡死"),

@@ -156,6 +156,10 @@ enum Command {
         window: WindowArgs,
         #[arg(long)]
         model: Option<String>,
+        /// Another model that decides whether AI cases passed, e.g. codex-cli:default
+        /// (also ZEROFRAME_REVIEW_MODEL)
+        #[arg(long)]
+        review_model: Option<String>,
         #[arg(long)]
         trace_dir: Option<PathBuf>,
         /// Optional explicit output path for the standalone HTML visual timeline report
@@ -195,13 +199,18 @@ enum Command {
         window: WindowArgs,
         #[arg(long)]
         model: Option<String>,
+        /// Another model that decides whether the run passed, e.g. codex-cli:default
+        /// (also ZEROFRAME_REVIEW_MODEL)
+        #[arg(long)]
+        review_model: Option<String>,
         #[arg(long, default_value_t = 20)]
         max_steps: u32,
         #[arg(long)]
         trace_dir: Option<PathBuf>,
         /// How the reviewer checks the result: standard | describe | close_look
-        #[arg(long, default_value = "standard")]
-        review: String,
+        /// (default: describe with --review-model, else standard)
+        #[arg(long)]
+        review: Option<String>,
         /// Hold back a click when its target changed since the screenshot it was planned on
         /// (also ZEROFRAME_CLICK_GUARD=1)
         #[arg(long)]
@@ -216,9 +225,9 @@ enum Command {
         run_dir: PathBuf,
         #[arg(long)]
         model: Option<String>,
-        /// standard | describe | close_look
-        #[arg(long, default_value = "standard")]
-        review: String,
+        /// standard | describe | close_look (default: describe with --model, else standard)
+        #[arg(long)]
+        review: Option<String>,
         /// Suite file the run came from; with --case, checks come from the case
         #[arg(long)]
         suite: Option<PathBuf>,
@@ -516,6 +525,7 @@ async fn main() -> Result<()> {
                     timestamp: TestTraceRecorder::now_iso(),
                     target: format!("{:?}", ctx.target),
                     task: script.display().to_string(),
+                    coords: None,
                 });
                 let shot = rec
                     .save_screenshot("baseline", &frame.jpeg)
@@ -577,6 +587,7 @@ async fn main() -> Result<()> {
             text,
             window,
             model,
+            review_model,
             trace_dir,
             html,
             junit,
@@ -628,6 +639,8 @@ async fn main() -> Result<()> {
                 junit_path: junit,
                 config: cfg,
                 provider_override: None,
+                reviewer_override: None,
+                review_model_override: review_model,
                 review_override,
                 click_guard_override,
             };
@@ -656,13 +669,14 @@ async fn main() -> Result<()> {
             task,
             window,
             model,
+            review_model,
             max_steps,
             trace_dir,
             review,
             click_guard,
             dry_run,
         } => {
-            let review_mode = parse_review_mode(&review)?;
+            let review_mode = review.as_deref().map(parse_review_mode).transpose()?;
             let click_guard = click_guard || click_guard_from_env();
             let resolved = cfg.resolve_provider(model.as_deref())?;
             eprintln!(
@@ -670,7 +684,13 @@ async fn main() -> Result<()> {
                 resolved.id, resolved.auth_mode, resolved.model, resolved.coord_space
             );
             let provider = build_provider(resolved)?;
-            let runner = AgentRunner::new(platform, provider);
+            let reviewer = cfg.resolve_reviewer(review_model.as_deref())?;
+            let review_mode = review_mode.unwrap_or(ReviewMode::default_for(reviewer.is_some()));
+            let mut runner = AgentRunner::new(platform, provider);
+            if let Some(resolved) = reviewer {
+                eprintln!("[ZeroFrame] reviewer={} model={}", resolved.id, resolved.model);
+                runner = runner.with_reviewer(build_provider(resolved)?);
+            }
             let opts = RunOptions {
                 task,
                 target: window.target(),
@@ -704,7 +724,8 @@ async fn main() -> Result<()> {
             prompt_only,
             out,
         } => {
-            let mode = parse_review_mode(&review)?;
+            let asked = review.as_deref().map(parse_review_mode).transpose()?;
+            let mode = asked.unwrap_or(ReviewMode::default_for(model.is_some()));
             let spec = suite.as_deref().map(TestSuiteSpec::from_file).transpose()?;
             let case_spec = match (&spec, case.as_deref()) {
                 (Some(spec), Some(name)) => Some(
@@ -724,7 +745,10 @@ async fn main() -> Result<()> {
             let rebuilt = rebuild_review(&run_dir, at_step, replay_case)?;
             if let Some(dir) = out.as_ref() {
                 std::fs::create_dir_all(dir)?;
-                std::fs::write(dir.join(format!("step{:03}_review.jpg", rebuilt.step)), &rebuilt.shots.jpeg)?;
+                for (i, page) in rebuilt.shots.pages(mode).iter().enumerate() {
+                    let page_no = if i == 0 { String::new() } else { format!("_{}", i + 1) };
+                    std::fs::write(dir.join(format!("step{:03}_review{page_no}.jpg", rebuilt.step)), &page.0)?;
+                }
             }
             let checks: Vec<serde_json::Value> = rebuilt
                 .checks
@@ -734,13 +758,14 @@ async fn main() -> Result<()> {
             let mut result = serde_json::json!({
                 "run_dir": run_dir.display().to_string(),
                 "step": rebuilt.step,
-                "mode": review,
+                "mode": mode.name(),
                 "screenshots": rebuilt.shots.shot_lines(),
                 "screenshot_details": rebuilt.shots.details,
                 "checks": checks,
                 "inputs": rebuilt.inputs,
                 "facts": rebuilt.facts,
             });
+            let mut failed: Option<String> = None;
             if prompt_only {
                 result["system"] = serde_json::json!(zeroframe_engine::prompt::build_verify_system_prompt_for(mode));
                 result["user"] = serde_json::json!(zeroframe_engine::prompt::build_verify_user_prompt(
@@ -749,16 +774,21 @@ async fn main() -> Result<()> {
                     &rebuilt.shots,
                     &rebuilt.inputs,
                     &rebuilt.facts,
+                    rebuilt.coords,
                     mode
                 ));
             } else {
                 let resolved = cfg.resolve_provider(model.as_deref())?;
-                eprintln!("[ZeroFrame Review] provider={} model={} mode={review}", resolved.id, resolved.model);
+                eprintln!("[ZeroFrame Review] provider={} model={} mode={}", resolved.id, resolved.model, mode.name());
                 result["model"] = serde_json::json!(format!("{}:{}", resolved.id, resolved.model));
                 let provider = build_provider(resolved)?;
                 let mut usage = TokenUsage::default();
                 let mut runs = Vec::new();
                 for i in 1..=repeat.max(1) {
+                    // Asking on would fail the same way.
+                    if failed.is_some() {
+                        break;
+                    }
                     let outcome = review_run(
                         provider.as_ref(),
                         &ReviewInput {
@@ -767,6 +797,7 @@ async fn main() -> Result<()> {
                             shots: &rebuilt.shots,
                             inputs: &rebuilt.inputs,
                             facts: &rebuilt.facts,
+                            coords: rebuilt.coords,
                             mode,
                         },
                         &mut usage,
@@ -776,8 +807,10 @@ async fn main() -> Result<()> {
                         std::fs::write(dir.join(format!("step{:03}_review_{i}.txt", rebuilt.step)), &outcome.transcript)?;
                     }
                     let passed = !outcome.checks.is_empty() && outcome.checks.iter().all(|c| c.passed());
+                    failed = outcome.error;
                     runs.push(serde_json::json!({
                         "passed": passed,
+                        "error": failed,
                         "verification": outcome.checks,
                         "transcript": outcome.transcript,
                     }));
@@ -786,6 +819,9 @@ async fn main() -> Result<()> {
                 result["token_usage"] = serde_json::to_value(&usage)?;
             }
             println!("{}", serde_json::to_string_pretty(&result)?);
+            if let Some(why) = failed {
+                anyhow::bail!("the run was not reviewed: {why}");
+            }
         }
         Command::Realtime {
             task,

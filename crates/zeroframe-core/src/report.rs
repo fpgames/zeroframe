@@ -246,6 +246,7 @@ fn render_timeline_html(out: &mut String, events: &[TraceEvent], trace_dir: Opti
                 timestamp,
                 target,
                 task,
+                ..
             } => {
                 let _ = write!(
                     out,
@@ -325,6 +326,16 @@ fn render_timeline_html(out: &mut String, events: &[TraceEvent], trace_dir: Opti
                     out,
                     r#"<div class="ev ev-checkpoint"><div class="ev-head"><span class="tag cp">CHECKPOINT</span><strong>Step {step}</strong><span>{}</span></div>{img_html}</div>"#,
                     html_escape(label),
+                );
+            }
+            TraceEvent::Typed { step, screenshot_path } => {
+                let img_html = screenshot_path
+                    .as_deref()
+                    .and_then(|p| render_screenshot_thumb(p, trace_dir, &format!("Step {step} after typing")))
+                    .unwrap_or_default();
+                let _ = write!(
+                    out,
+                    r#"<div class="ev ev-observe"><div class="ev-head"><span class="tag obs">TYPED</span><strong>Step {step}</strong><span class="meta">screen right after typing</span></div>{img_html}</div>"#,
                 );
             }
             TraceEvent::Assertion {

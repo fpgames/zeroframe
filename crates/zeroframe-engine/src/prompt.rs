@@ -1,6 +1,7 @@
 use zeroframe_core::{CapturedFrame, CoordSpace, ExpectationCheck};
 
 use crate::review::{CheckItem, CheckKind, ReviewImage, ReviewMode};
+use crate::screen::Reacted;
 
 /// How many recent action results the model sees.
 pub const HISTORY_LINES: usize = 10;
@@ -66,7 +67,7 @@ pub fn build_user_prompt(
     step: u32,
     frame: &CapturedFrame,
     coord_space: CoordSpace,
-    reacted: Option<bool>,
+    reacted: Option<Reacted>,
     history: &[String],
 ) -> String {
     let mut out = format!("Task: {task}\nStep: {step}");
@@ -77,10 +78,10 @@ pub fn build_user_prompt(
         out.push_str(&format!("\nTarget window: {} ({})", w.title, w.app_name));
     }
     if let Some(reacted) = reacted {
-        out.push_str(if reacted {
-            "\nScreen reacted to your last inputs: yes"
-        } else {
-            "\nScreen reacted to your last inputs: NO (its own background animation is ignored)"
+        out.push_str(match reacted {
+            Reacted::Yes => "\nScreen reacted to your last inputs: yes",
+            Reacted::Barely => "\nScreen reacted to your last inputs: only a small part changed; look whether it is what you meant",
+            Reacted::No => "\nScreen reacted to your last inputs: NO (its own background animation is ignored)",
         });
     }
     if !history.is_empty() {
@@ -96,34 +97,55 @@ pub fn build_user_prompt(
 }
 
 /// One line per screenshot, written before any verdict in the `describe` and `close_look` modes.
-const DESCRIBE_LINE: &str = "#<shot>: <which screen it is (title, tab, layout) and the readable text or selected item that tells it apart>";
+const DESCRIBE_LINE: &str = "#<shot>: <what it shows, with the text or state that tells it apart>";
+
+/// How to judge, whatever the game and the check. Rules for one kind of screen, input or wording do
+/// not belong here: they help one case and mislead the next.
+const JUDGING: &str = r#"- Judge what a check is meant to establish, as a sensible human tester would, not its wording.
+- What a check says was done must really have happened during the run, steps in their order; that things look right in the end does not show it. How it was triggered does not matter, unless the check is about that.
+- The inputs tell what was sent, the screenshots what came of it: together they are the evidence. pass only when they show everything the check asks for.
+- For something that changes, cite a screenshot before it and one after it that visibly differ, in that order.
+- Tell a screenshot by what is on it, not by the step it was taken at.
+- What is asked for only under a condition holds when that condition never came up.
+- fail only when the evidence goes against what is meant. When it cannot show it, or is too small to read, answer unsure."#;
 
 pub fn build_verify_system_prompt() -> String {
     build_verify_system_prompt_for(ReviewMode::Standard)
 }
 
 pub fn build_verify_system_prompt_for(mode: ReviewMode) -> String {
-    let base = r#"You are a strict QA reviewer. Judge ONLY from the attached screenshots and what the test engine measured. Nobody's description of the run is evidence.
-The image holds the run's screenshots in time order, each numbered in its top-left corner (left to right, then top to bottom); the last one is the screen right now.
-For every numbered check reply exactly one line:
+    let (order, only) = if mode.describes() {
+        (
+            format!("First, before judging anything, write one line per screenshot:\n{DESCRIBE_LINE}\nThen for every numbered check exactly one line:"),
+            "Nothing but those lines.",
+        )
+    } else {
+        ("For every numbered check reply exactly one line:".to_string(), "One line per check, no other text.")
+    };
+    format!(
+        r#"You are an experienced QA reviewer. Judge ONLY from the attached screenshots and what the test engine measured. Nobody's description of the run is evidence.
+The attached images hold the run's screenshots in time order, each numbered in its top-left corner (left to right, then top to bottom, image after image); the last one is the screen right now.
+{order}
 pass <n> #<shot>[,#<shot>...] "<what those screenshots show that proves it>"
 fail <n> #<shot> "<what contradicts it>"
 unsure <n> "<what is missing>"
 Rules:
-- pass only with evidence you can point at in the cited screenshots, cited in the order things happened.
-- Something that happens (moving, jumping, opening, switching, loading, changing) needs a cited screenshot before it and one after it that visibly differ. Screenshots the engine measured as the same picture or almost the same show that nothing visible happened between them.
-- Name what a screenshot shows from what is on it (title, layout, text), not from the step it was taken at.
-- [precondition] and [step] checks must be shown done the way they are written (the stated account, item, menu or route), steps in their order. If the screenshots or the inputs show another way, fail.
-- A check about an earlier moment is judged on the screenshot of that moment. If no screenshot shows it, or it is too small to read, answer unsure.
-- One line per check, no other text."#;
-    if !mode.describes() {
-        return base.to_string();
-    }
-    base.replace(
-        "For every numbered check reply exactly one line:",
-        &format!("First, before judging anything, write one line per screenshot:\n{DESCRIBE_LINE}\nThen for every numbered check exactly one line:"),
+{JUDGING}
+- {only}"#
     )
-    .replace("- One line per check, no other text.", "- Nothing but those lines.")
+}
+
+/// Heads the list of screenshots.
+const SHOTS_HEADER: &str = "Screenshots, as measured by the test engine (each taken at the start of its step, before that step's inputs):";
+
+/// Heads the list of inputs. Their positions are easily taken for pixels of the image shown.
+fn inputs_header(coords: CoordSpace) -> String {
+    let unit = match coords {
+        CoordSpace::Norm1000 => "thousandths of the window's width and height (500 500 is its centre), not pixels",
+        CoordSpace::ImagePixels => "pixels of the full-size screenshot the tester saw, not of the smaller ones here",
+        CoordSpace::LogicalPoints => "points of the whole desktop, not pixels of the screenshots here",
+    };
+    format!("\nInputs the engine sent, with results (positions are in {unit}):\n")
 }
 
 /// The reviewer's question: the task, the measured screenshots and inputs, and the checks. The
@@ -134,15 +156,16 @@ pub fn build_verify_user_prompt(
     shots: &ReviewImage,
     inputs: &[String],
     facts: &[String],
+    coords: CoordSpace,
     mode: ReviewMode,
 ) -> String {
-    let mut out = format!("Task given to the tester:\n{}\n\nScreenshots, as measured by the test engine:\n", task.trim());
+    let mut out = format!("Task given to the tester:\n{}\n\n{SHOTS_HEADER}\n", task.trim());
     for line in shots.shot_lines() {
         out.push_str(&line);
         out.push('\n');
     }
     if !inputs.is_empty() {
-        out.push_str("\nInputs the engine sent, with results:\n");
+        out.push_str(&inputs_header(coords));
         for line in inputs {
             out.push_str(line);
             out.push('\n');
@@ -184,70 +207,98 @@ pub fn parse_descriptions(reply: &str) -> Vec<(usize, String)> {
 
 pub fn build_close_look_system_prompt() -> String {
     format!(
-        r#"You are a strict QA reviewer taking a closer look at the first review of one check. The image shows only the screenshots it cited, larger, each with its number in the run in its top-left corner.
-First write one line per screenshot, before judging:
+        r#"You are an experienced QA reviewer. The image shows some screenshots of one test run in time order, each with its number in the run in its top-left corner. Judge one check ONLY from them and what the test engine measured.
+First, before judging, write one line per screenshot:
 {DESCRIBE_LINE}
-Then one last line, either
-confirm
-if these screenshots really show what the first review said, or
-reject "<what they show instead>"
-If the first review passed the check, reject when they do not show everything the check needs or you cannot read it. If it failed the check, reject when what it named is not on them. Nobody's description of the run is evidence."#
+Then, for each thing the check asks for, leaving none out, exactly one line:
+pass #<shot>[,#<shot>...] "<what those screenshots show that proves it>"
+fail #<shot> "<what contradicts it>"
+unsure "<what is missing>"
+Rules:
+{JUDGING}
+- Nothing but those lines."#
     )
 }
 
-/// The closer look at one check the first review passed or failed: the check, what the first
-/// review said and the cited screenshots as measured by the engine.
+/// The closer look at one check: the check and the screenshots `shown`, as measured by the engine.
+/// What the first review said is left out: a reviewer asked to confirm it answers for its wording
+/// instead of for the check.
 pub fn build_close_look_user_prompt(
     check: &CheckItem,
-    first: &ExpectationCheck,
-    cites: &[usize],
+    shown: &[usize],
     shots: &ReviewImage,
     inputs: &[String],
+    coords: CoordSpace,
 ) -> String {
     let lines = shots.shot_lines();
-    let said = if first.passed() {
-        format!("The first review passed it. Evidence named: \"{}\"", first.evidence)
-    } else {
-        format!("The first review failed it. What contradicts it, as named: \"{}\"", first.evidence)
-    };
-    let mut out = format!("Check: [{}] {}\n{said}\n\nScreenshots, as measured by the test engine:\n", check.kind.name(), check.text);
-    for &k in cites {
+    let mut out = format!("{SHOTS_HEADER}\n");
+    for &k in shown {
         if let Some(line) = lines.get(k.wrapping_sub(1)) {
             out.push_str(line);
             out.push('\n');
         }
     }
+    let hidden: Vec<String> = (1..=lines.len()).filter(|k| !shown.contains(k)).map(|k| format!("#{k}")).collect();
+    if !hidden.is_empty() {
+        out.push_str(&format!("Also taken in this run, but not in the image: {}.\n", hidden.join(", ")));
+    }
+    out.push_str(&format!("The run's last screenshot is #{}.\n", lines.len()));
     if !inputs.is_empty() && check.kind != CheckKind::Expected {
-        out.push_str("\nInputs the engine sent, with results:\n");
+        out.push_str(&inputs_header(coords));
         for line in inputs {
             out.push_str(line);
             out.push('\n');
         }
     }
-    out.push_str("\nFirst one line per screenshot, then confirm or reject:");
+    out.push_str(&format!("\nCheck: [{}] {}\n", check.kind.name(), check.text));
+    out.push_str("\nFirst one line per screenshot, then one verdict line for each thing the check asks for:");
     out
 }
 
-/// `Some(Ok(()))` for confirm, `Some(Err(reason))` for reject, `None` when neither was given.
-/// The last such line counts.
-pub fn parse_close_look(reply: &str) -> Option<Result<(), String>> {
-    reply.lines().rev().find_map(|line| {
-        let line = line.trim().trim_start_matches(['-', '*', ' ']).trim();
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("confirm") {
-            Some(Ok(()))
-        } else if lower.starts_with("reject") {
-            let why = line["reject".len()..].trim().trim_start_matches([':', '：']).trim();
-            Some(Err(why.trim_matches(['"', '“', '”']).trim().to_string()))
-        } else {
-            None
+/// What a closer look found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseLook {
+    /// Everything the check asks for is shown.
+    Pass,
+    /// Something goes against it: what.
+    Fail(String),
+    /// Something is not shown: what.
+    Unsure(String),
+}
+
+/// The conclusion from a closer look at the screenshots `shown`: only as good as its worst line, so
+/// proving one of the things a check asks for does not pass the rest. `None` without any verdict.
+pub fn parse_close_look(reply: &str, shown: &[usize]) -> Option<CloseLook> {
+    let (mut passed, mut failed, mut unsure) = (false, Vec::new(), Vec::new());
+    for line in reply.lines() {
+        let line = line.trim().trim_start_matches(['-', '*', ' ']);
+        let (verdict, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let verdict = verdict.trim_end_matches([':', '.']).to_ascii_lowercase();
+        if !matches!(verdict.as_str(), "pass" | "fail" | "unsure") {
+            continue;
         }
-    })
+        // Some reviewers number their lines.
+        let rest = rest.trim_start().trim_start_matches(|c: char| c.is_ascii_digit() || ".:)".contains(c));
+        let (cites, why) = split_citations(rest);
+        let seen = !cites.is_empty() && cites.iter().all(|k| shown.contains(k)) && !why.is_empty();
+        match verdict.as_str() {
+            "pass" if seen => passed = true,
+            "fail" if seen => failed.push(why),
+            "unsure" if !why.is_empty() => unsure.push(why),
+            "unsure" => unsure.push("not shown".into()),
+            _ => unsure.push("no screenshot was named for it, or not what is on it".into()),
+        }
+    }
+    match (failed.is_empty(), unsure.is_empty()) {
+        (false, _) => Some(CloseLook::Fail(failed.join("; "))),
+        (true, false) => Some(CloseLook::Unsure(unsure.join("; "))),
+        (true, true) => passed.then_some(CloseLook::Pass),
+    }
 }
 
 /// `#2,#5 "text"`, `#5,6,8`, `#5-#8`, `#5、#6` -> (shots, "text"). After a list separator or a
 /// range sign a number belongs to the citation even without its `#`.
-fn split_citations(rest: &str) -> (Vec<usize>, String) {
+pub(crate) fn split_citations(rest: &str) -> (Vec<usize>, String) {
     let c: Vec<char> = rest.chars().collect();
     let n = c.len();
     let skip_ws = |mut i: usize| {
@@ -350,9 +401,13 @@ pub fn parse_verdicts(reply: &str, checks: &[CheckItem], shots: &ReviewImage) ->
         else {
             continue;
         };
-        if n == 0 || n > checks.len() {
-            continue;
-        }
+        let n = match n {
+            n if (1..=checks.len()).contains(&n) => n,
+            // With a single check every verdict is about it, whatever number it was given (the
+            // screenshot's, for one).
+            _ if checks.len() == 1 => 1,
+            _ => continue,
+        };
         let (cites, evidence) = split_citations(parts.next().unwrap_or(""));
         match &mut found[n - 1] {
             Some(seen) => {
@@ -505,7 +560,7 @@ mod tests {
 
     #[test]
     fn normalized_prompts_never_show_pixel_values() {
-        let p = build_user_prompt("open settings", 2, &frame(), CoordSpace::Norm1000, Some(false), &[]);
+        let p = build_user_prompt("open settings", 2, &frame(), CoordSpace::Norm1000, Some(Reacted::No), &[]);
         for px in ["1280", "765", "640", "600"] {
             assert!(!p.contains(px), "pixel value {px} leaked into: {p}");
         }
@@ -547,6 +602,25 @@ mod tests {
     }
 
     #[test]
+    fn a_single_check_is_judged_whatever_number_the_reviewer_gave_it() {
+        let one = expected(&["the list shows 5 items"]);
+        let labels: Vec<String> = (1..=10).map(|i| format!("step {i}")).collect();
+        let sheet = shots(&labels.iter().map(String::as_str).collect::<Vec<_>>());
+        // The screenshot's number written in place of the check's, twice.
+        let v = parse_verdicts("pass 10 #10 \"5 items listed\"\npass 10 #10 \"list open\"", &one, &sheet);
+        assert!(v[0].passed(), "{v:#?}");
+        assert_eq!((v[0].evidence.as_str(), v[0].frames.len()), ("5 items listed", 1));
+        // Every other rule still holds, and a verdict against it is not dropped for its number.
+        let v = parse_verdicts("pass 10 \"5 items\"", &one, &sheet);
+        assert!(!v[0].passed() && v[0].evidence.contains("citing"), "{v:#?}");
+        let v = parse_verdicts("pass 1 #10 \"list open\"\nfail 2 #10 \"only 4 items\"", &one, &sheet);
+        assert!(!v[0].passed() && v[0].evidence.contains("conflicting"), "{v:#?}");
+        // With several checks nobody can tell which one was meant.
+        let v = parse_verdicts("pass 10 #10 \"x\"", &expected(&["a", "b"]), &sheet);
+        assert!(v.iter().all(|c| c.evidence.contains("no verdict")), "{v:#?}");
+    }
+
+    #[test]
     fn a_pass_needs_evidence_a_citation_and_no_contradiction() {
         let exp = expected(&["e1", "e2", "e3", "e4", "e5", "e6"]);
         let sheet = shots(&["start", "training", "menu", "now"]);
@@ -567,6 +641,48 @@ mod tests {
         // A pass with an empty evidence string never counts, however it was built.
         let bare = ExpectationCheck { evidence: " ".into(), ..one[0].clone() };
         assert!(!bare.passed());
+    }
+
+    #[test]
+    fn a_closer_look_answers_for_the_check_itself() {
+        let sheet = shots(&["step 1", "step 2", "now"]);
+        let check = CheckItem { kind: CheckKind::Precondition, text: "account test02".into() };
+        let inputs = ["step 1: type \"test02\" -> sent".to_string()];
+        let ask = |shown: &[usize]| build_close_look_user_prompt(&check, shown, &sheet, &inputs, CoordSpace::Norm1000);
+        let user = ask(&[1, 2]);
+        assert!(user.contains("#1 step 1\n#2 step 2"), "{user}");
+        assert!(user.contains("Check: [precondition] account test02\n"), "{user}");
+        // It knows that the run went on after what it is shown.
+        assert!(user.contains("not in the image: #3.\nThe run's last screenshot is #3."), "{user}");
+        assert!(!ask(&[1, 2, 3]).contains("not in the image"));
+        // It is not asked to agree with anybody.
+        for text in [&user, &build_close_look_system_prompt()] {
+            assert!(!text.contains("first review") && !text.contains("confirm") && !text.contains("reject"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_closer_look_is_as_good_as_its_worst_line() {
+        let look = |reply: &str| parse_close_look(reply, &[2, 3]);
+        assert_eq!(look("#2: menu\n#3: lobby\npass #2 \"menu\"\n- PASS 2: #2,#3 \"lobby\""), Some(CloseLook::Pass));
+        assert_eq!(look("pass #2 \"menu\"\nunsure \"no lobby\""), Some(CloseLook::Unsure("no lobby".into())));
+        assert_eq!(look("unsure \"no lobby\"\nfail #3 \"an error\"\npass #2 \"menu\""), Some(CloseLook::Fail("an error".into())));
+        // Nothing named, nothing said, or a screenshot that was not shown.
+        for reply in ["pass \"menu\"", "pass #2", "pass #1 \"menu\"", "fail #9 \"gone\""] {
+            assert!(matches!(look(reply), Some(CloseLook::Unsure(_))), "{reply}");
+        }
+        assert_eq!(look("#2: menu\nlooks fine"), None);
+    }
+
+    #[test]
+    fn every_review_judges_by_the_same_rules() {
+        for text in [
+            build_verify_system_prompt(),
+            build_verify_system_prompt_for(ReviewMode::Describe),
+            build_close_look_system_prompt(),
+        ] {
+            assert!(text.contains(JUDGING), "{text}");
+        }
     }
 
     #[test]
