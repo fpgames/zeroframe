@@ -505,6 +505,19 @@ async fn covered_same_named_window_is_driven_without_disturbing_the_user() {
         let _ = SetWindowPos(hwnd(user), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
+    // The game's window grows: the next picture is the whole window, not cut off at its old size.
+    let old = platform.capture(&restored, 1280, 75).await.unwrap().window.unwrap().bounds;
+    unsafe {
+        let (w, h) = (old.width as i32 + 260, old.height as i32 + 60);
+        let _ = SetWindowPos(hwnd(id), Some(HWND_NOTOPMOST), 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE);
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let grown = platform.capture(&restored, 1280, 75).await.unwrap();
+    let now = grown.window.as_ref().unwrap().bounds;
+    assert!(now.width > old.width + 100.0, "{old:?} -> {now:?}");
+    let (picture, window) = (grown.width as f64 / grown.height as f64, now.width / now.height);
+    assert!((picture - window).abs() < 0.03, "picture {}x{} of a window {now:?}", grown.width, grown.height);
+
     // The bound game exits: the same-named twin must not inherit the session.
     drop(game);
     std::thread::sleep(Duration::from_millis(300));

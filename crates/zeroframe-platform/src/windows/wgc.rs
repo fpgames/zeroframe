@@ -110,7 +110,14 @@ struct GpuFrameSlot {
     seq: u64,
     timestamp_ms: u64,
     pool_size: SizeInt32,
+    /// The window outgrew the pool: the newest frame was cut off and thrown away, and the next one
+    /// at the full size is awaited.
+    outgrown: bool,
 }
+
+/// How long a capture waits for the first whole frame after the window grew. It normally arrives
+/// with the window's next redraw.
+const REGROW_WAIT: Duration = Duration::from_millis(250);
 
 // SAFETY: `GpuFrameSlot` is only ever accessed while holding `SharedCaptureState::gpu` mutex,
 // strictly serializing all `ID3D11DeviceContext` and texture operations across MTA threads.
@@ -204,6 +211,7 @@ impl ActiveWgcSession {
                 seq: 0,
                 timestamp_ms: 0,
                 pool_size: initial_size,
+                outgrown: false,
             }),
             ready_cv: Condvar::new(),
             closed: AtomicBool::new(false),
@@ -245,8 +253,18 @@ impl ActiveWgcSession {
                     unsafe { src_tex.GetDesc(&mut src_desc) };
                     let copy_w = (content_size.Width as u32).min(src_desc.Width);
                     let copy_h = (content_size.Height as u32).min(src_desc.Height);
+                    // The pool still has the window's former size: this frame lacks the right or
+                    // bottom part of the picture.
+                    let cut_off = content_size.Width as u32 > src_desc.Width
+                        || content_size.Height as u32 > src_desc.Height;
 
-                    if copy_w > 0 && copy_h > 0 {
+                    if cut_off {
+                        if let Ok(mut slot) = cb_shared.gpu.lock() {
+                            slot.outgrown = true;
+                            slot.pool_size = content_size;
+                        }
+                        need_recreate = Some(content_size);
+                    } else if copy_w > 0 && copy_h > 0 {
                         let now_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
@@ -292,6 +310,7 @@ impl ActiveWgcSession {
                                 }
                                 slot.seq += 1;
                                 slot.timestamp_ms = now_ms;
+                                slot.outgrown = false;
                             }
                             if content_size.Width != slot.pool_size.Width
                                 || content_size.Height != slot.pool_size.Height
@@ -367,6 +386,11 @@ impl ActiveWgcSession {
         !self.shared.closed.load(Ordering::Acquire)
     }
 
+    /// The newest frame is from before the window grew.
+    fn is_outgrown(&self) -> bool {
+        self.is_alive() && self.shared.gpu.lock().is_ok_and(|s| s.outgrown)
+    }
+
     fn grab_latest(&self, first_frame_timeout: Duration) -> Result<WgcRawFrame> {
         let mut slot = self
             .shared
@@ -380,6 +404,17 @@ impl ActiveWgcSession {
                 .ready_cv
                 .wait_timeout_while(slot, first_frame_timeout, |s| {
                     s.seq == 0 && !self.shared.closed.load(Ordering::Acquire)
+                })
+                .map_err(|_| PlatformError::CaptureFailed("WGC condvar wait failed".into()))?;
+            slot = guard;
+        }
+
+        if slot.outgrown {
+            let (guard, _) = self
+                .shared
+                .ready_cv
+                .wait_timeout_while(slot, REGROW_WAIT, |s| {
+                    s.outgrown && !self.shared.closed.load(Ordering::Acquire)
                 })
                 .map_err(|_| PlatformError::CaptureFailed("WGC condvar wait failed".into()))?;
             slot = guard;
@@ -517,10 +552,18 @@ impl WgcManager {
             *guard = Some(active);
         }
 
-        let res = guard
+        let mut res = guard
             .as_ref()
             .expect("session initialized")
             .grab_latest(first_frame_timeout);
+        // A window that grew and has not redrawn since sends no whole frame by itself. A new
+        // session always starts with one.
+        if guard.as_ref().is_some_and(ActiveWgcSession::is_outgrown) {
+            *guard = None;
+            let active = ActiveWgcSession::start(target)?;
+            res = active.grab_latest(first_frame_timeout);
+            *guard = Some(active);
+        }
         if res.is_err() {
             // Clear dead/timed-out session so the next call can recover or fall back.
             *guard = None;
