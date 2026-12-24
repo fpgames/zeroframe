@@ -1355,7 +1355,7 @@ async fn on_a_screen_that_moves_all_over_no_reaction_is_neither_claimed_nor_deni
 
 #[tokio::test]
 async fn a_wait_for_what_has_already_come_is_short_and_says_so() {
-    let provider = Scripted::new(vec!["click 500 500\n", "wait_change 8000\n", "wait_change 300\n", "fail \"end\"\n"], vec![]);
+    let provider = Scripted::new(vec!["click 500 500\n", "wait_change\n", "wait_change 300\n", "fail \"end\"\n"], vec![]);
     let _ = AgentRunner::new(Arc::new(MockPlatform::new()), provider.clone())
         .run(opts("open the list"), Arc::new(AtomicBool::new(false)))
         .await
@@ -1363,7 +1363,61 @@ async fn a_wait_for_what_has_already_come_is_short_and_says_so() {
     let third = &provider.agent_prompts()[2];
     assert!(third.contains("Your input before had already changed the screen"), "{third}");
     assert!(!third.contains("TIMED OUT"), "{third}");
-    // Far less than the 8 s asked for, also on a busy computer.
+    // Less than the usual 5 s, also on a busy computer.
     let waited = third.split("nothing more changed in ").nth(1).and_then(|t| t.split(' ').next()).unwrap();
-    assert!((1900..5000).contains(&waited.parse::<u64>().unwrap()), "{third}");
+    assert!((1900..4500).contains(&waited.parse::<u64>().unwrap()), "{third}");
+}
+
+#[tokio::test]
+async fn a_long_wait_for_something_still_to_come_is_not_cut_short() {
+    // The click shows at once that the search began; what it is for comes 4 s later.
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_effect_area(Some(Rect::new(100.0, 40.0, 400.0, 200.0)));
+    let m = mock.clone();
+    let provider = Scripted::thinking(
+        vec!["click 500 500\n", "wait_change 30000\n", "fail \"end\"\n"],
+        0,
+        Some(Box::new(move |turn| {
+            if turn == 1 {
+                let m = m.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(4000));
+                    m.set_patch(Some((Rect::new(600.0, 300.0, 400.0, 300.0), 220)));
+                });
+            }
+        })),
+    );
+    let _ = AgentRunner::new(mock, provider.clone())
+        .run(opts("find a match"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    let third = &provider.agent_prompts()[2];
+    assert!(third.contains("wait_change 30000 -> screen changed after"), "{third}");
+}
+
+#[tokio::test]
+async fn a_wait_for_what_came_while_the_model_was_thinking_ends_at_once() {
+    // The new screen is there 400 ms after the screenshot, well before the reply.
+    let mock = Arc::new(MockPlatform::new());
+    let m = mock.clone();
+    let provider = Scripted::thinking(
+        vec!["wait_change 9000\n", "fail \"end\"\n"],
+        1500,
+        Some(Box::new(move |turn| {
+            if turn == 0 {
+                let m = m.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(400));
+                    m.set_patch(Some((Rect::new(100.0, 100.0, 1000.0, 500.0), 220)));
+                });
+            }
+        })),
+    );
+    let _ = AgentRunner::new(mock, provider.clone())
+        .run(opts("wait for the loading screen"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    let second = &provider.agent_prompts()[1];
+    let waited = second.split("screen changed after ").nth(1).and_then(|t| t.split(' ').next()).expect(second);
+    assert!(waited.parse::<u64>().unwrap() < 3000, "{second}");
 }

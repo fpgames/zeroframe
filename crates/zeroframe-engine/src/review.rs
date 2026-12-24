@@ -40,9 +40,12 @@ const NEW_STATE_SHARE: f32 = 0.1;
 /// Screenshots on one image when small text has to be readable.
 const PAGE_SHOTS: usize = 4;
 /// Input log lines the reviewer sees, in time order.
-pub const REVIEW_LOG_LINES: usize = 40;
+pub const REVIEW_LOG_LINES: usize = 100;
 /// Of those, the first lines of the run (how it began, e.g. the login), kept however long it gets.
-const REVIEW_LOG_HEAD: usize = 12;
+const REVIEW_LOG_HEAD: usize = 20;
+/// The last different screens before the current one that are always shown: how the run came to its
+/// end is often what is to be proven, also when those pages were shown before.
+const LAST_SCREENS: usize = 3;
 
 /// The input log lines the reviewer sees: all of them, or for a long run its first
 /// `REVIEW_LOG_HEAD` lines and the latest, with how many were left out between.
@@ -167,6 +170,15 @@ pub(crate) fn changed_cells(a: &LumaGrid, a_idle: Option<&Idle>, b: &LumaGrid, b
     let outside = |of: fn(&Idle) -> &MotionMask| change_score(a, b, &ignored(of)).outside;
     let steady = outside(|i| &i.steady);
     if share(steady, b) >= NEW_STATE_SHARE { steady } else { outside(|i| &i.all) }
+}
+
+/// Whether `now` plainly shows another screen than `shown`: a good part of the picture is different,
+/// beyond what keeps moving by itself and beyond what still moves from `now` to `next`.
+pub(crate) fn is_another_screen(shown: &LumaGrid, now: &LumaGrid, next: &LumaGrid, ambient: Option<&AmbientModel>) -> bool {
+    let steady = ambient.filter(|a| a.pairs() >= STEADY_PAIRS).and_then(AmbientModel::repeating_mask);
+    let mask = steady.unwrap_or_else(|| MotionMask::for_grid(now));
+    let changed = |a, b| share(change_score(a, b, &mask).outside, now);
+    changed(shown, now) - changed(now, next) >= NEW_STATE_SHARE
 }
 
 /// Cells that must differ for two screenshots to count as different pictures.
@@ -457,7 +469,8 @@ impl KeyframeLog {
         keep
     }
 
-    /// Of the screens from `from` to `end`, back in time order: the first screen; the tester's checkpoints,
+    /// Of the screens from `from` to `end`, back in time order: the first screen; the last few
+    /// different ones ([`LAST_SCREENS`]), shown before or not; the tester's checkpoints,
     /// the latest first (what was done over after a review sent it back is what counts now); one of
     /// every distinct screen of the run (a page left and returned to is one screen), those on show
     /// longest first, then the latest; latest first, the first state of a screen that changed state
@@ -541,6 +554,19 @@ impl KeyframeLog {
                 needed.push(i);
             }
         }
+        // How it came to its end.
+        let mut closing: Vec<usize> = Vec::new();
+        for i in (from + 1..end).rev() {
+            if closing.len() == LAST_SCREENS.min(most / 3) {
+                break;
+            }
+            if unlike_now(i) || !closing.is_empty() {
+                let next = closing.last().copied();
+                if next.is_none_or(|n| differs(i, n) >= NEW_STATE_SHARE) {
+                    closing.push(i);
+                }
+            }
+        }
         let near = |keep: &[usize], i: usize| {
             !self.frames[i].typed && keep.iter().any(|&k| differs(k.min(i), k.max(i)) < NEAR_SHARE)
         };
@@ -551,7 +577,11 @@ impl KeyframeLog {
                 marked.push(i);
             }
         }
-        let wanted = needed.len() + marked.iter().filter(|i| !needed.contains(i)).count();
+        let mut all_wanted = needed.clone();
+        all_wanted.extend(marked.iter().chain(&closing));
+        all_wanted.sort_unstable();
+        all_wanted.dedup();
+        let wanted = all_wanted.len();
         let room = wanted.clamp(least, most);
         if end - from <= room {
             return (from..end).collect();
@@ -566,8 +596,8 @@ impl KeyframeLog {
         let all: Vec<usize> = (from..end).collect();
         // The other screens keep a place too, however many checkpoints there are.
         marked.truncate(room * 3 / 5);
-        let order: Vec<usize> = std::iter::once(from)
-            .chain(marked)
+        let order: Vec<usize> = marked
+            .into_iter()
             .chain(one_each)
             .chain(extras)
             .chain(spread(&lasts, room.saturating_sub(1)))
@@ -576,7 +606,7 @@ impl KeyframeLog {
             .chain(spread(&all, room))
             .chain(all.iter().copied())
             .collect();
-        let mut keep: Vec<usize> = Vec::with_capacity(room);
+        let mut keep: Vec<usize> = std::iter::once(from).chain(closing).collect();
         for alike in [false, true] {
             for &i in &order {
                 if keep.len() < room && !keep.contains(&i) && (alike || !near(&keep, i)) {
@@ -1044,7 +1074,7 @@ mod tests {
             log.observed(step, &fight(100 + step), Some(&ambient));
             log.learned(Some(&ambient));
             if [9, 15, 21].contains(&step) {
-                log.checkpoint(step, "hit", &fight(200 + step), Some(&ambient));
+                log.checkpoint(step, "hit", &fight(210 + step), Some(&ambient));
             }
         }
         // Back in the menu.
@@ -1084,6 +1114,22 @@ mod tests {
         let quick = log.review_image(&menu(40), None);
         assert!(quick.len() <= MAX_REVIEW_FRAMES_WIDE);
         assert!(moments.iter().all(|m| quick.details.iter().any(|d| d.contains(m))), "{:?}", quick.details);
+    }
+
+    #[test]
+    fn the_way_back_to_a_page_shown_before_is_shown() {
+        // Menu, choice, then a fight of many different moments, and back the same way.
+        let mut log = KeyframeLog::default();
+        log.observed(1, &frame(20), None);
+        log.observed(2, &frame(120), None);
+        (3..30).for_each(|step| log.observed(step, &fight(step), None));
+        log.observed(30, &frame(120), None);
+        for mode in [ReviewMode::Standard, ReviewMode::Describe] {
+            let img = log.review_image_up_to(&frame(20), None, mode.max_shots());
+            assert_eq!(img.labels[img.len() - 2..], ["step 30", "now"], "{:?}", img.labels);
+            assert!(img.labels.contains(&"step 1".to_string()) && img.labels.contains(&"step 29".to_string()), "{:?}", img.labels);
+            assert!(img.len() <= mode.max_shots());
+        }
     }
 
     #[test]
@@ -1320,13 +1366,13 @@ mod tests {
 
     #[test]
     fn long_input_logs_keep_how_the_run_began() {
-        let lines: Vec<String> = (1..=100).map(|i| format!("step {i}: click 1 1 -> ok")).collect();
+        let lines: Vec<String> = (1..=160).map(|i| format!("step {i}: click 1 1 -> ok")).collect();
         let kept = review_log(&lines);
         assert_eq!(kept.len(), REVIEW_LOG_LINES + 1);
         assert_eq!(kept[0], "step 1: click 1 1 -> ok");
         assert_eq!(kept[REVIEW_LOG_HEAD], "... (60 more inputs) ...");
-        assert_eq!(kept.last().unwrap(), "step 100: click 1 1 -> ok");
-        assert_eq!(review_log(&lines[..40]), lines[..40].to_vec());
+        assert_eq!(kept.last().unwrap(), "step 160: click 1 1 -> ok");
+        assert_eq!(review_log(&lines[..100]), lines[..100].to_vec());
     }
 
     #[test]

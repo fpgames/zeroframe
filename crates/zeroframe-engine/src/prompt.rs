@@ -54,6 +54,7 @@ Rules:
 - Emit every certain action visible on this screen in order, then stop so you see the updated screen.
 - Stop immediately after an action that opens a new menu, scene, or loading screen.
 - The screenshot shows what your last inputs did once the screen had settled. Begin a reply with a wait only if something is still to come, e.g. a loading screen that has not finished.
+- In a scene that runs in real time, inputs sent back to back cancel or hide each other: let each finish (`wait <ms>`) before the next, and take a `checkpoint` while the effect of one that has to be shown is on screen. Send nothing until the game takes input (a countdown, an intro).
 - For game movement or camera control, prefer `hold <key> <ms>` and `aim <dx> <dy>`.
 - Recent actions show results. "FAILED", "TIMED OUT" or "did not react" mean it did not work: do not assume it did.
 - A result that is not as expected may be your own slip: compare what you sent with the task first, and put a slip right or do that part again.

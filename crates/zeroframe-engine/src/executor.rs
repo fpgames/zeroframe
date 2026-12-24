@@ -8,10 +8,11 @@ use zeroframe_core::{
     WaitBudget,
 };
 use zeroframe_core::motion::{MotionMask, change_score};
-use zeroframe_dsl::Action;
+use zeroframe_dsl::{Action, DEFAULT_WAIT_CHANGE_MS};
 use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
 use serde::Serialize;
 
+use crate::review::is_another_screen;
 use crate::screen::{FURTHER_CHANGE_MS, ScreenWatch};
 
 #[derive(Debug, Clone)]
@@ -497,8 +498,10 @@ pub async fn execute_action(
         }
         Action::WaitChange { timeout_ms } => {
             // On its own after a reply whose input has already shown: only something more can come.
+            // Who asks for longer than usual expects that (a match to be found, a level to load).
             let already = ctx.watch.has_already_shown();
-            let timeout = if already { (*timeout_ms).min(FURTHER_CHANGE_MS) } else { *timeout_ms };
+            let usual = *timeout_ms <= DEFAULT_WAIT_CHANGE_MS;
+            let timeout = if already && usual { (*timeout_ms).min(FURTHER_CHANGE_MS) } else { *timeout_ms };
             wait_for_screen_change(platform, ctx, Duration::from_millis(timeout), stop)
                 .await
                 .map(|changed| {
@@ -506,7 +509,7 @@ pub async fn execute_action(
                     note = Some(if changed {
                         format!("screen changed after {ms} ms")
                     } else if already {
-                        format!("nothing more changed in {ms} ms. Your input before had already changed the screen: the screenshot shows the result, there is no need to repeat it")
+                        format!("nothing more changed in {ms} ms. Your input before had already changed the screen: the screenshot shows the result, there is no need to repeat it. If something more is still to come, give it longer, e.g. `wait_change 30000`")
                     } else if ctx.watch.ambient().and_then(|a| a.mask()).is_some_and(|m| m.hides_most()) {
                         format!("waited {ms} ms, cannot tell whether the screen changed: most of the picture keeps moving by itself. Look yourself, and use `wait <ms>` on such a screen")
                     } else {
@@ -711,8 +714,9 @@ async fn sleep_interruptible(dur: Duration, stop: &AtomicBool) {
     }
 }
 
-/// Wait until the screen really changes compared with how it looked before the latest input (or
-/// now, if nothing was sent since), ignoring the screen's own animation.
+/// Wait until the screen really changes compared with how it looked before the latest input (or, if
+/// nothing was sent since, now), ignoring the screen's own animation. What the agent is waiting for
+/// may have come while it was thinking: a screen plainly other than the one it was shown counts.
 pub async fn wait_for_screen_change(
     platform: &Arc<dyn DesktopPlatform>,
     ctx: &ExecutionContext,
@@ -724,6 +728,18 @@ pub async fn wait_for_screen_change(
     ctx.watch.stop_learning();
     let ambient = ctx.watch.ambient();
     let deadline = Instant::now() + timeout;
+    if reference.is_none()
+        && let Some(shown) = ctx.watch.shown_to_agent()
+        && let Some(now) = grab_luma(platform, ctx).await
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(next) = grab_luma(platform, ctx).await
+            && is_another_screen(&shown, &now, &next, ambient.as_ref())
+        {
+            ctx.watch.saw(&next);
+            return Ok(true);
+        }
+    }
     let mut detector = None;
     loop {
         let frame = platform
