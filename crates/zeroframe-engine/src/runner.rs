@@ -691,7 +691,7 @@ impl AgentRunner {
             Err(e) => return (None, unsure(format!("could not capture the screen to check: {e}"))),
         };
         // The run's screens in time order, the current one last.
-        let shots = keyframes.review_image(&frame, watch.ambient().as_ref());
+        let shots = keyframes.review_image_up_to(&frame, watch.ambient().as_ref(), opts.review_mode.max_shots());
         let mut shot_path = None;
         if let Some(rec) = trace.as_ref() {
             // Every page the reviewer is shown.

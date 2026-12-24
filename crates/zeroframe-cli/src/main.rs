@@ -744,7 +744,7 @@ async fn main() -> Result<()> {
                 case: c,
                 check_steps: c.check_steps.unwrap_or(spec.as_ref().is_some_and(|s| s.check_steps)),
             });
-            let rebuilt = rebuild_review(&run_dir, at_step, replay_case)?;
+            let rebuilt = rebuild_review(&run_dir, at_step, replay_case, mode)?;
             if let Some(dir) = out.as_ref() {
                 std::fs::create_dir_all(dir)?;
                 for (i, page) in rebuilt.shots.pages(mode).iter().enumerate() {

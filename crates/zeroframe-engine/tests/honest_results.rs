@@ -696,7 +696,7 @@ async fn a_saved_run_can_be_reviewed_again_offline() {
     let live = provider.requests.lock().unwrap().iter().find(|r| is_review(r)).cloned().unwrap();
 
     let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
-    let rebuilt = zeroframe_engine::rebuild_review(&run_dir, None, None).unwrap();
+    let rebuilt = zeroframe_engine::rebuild_review(&run_dir, None, None, zeroframe_engine::ReviewMode::Standard).unwrap();
     assert_eq!(rebuilt.step, 3);
     // The same screenshots, labels and inputs the live review was shown.
     for line in rebuilt.shots.shot_lines() {
@@ -765,7 +765,7 @@ async fn typed_text_is_shown_to_the_reviewer_before_the_next_click_leaves_the_sc
 
     // The saved run gives an offline review the same screenshots.
     let run_dir = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
-    let rebuilt = zeroframe_engine::rebuild_review(&run_dir, None, None).unwrap();
+    let rebuilt = zeroframe_engine::rebuild_review(&run_dir, None, None, zeroframe_engine::ReviewMode::Standard).unwrap();
     assert_eq!(rebuilt.shots.labels, vec!["step 1", "step 1, right after typing", "now (same picture since step 2)"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -21,6 +21,11 @@ pub const MAX_REVIEW_FRAMES: usize = 9;
 /// Most when the run went through more distinct screens or states than that fit: then every one is
 /// shown, the screenshots smaller.
 pub const MAX_REVIEW_FRAMES_WIDE: usize = 12;
+/// The same for a review that gets its screenshots on several images.
+pub const MAX_REVIEW_FRAMES_PAGED: usize = 20;
+/// Screenshots that differ by less than this share of the picture show the same but for a detail:
+/// the second one waits until everything else has its place.
+const NEAR_SHARE: f32 = 0.02;
 /// Cells of the 256x160 grid that must differ, beyond the screen's own animation, for two
 /// screenshots to count as different pictures. Low enough that a few typed characters count.
 pub const SAME_PICTURE_CELLS: usize = 16;
@@ -83,6 +88,11 @@ impl ReviewMode {
 
     pub fn describes(self) -> bool {
         self != Self::Standard
+    }
+
+    /// Most screenshots a review of this kind looks at.
+    pub fn max_shots(self) -> usize {
+        if self.describes() { MAX_REVIEW_FRAMES_PAGED } else { MAX_REVIEW_FRAMES_WIDE }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -425,15 +435,16 @@ impl KeyframeLog {
         self.frames.is_empty()
     }
 
-    /// Of the first `end` screens, back in time order: the first screen; one of every distinct
-    /// screen of the run (a page left and returned to is one screen), those on show longest first,
-    /// then the latest; latest first, the first state of a screen that changed state notably while
-    /// on show, what was typed on it, and how any other stage ended or began when that differs notably from all of those
-    /// and from `now` (the same page with other content, as on a revisit); then how each stage
-    /// ended and began,
-    /// checkpoints and other screens spread over the run. `MAX_REVIEW_FRAMES - 1` of them, or up to
-    /// `MAX_REVIEW_FRAMES_WIDE - 1` when the distinct screens and states need it.
-    fn pick(&self, end: usize, now: (&LumaGrid, Option<&Idle>)) -> Vec<usize> {
+    /// Of the first `end` screens, back in time order: the first screen; the tester's checkpoints,
+    /// the latest first (what was done over after a review sent it back is what counts now); one of
+    /// every distinct screen of the run (a page left and returned to is one screen), those on show
+    /// longest first, then the latest; latest first, the first state of a screen that changed state
+    /// notably while on show, what was typed on it, and how any other stage ended or began when that
+    /// differs notably from all of those and from `now` (the same page with other content, as on a
+    /// revisit); then how each stage ended and began and other screens spread over the run. One that
+    /// hardly differs from a screenshot already kept comes after all others.
+    /// `MAX_REVIEW_FRAMES - 1` of them, or up to `max - 1` when what is needed takes more.
+    fn pick(&self, end: usize, now: (&LumaGrid, Option<&Idle>), max: usize) -> Vec<usize> {
         if end < MAX_REVIEW_FRAMES {
             return (0..end).collect();
         }
@@ -484,7 +495,7 @@ impl KeyframeLog {
                 needed.push(i);
             }
         }
-        let one_per_screen = 1 + one_each.len();
+        let one_per_screen = needed.len();
         // Content none of those show: a stage's end or start unlike every screenshot kept so far.
         let unlike_now = |i: usize| {
             let f = &self.frames[i];
@@ -507,7 +518,18 @@ impl KeyframeLog {
                 needed.push(i);
             }
         }
-        let room = needed.len().clamp(MAX_REVIEW_FRAMES - 1, MAX_REVIEW_FRAMES_WIDE - 1);
+        let near = |keep: &[usize], i: usize| {
+            !self.frames[i].typed && keep.iter().any(|&k| differs(k.min(i), k.max(i)) < NEAR_SHARE)
+        };
+        // Checkpoints that show something of their own.
+        let mut marked: Vec<usize> = Vec::new();
+        for i in (1..end).rev().filter(|&i| !self.frames[i].checkpoints.is_empty()) {
+            if !near(&[0], i) && !near(&marked, i) {
+                marked.push(i);
+            }
+        }
+        let wanted = needed.len() + marked.iter().filter(|i| !needed.contains(i)).count();
+        let room = wanted.clamp(MAX_REVIEW_FRAMES - 1, max - 1);
         if end <= room {
             return (0..end).collect();
         }
@@ -519,11 +541,9 @@ impl KeyframeLog {
         extras.dedup();
         let checkpoints: Vec<usize> = (0..end).filter(|&i| !self.frames[i].checkpoints.is_empty()).collect();
         let all: Vec<usize> = (0..end).collect();
-        let mut keep: Vec<usize> = Vec::with_capacity(room);
-        // Where every moment is a screen of its own (a fight), those would leave no room for the
-        // moments the tester found worth a checkpoint.
-        let marked = if one_per_screen > room { spread(&checkpoints, room / 2) } else { Vec::new() };
-        for i in std::iter::once(0)
+        // The other screens keep a place too, however many checkpoints there are.
+        marked.truncate(room * 3 / 5);
+        let order: Vec<usize> = std::iter::once(0)
             .chain(marked)
             .chain(one_each)
             .chain(extras)
@@ -531,12 +551,14 @@ impl KeyframeLog {
             .chain(firsts)
             .chain(spread(&checkpoints, room))
             .chain(spread(&all, room))
-        {
-            if keep.len() == room {
-                break;
-            }
-            if !keep.contains(&i) {
-                keep.push(i);
+            .chain(all.iter().copied())
+            .collect();
+        let mut keep: Vec<usize> = Vec::with_capacity(room);
+        for alike in [false, true] {
+            for &i in &order {
+                if keep.len() < room && !keep.contains(&i) && (alike || !near(&keep, i)) {
+                    keep.push(i);
+                }
             }
         }
         keep.sort_unstable();
@@ -546,6 +568,11 @@ impl KeyframeLog {
     /// One image for the reviewer: the earlier screens and `now` (always last) as numbered tiles in
     /// time order. With no earlier screens, `now` is sent as it is.
     pub fn review_image(&self, now: &CapturedFrame, ambient: Option<&AmbientModel>) -> ReviewImage {
+        self.review_image_up_to(now, ambient, MAX_REVIEW_FRAMES_WIDE)
+    }
+
+    /// [`review_image`](Self::review_image) with at most `max` screenshots.
+    pub fn review_image_up_to(&self, now: &CapturedFrame, ambient: Option<&AmbientModel>, max: usize) -> ReviewImage {
         // The latest screen may still be on show: then it is the current one.
         let now_mask = mask_of(ambient);
         let mut end = self.frames.len();
@@ -559,7 +586,7 @@ impl KeyframeLog {
             now_detail = with_checkpoints(now_label.clone(), &last.checkpoints);
         }
         let earlier: Vec<&Keyframe> =
-            self.pick(end, (&now.luma, now_mask.as_ref())).into_iter().map(|i| &self.frames[i]).collect();
+            self.pick(end, (&now.luma, now_mask.as_ref()), max).into_iter().map(|i| &self.frames[i]).collect();
         let mut labels: Vec<String> = earlier.iter().map(|k| k.label()).collect();
         let mut details: Vec<String> = earlier.iter().map(|k| k.detail()).collect();
         let mut typed: Vec<bool> = earlier.iter().map(|k| k.typed).collect();
@@ -1003,6 +1030,37 @@ mod tests {
         assert!(img.len() > 8 && img.len() <= MAX_REVIEW_FRAMES_WIDE, "{:?}", img.labels);
         assert_eq!(img.details.iter().filter(|d| d.contains("hit")).count(), 3, "{:?}", img.details);
         assert!(!img.same_picture(3, 4));
+    }
+
+    #[test]
+    fn checkpoints_have_their_place_however_often_the_run_was_sent_back() {
+        // Two attempts that never leave the menus: pages that hardly differ, over and over.
+        let mut log = KeyframeLog::default();
+        let menu = |i: u32| if i.is_multiple_of(2) { frame_with_text(20, 20 + i) } else { frame_with_text(90, 20 + i) };
+        (1..24).for_each(|step| log.observed(step, &menu(step), None));
+        // A page shown before, opened again.
+        log.observed(24, &menu(2), None);
+        log.checkpoint(24, "list open", &frame(160), None);
+        log.observed(25, &menu(1), None);
+        // The fight, all of it within one step.
+        let moments = ["moved right", "moved left", "attacked twice", "skill used"];
+        for (i, name) in moments.iter().enumerate() {
+            log.checkpoint(26, name, &fight(300 + i as u32), None);
+        }
+        (27..34).for_each(|step| log.observed(step, &menu(step), None));
+        let img = log.review_image_up_to(&menu(40), None, ReviewMode::Describe.max_shots());
+        assert!(img.len() <= MAX_REVIEW_FRAMES_PAGED, "{:?}", img.details);
+        for name in moments.iter().chain(&["list open"]) {
+            assert!(img.details.iter().any(|d| d.contains(name)), "{name} is missing: {:?}", img.details);
+        }
+        // In the order they were taken, the first screen still there.
+        assert_eq!(img.labels[0], "step 1");
+        let at = |name: &str| img.details.iter().position(|d| d.contains(name)).unwrap();
+        assert!(moments.windows(2).all(|m| at(m[0]) < at(m[1])), "{:?}", img.details);
+        // A quick review has less room; the fight is still what it shows.
+        let quick = log.review_image(&menu(40), None);
+        assert!(quick.len() <= MAX_REVIEW_FRAMES_WIDE);
+        assert!(moments.iter().all(|m| quick.details.iter().any(|d| d.contains(m))), "{:?}", quick.details);
     }
 
     #[test]

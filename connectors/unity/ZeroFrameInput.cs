@@ -15,10 +15,13 @@ using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.LowLevel;
@@ -89,8 +92,7 @@ public sealed class ZeroFrameInput : MonoBehaviour
         {
             try
             {
-                using (pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1,
-                           PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly))
+                using (pipe = OpenPipe(name))
                 {
                     pipe.WaitForConnection();
                     var utf8 = new UTF8Encoding(false);
@@ -114,6 +116,66 @@ public sealed class ZeroFrameInput : MonoBehaviour
             }
         }
     }
+
+    /// A pipe only the current user can open, and not from another computer. Unity's Mono does not
+    /// implement PipeOptions.CurrentUserOnly, so Windows is asked directly.
+    private static NamedPipeServerStream OpenPipe(string name)
+    {
+        const uint duplexOverlappedFirst = 0x40080003, byteModeNoRemote = 8;
+        IntPtr token = IntPtr.Zero, user = IntPtr.Zero, sid = IntPtr.Zero, access = IntPtr.Zero;
+        try
+        {
+            Check(OpenProcessToken(GetCurrentProcess(), 8 /* query */, out token));
+            GetTokenInformation(token, 1 /* user */, IntPtr.Zero, 0, out var size);
+            user = Marshal.AllocHGlobal(size);
+            Check(GetTokenInformation(token, 1, user, size, out size));
+            Check(ConvertSidToStringSid(Marshal.ReadIntPtr(user), out sid));
+            Check(ConvertStringSecurityDescriptorToSecurityDescriptor(
+                "D:P(A;;GA;;;" + Marshal.PtrToStringUni(sid) + ")", 1, out access, IntPtr.Zero));
+            var security = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), Descriptor = access };
+            var handle = CreateNamedPipe(@"\\.\pipe\" + name, duplexOverlappedFirst, byteModeNoRemote, 1, 4096, 4096, 0, ref security);
+            Check(!handle.IsInvalid);
+            return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle);
+        }
+        finally
+        {
+            if (access != IntPtr.Zero) LocalFree(access);
+            if (sid != IntPtr.Zero) LocalFree(sid);
+            if (user != IntPtr.Zero) Marshal.FreeHGlobal(user);
+            if (token != IntPtr.Zero) CloseHandle(token);
+        }
+    }
+
+    private static void Check(bool ok)
+    {
+        if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int Length;
+        public IntPtr Descriptor;
+        public int Inherit;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafePipeHandle CreateNamedPipe(string name, uint open, uint mode, uint instances,
+        uint outBuffer, uint inBuffer, uint timeout, ref SecurityAttributes security);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string text, uint revision, out IntPtr descriptor, IntPtr size);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ConvertSidToStringSid(IntPtr sid, out IntPtr text);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr into, int size, out int needed);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
 
     private string Ask(string line)
     {
@@ -285,6 +347,10 @@ public sealed class ZeroFrameInput : MonoBehaviour
         keyboard.MakeCurrent();
         position = new Vector2(Screen.width / 2f, Screen.height / 2f);
         Attached?.Invoke(true);
+        // A real device reports its state when it appears. Games that wait for that would otherwise
+        // take the first key or button for it and swallow it.
+        SendKeys();
+        Point(position);
     }
 
     private void Detach()

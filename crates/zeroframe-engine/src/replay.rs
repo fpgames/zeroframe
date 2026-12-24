@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use zeroframe_core::{CaptureMapping, CapturedFrame, CoordSpace, LumaGrid, Rect, TraceEvent, load_trace_events};
 
-use crate::review::{CheckItem, CheckKind, KeyframeLog, ReviewImage, checklist, input_log_text, review_log};
+use crate::review::{CheckItem, CheckKind, KeyframeLog, ReviewImage, ReviewMode, checklist, input_log_text, review_log};
 use crate::suite::SuiteCaseSpec;
 
 /// Everything a rebuilt review shows the reviewer.
@@ -34,8 +34,8 @@ pub struct ReplayCase<'a> {
 }
 
 /// Rebuild the review a run went through at `at_step` (default: its last review) from the
-/// `trace.jsonl` and screenshots in `run_dir`.
-pub fn rebuild_review(run_dir: &Path, at_step: Option<u32>, case: Option<ReplayCase<'_>>) -> Result<ReplayedReview> {
+/// `trace.jsonl` and screenshots in `run_dir`, with as many screenshots as `mode` looks at.
+pub fn rebuild_review(run_dir: &Path, at_step: Option<u32>, case: Option<ReplayCase<'_>>, mode: ReviewMode) -> Result<ReplayedReview> {
     let events = load_trace_events(run_dir).with_context(|| format!("cannot read {}", run_dir.join("trace.jsonl").display()))?;
     if events.is_empty() {
         bail!("no trace.jsonl events in {}", run_dir.display());
@@ -117,7 +117,7 @@ pub fn rebuild_review(run_dir: &Path, at_step: Option<u32>, case: Option<ReplayC
         }
     }
     let now = now.context("no saved screenshot of the screen at that step")?;
-    let shots = keyframes.review_image(&now, None);
+    let shots = keyframes.review_image_up_to(&now, None, mode.max_shots());
 
     let (task, checks) = match case {
         Some(ReplayCase { case, check_steps }) => {
