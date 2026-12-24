@@ -235,6 +235,8 @@ Expected:
 
 In YAML use `preconditions:` and `check_steps: true` (suite-wide or per case). The reviewer sees only the screenshots, their step numbers, how much each differs from the previous one as measured by the engine, and the inputs actually sent; never the tester's checkpoint names or summary.
 
+**Click guard** (off by default; `click_guard: on` in text cases, `click_guard: true` in YAML, `--click-guard` on the command line): the screen may change between the screenshot a model looked at and its click, e.g. a panel pops up or the window is resized. With the guard on, the engine looks at the target once more before each click: if the window only moved, the click follows it; if the target changed, the click is held back and the model looks again. It only compares the screen before the click and does not judge whether a click had an effect.
+
 **Review modes** (`review: close_look` in YAML, `review: close_look` / `复核: 细看` in text cases, `--review close_look` on the command line):
 - `standard` (default): one review.
 - `describe`: the reviewer first writes what each screenshot shows (screen, tab, readable text), then judges.

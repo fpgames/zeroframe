@@ -255,6 +255,8 @@ zeroframe suite --window "MyGame" --model doubao:doubao-seed-2-2-turbo-261215 --
 
 YAML 里对应 `preconditions:` 和 `check_steps: true`（可写在套件或单个用例上）。复核员只看到截图、步骤号、引擎测得的"与上一张相比画面变了多少"和实际发出的输入，看不到测试模型自己起的检查点名和总结。
 
+**点击前核对**（默认关闭；`点击确认: 开` / YAML `click_guard: true` / 命令行 `--click-guard`）：模型看图到真正点击之间，画面可能已经变了，比如突然弹出面板、窗口被改了大小。打开后，引擎会在每次点击前再看一眼目标位置：窗口只是挪动就跟着点，目标变了就先不点，让模型重新看图。它只核对点击前的画面，不判断点了有没有效果。
+
 **复核方式**（`复核: 细看` / YAML `review: close_look` / 命令行 `--review close_look`）：
 - `standard`（默认）：一次复核。
 - `describe`：复核员先逐张写出每张截图是什么页面、能读到什么字，再下结论。
