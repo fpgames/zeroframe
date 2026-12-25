@@ -223,15 +223,18 @@ pub async fn run_service_command(action: ServiceAction) -> Result<()> {
             {
                 use zeroframe_platform::DesktopPlatform;
                 let caps = zeroframe_platform::macos::MacPlatform::new().capabilities();
+                let ready = caps.screen_capture_granted && caps.accessibility_granted;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "platform": "macos",
                         "supported": true,
-                        "ready": caps.screen_capture_granted && caps.accessibility_granted,
+                        "installed": ready,
+                        "running": ready,
+                        "ready": ready,
                         "screen_capture_granted": caps.screen_capture_granted,
                         "accessibility_granted": caps.accessibility_granted,
-                        "note": if caps.screen_capture_granted && caps.accessibility_granted {
+                        "note": if ready {
                             "Screen Recording and Accessibility permissions are granted."
                         } else {
                             "Run `zeroframe doctor --fix` (or `zeroframe service ensure`) to request Screen Recording and Accessibility permissions."
@@ -264,6 +267,8 @@ pub async fn run_service_command(action: ServiceAction) -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "platform": "macos",
+                        "installed": ready,
+                        "running": ready,
                         "ready": ready,
                         "screen_capture_granted": screen,
                         "accessibility_granted": ax,

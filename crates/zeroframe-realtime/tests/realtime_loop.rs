@@ -228,16 +228,11 @@ async fn full_duplex_pump_streams_dirty_frames_concurrently_without_spamming_sta
             turn += 1;
 
             if turn == 1 {
-                // While the server "thinks" for 900 ms, mutate the game scene twice and drain
-                // incoming background realtimeInput frames arriving concurrently on the socket!
-                let d1 = scene_driver.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    d1.bump_scene(200);
-                    tokio::time::sleep(Duration::from_millis(320)).await;
-                    d1.bump_scene(40);
-                });
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+                // While the server "thinks", mutate the game scene twice (driving the second
+                // mutation right after the first pushed frame arrives so slow CI VMs never race)
+                // and drain incoming background realtimeInput frames arriving concurrently!
+                scene_driver.bump_scene(200);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
                 while let Ok(Some(Ok(bg))) =
                     tokio::time::timeout_at(deadline, ws.next()).await
                 {
@@ -245,8 +240,10 @@ async fn full_duplex_pump_streams_dirty_frames_concurrently_without_spamming_sta
                         && let Ok(bv) = serde_json::from_str::<Value>(&txt)
                         && bv.get("realtimeInput").is_some()
                     {
-                        dirty_c.fetch_add(1, Ordering::Relaxed);
-                        if dirty_c.load(Ordering::Relaxed) >= 2 {
+                        let count = dirty_c.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count == 1 {
+                            scene_driver.bump_scene(40);
+                        } else if count >= 2 {
                             break;
                         }
                     }
@@ -416,13 +413,21 @@ async fn full_duplex_barge_in_cancels_stale_actions_on_major_scene_change() {
 
                 let sd = scene_driver.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    // Wait until the first click actually executes (even on slow CI VMs where
+                    // initial animation learning takes longer), then jump the scene dramatically.
+                    let wait_end = tokio::time::Instant::now() + Duration::from_millis(2500);
+                    while tokio::time::Instant::now() < wait_end {
+                        if sd.recorded_events().iter().any(|e| e.contains("Click {")) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
                     sd.bump_scene(235);
                 });
 
-                // Wait for barge-in cancel (up to 900 ms) before sending the stale click.
+                // Wait for barge-in cancel (up to 3500 ms; exits immediately once received).
                 let mut cancelled = false;
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(3500);
                 while let Ok(Some(Ok(in_msg))) =
                     tokio::time::timeout_at(deadline, ws.next()).await
                 {
