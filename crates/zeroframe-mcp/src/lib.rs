@@ -34,7 +34,19 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+/// Versions of the protocol spoken here, the newest first.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// What every agent is told when it connects.
+const INSTRUCTIONS: &str = "ZeroFrame sees and operates one desktop or game window at a time, and tests it like a user would. \
+By default it works in the background: the window may be covered, and the user keeps the mouse, the keyboard and the window in front.\n\
+1. desktop_windows lists the windows; bind one with desktop_set_mode {window_id}. Titles can repeat, window_id never does.\n\
+2. desktop_observe shows it.\n\
+3. desktop_act runs action lines, one per line (click 500 620, type \"text\", press enter, scroll down at 500 500, hold w+shift 1500, wait_stable 3000), with observe_after: true to see the result. \
+Positions are thousandths of the window's width and height.\n\
+Judge by the new screenshot, not by \"sent\". Send together only what is certain on the screen you see; look again after anything that opens a menu, a page or a loading screen. \
+If screen_changed stays false, the app may ignore background input: foreground mode takes over the user's mouse and keyboard, so ask first. Do not minimize the window.\n\
+For written test cases use desktop_suite: every expectation is checked against screenshots, and a case ends as passed, failed (the app is at fault) or not confirmed (a person has to look). Report the three separately.";
 
 #[derive(Clone)]
 pub struct McpState {
@@ -252,8 +264,13 @@ pub async fn handle_rpc(state: &McpState, req: Value) -> Option<Value> {
 
     let result = match method {
         "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
+            // The client's version if we speak it, else our newest.
+            "protocolVersion": params["protocolVersion"]
+                .as_str()
+                .filter(|v| PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(PROTOCOL_VERSIONS[0]),
             "capabilities": { "tools": {} },
+            "instructions": INSTRUCTIONS,
             "serverInfo": {
                 "name": "zeroframe",
                 "version": env!("CARGO_PKG_VERSION")

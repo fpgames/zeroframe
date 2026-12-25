@@ -18,6 +18,14 @@ async fn mcp_zero_key_observe_act_inspect_and_suite_flow() {
     .await
     .unwrap();
     assert_eq!(init["result"]["serverInfo"]["name"], "zeroframe");
+    // Every agent is told how to use the tools, whatever it knows of them.
+    let told = init["result"]["instructions"].as_str().unwrap();
+    assert!(told.contains("desktop_windows") && told.contains("desktop_act") && told.contains("ask first"), "{told}");
+    // It speaks the client's version of the protocol if it can.
+    for (asked, answered) in [("2024-11-05", "2024-11-05"), ("2025-03-26", "2025-03-26"), ("2099-01-01", "2025-06-18")] {
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": asked}});
+        assert_eq!(handle_rpc(&state, req).await.unwrap()["result"]["protocolVersion"], answered);
+    }
 
     let list = handle_rpc(
         &state,

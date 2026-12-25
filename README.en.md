@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/fpgames/zeroframe?color=22c55e)](https://github.com/fpgames/zeroframe/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-informational.svg)](#5-models-runtime-boundaries--troubleshooting)
-[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#32-connect-to-any-ai-agent-mcp-zero-api-key)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#32-connect-your-ai-agents-one-command-no-api-key)
 
 **[简体中文](README.md)** · **English** · **[Live Benchmarks (vs Computer Use & Skydive)](docs/comparison.md)** · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
@@ -50,65 +50,48 @@ Measured live on the **same Apple Silicon machine**, **same pure-Canvas 0-AX gam
 
 ## 3. Quickstart & Agent Integration
 
-### 3.1 Install in 30 Seconds
+### 3.1 Install (one command)
 
-**Option A: Prebuilt Single Binary (Recommended — No Rust Required)**
+**Windows** (PowerShell):
+```powershell
+irm https://raw.githubusercontent.com/fpgames/zeroframe/main/install.ps1 | iex
+```
 
-Download from [GitHub Releases](https://github.com/fpgames/zeroframe/releases/latest):
-- **Windows x64**: `zeroframe-windows-x64.zip` → `zeroframe.exe`
-- **macOS arm64**: `zeroframe-macos-arm64.tar.gz` → `zeroframe`
+**macOS** (Apple silicon):
+```bash
+curl -fsSL https://raw.githubusercontent.com/fpgames/zeroframe/main/install.sh | sh
+```
 
-**Option B: Build from Source (Rust 1.88+)**
+Run the same command again to update. The download's checksum is verified before anything is installed. You can also download from [GitHub Releases](https://github.com/fpgames/zeroframe/releases/latest) by hand, or build from source (Rust 1.88+): `cargo build --release -p zeroframe-cli`.
+
+### 3.2 Connect your AI agents (one command, no API key)
 
 ```bash
-git clone https://github.com/fpgames/zeroframe.git && cd zeroframe
-cargo build --release -p zeroframe-cli
-# Binary: ./target/release/zeroframe (Windows: .\target\release\zeroframe.exe)
+zeroframe setup
 ```
 
-**Verify permissions & visible windows:**
+It finds the agents installed on this computer and adds ZeroFrame to them: **Claude Code, Codex, Cursor, VS Code, Windsurf, Claude Desktop, Gemini CLI, Qwen Code, OpenCode**. Restart the agent, then say "use zeroframe to list my windows and show me one".
 
-```bash
-zeroframe doctor    # Check OS permissions, displays, and detected models/CLIs
-zeroframe windows   # List bindable windows (window_id, pid, app name, title), minimized ones included
-zeroframe bench     # Measure live local warm capture & luma diff latency
-```
-
----
-
-### 3.2 Connect to Any AI Agent (MCP, Zero API Key)
-
-`zeroframe mcp` exposes 12 compact MCP tools. Your host agent uses **its own brain & subscription** — no ZeroFrame API key required.
-
-#### Claude Code
-```bash
-claude mcp add zeroframe -- /abs/path/to/zeroframe mcp
-```
-
-#### Codex CLI
-```bash
-codex mcp add zeroframe -- /abs/path/to/zeroframe mcp
-```
-Or add to `~/.codex/config.toml`:
-```toml
-[mcp_servers.zeroframe]
-command = "/abs/path/to/zeroframe"
-args = ["mcp"]
-```
-
-#### Cursor / Windsurf / Cline / OpenClaw / Generic MCP Client
-Add to your MCP config (see [examples/mcp-clients.json](examples/mcp-clients.json)):
+- Only some: `zeroframe setup codex cursor`. See first which it would touch: `zeroframe setup --list`. Take it out again: `zeroframe setup --remove`.
+- Only its own entry is added. The settings file as it was is kept beside it (`*.before-zeroframe`), and a file it cannot read is left alone: it tells you what to add.
+- Any other agent that supports MCP takes this entry:
 ```json
-{
-  "mcpServers": {
-    "zeroframe": {
-      "command": "/abs/path/to/zeroframe",
-      "args": ["mcp"]
-    }
-  }
-}
+{ "mcpServers": { "zeroframe": { "command": "/full/path/to/zeroframe", "args": ["mcp"] } } }
 ```
-> **Windows path example**: `"command": "C:\\tools\\zeroframe\\zeroframe.exe"`.
+
+**An agent without MCP that can only run commands** works as well: have it read `zeroframe guide`, or put [skills/zeroframe](skills/zeroframe/SKILL.md) into its skills folder.
+
+### 3.3 Without any agent, from the command line
+
+```bash
+zeroframe windows                                                   # list windows and their window_id
+zeroframe observe --window-id 15349 --out shot.jpg                  # take a screenshot
+zeroframe act --window-id 15349 --out after.jpg "click 500 620"     # click, then see the result
+zeroframe suite cases.md --window "My App" --model codex-cli:default --trace-dir runs   # run test cases
+zeroframe doctor                                                    # when something is off
+```
+
+Standard output holds JSON only. The exit code is 0 when it worked, and not 0 when an action could not be carried out or a case did not pass ("not confirmed" included); the reason is on standard error. `act -` reads several action lines from standard input.
 
 #### Remote / Container / HTTP Agents (Streamable HTTP + Bearer Auth)
 ```bash
@@ -119,7 +102,7 @@ zeroframe mcp --http 127.0.0.1:8766
 
 ---
 
-### 3.3 How to Call ZeroFrame Inside Your Agent
+### 3.4 How to Call ZeroFrame Inside Your Agent
 
 #### For Humans: Just Prompt Naturally
 
@@ -195,7 +178,7 @@ desktop_suite({
 
 ---
 
-### 3.4 Standalone CLI Workflows (Without an External Agent)
+### 3.5 Test suites and autonomous runs
 
 #### A. Plain-Text / Markdown Black-Box QA Suites
 
