@@ -7,25 +7,28 @@
 //! - Background mode (default): window messages to the bound window only, see `background.rs`
 
 mod background;
+mod overlay;
+pub mod service;
 pub mod uia;
 pub mod wgc;
+mod wic;
 
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use zeroframe_core::{
     BackgroundInput, CaptureMapping, CaptureTarget, CapturedFrame, CursorSpeed, DisplayInfo, FrameGate, LumaGrid,
-    MouseButton, PlatformCapabilities, Point, Rect, TargetWindow, UiElement, fit_patch_aligned,
-    plan_cursor_path,
+    MouseButton, PlatformCapabilities, Point, Rect, TargetWindow, UiElement, plan_cursor_path,
 };
-use image::{ImageBuffer, Rgba, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, STILL_ACTIVE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, STILL_ACTIVE,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -35,10 +38,15 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY,
     SelectObject,
 };
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
+};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, OpenProcess,
+    OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
@@ -65,6 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::{DesktopPlatform, PlatformError, Result, resolve_target_window};
 use background::BackgroundWorker;
+use overlay::CursorOverlay;
 use wgc::{WgcManager, WgcTargetKey};
 
 pub use wgc::exclude_window_from_capture;
@@ -75,6 +84,10 @@ pub fn exclude_hwnd_from_capture(window_id: u64) -> Result<()> {
 }
 
 const ZEROFRAME_EXTRA_INFO: usize = 0x5A46_524D; // "ZFRM"
+pub(super) const ADMIN_INPUT_DENIED: &str =
+    "this game runs as administrator, so Windows blocks input from normal programs. \
+     Run `zeroframe service install` once (recommended, keeps an elevated helper running), \
+     or start ZeroFrame (or the agent that launches it) as administrator";
 static DPI_INIT: Once = Once::new();
 
 fn ensure_dpi_aware() {
@@ -83,11 +96,18 @@ fn ensure_dpi_aware() {
     });
 }
 
+fn restore_cursor_enabled() -> bool {
+    !std::env::var("ZEROFRAME_RESTORE_CURSOR")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
 pub struct WindowsPlatform {
     seq: AtomicU64,
     gate: Mutex<FrameGate>,
     wgc: Arc<WgcManager>,
     background: BackgroundWorker,
+    overlay: CursorOverlay,
 }
 
 impl Default for WindowsPlatform {
@@ -104,6 +124,22 @@ impl WindowsPlatform {
             gate: Mutex::new(FrameGate::default()),
             wgc: Arc::new(WgcManager::new()),
             background: BackgroundWorker::default(),
+            overlay: CursorOverlay::default(),
+        }
+    }
+
+    pub(super) fn is_pid_alive_sync(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+            let _ = CloseHandle(handle);
+            ok
         }
     }
 }
@@ -166,22 +202,27 @@ impl DesktopPlatform for WindowsPlatform {
     }
 
     async fn background_input(&self, win: &TargetWindow, input: BackgroundInput) -> Result<()> {
+        let to_screen = |f: Point| {
+            Point::new(
+                win.bounds.x + f.x * win.bounds.width,
+                win.bounds.y + f.y * win.bounds.height,
+            )
+        };
+        match &input {
+            BackgroundInput::Click { at, .. } => self.overlay.click_at(to_screen(*at)),
+            BackgroundInput::Move { at } => self.overlay.move_to(to_screen(*at)),
+            BackgroundInput::Drag { from, to, .. } => {
+                self.overlay.click_at(to_screen(*from));
+                self.overlay.move_to(to_screen(*to));
+            }
+            BackgroundInput::Scroll { at: Some(at), .. } => self.overlay.move_to(to_screen(*at)),
+            _ => {}
+        }
         self.background.send(win.clone(), input).await
     }
 
     fn is_pid_alive(&self, pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        unsafe {
-            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return false;
-            };
-            let mut code = 0u32;
-            let ok = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
-            let _ = CloseHandle(handle);
-            ok
-        }
+        Self::is_pid_alive_sync(pid)
     }
 
     async fn capture(
@@ -191,7 +232,7 @@ impl DesktopPlatform for WindowsPlatform {
         jpeg_quality: u8,
     ) -> Result<CapturedFrame> {
         ensure_dpi_aware();
-        let resolved = resolve_target_window(self, target)?;
+        let resolved = resolve_target_window_fast(self, target)?;
         let (wgc_target, target_rect, scale_factor) = if let Some(ref w) = resolved {
             (
                 WgcTargetKey::Window(w.window_id as usize as isize),
@@ -210,23 +251,19 @@ impl DesktopPlatform for WindowsPlatform {
         let fallback_window = resolved.as_ref().map(|w| w.window_id);
         let wgc = Arc::clone(&self.wgc);
         let raw_cap = tokio::task::spawn_blocking(move || {
-            // Primary path: persistent Windows.Graphics.Capture + Direct3D 11 staging readback.
-            // Captures DirectX/Vulkan/borderless games without GDI black frames (< 5 ms warm).
-            match wgc.grab_frame(wgc_target, Duration::from_millis(1200)) {
-                Ok(raw) => {
-                    let (out_w, out_h, jpeg) =
-                        encode_rgba_to_jpeg(raw.rgba, raw.width, raw.height, max_width, jpeg_quality)?;
-                    Ok((
-                        Some(raw.seq),
-                        raw.timestamp_ms,
-                        raw.width,
-                        raw.height,
-                        out_w,
-                        out_h,
-                        jpeg,
-                        raw.luma,
-                    ))
-                }
+            // Primary path: persistent Windows.Graphics.Capture + D3D11 GPU VideoProcessor
+            // downscale + direct mapped staging readback + native WIC JPEG encode (< 10 ms warm).
+            match wgc.grab_frame(wgc_target, max_width, jpeg_quality, Duration::from_millis(1200)) {
+                Ok(frame) => Ok((
+                    Some(frame.seq),
+                    frame.timestamp_ms,
+                    frame.src_w,
+                    frame.src_h,
+                    frame.out_w,
+                    frame.out_h,
+                    frame.jpeg,
+                    frame.luma,
+                )),
                 Err(wgc_err) => {
                     tracing::warn!(
                         error = %wgc_err,
@@ -284,10 +321,12 @@ impl DesktopPlatform for WindowsPlatform {
     }
 
     async fn move_mouse(&self, to: Point, speed: CursorSpeed) -> Result<()> {
+        self.overlay.move_to(to);
         let from = self.cursor_position().unwrap_or(to);
         tokio::task::spawn_blocking(move || {
+            check_foreground_uipi(Some(to))?;
             for (pt, dt) in plan_cursor_path(from, to, speed) {
-                send_mouse_abs(pt, MOUSEEVENTF_MOVE);
+                send_mouse_abs(pt, MOUSEEVENTF_MOVE)?;
                 if !dt.is_zero() {
                     thread::sleep(dt);
                 }
@@ -301,6 +340,7 @@ impl DesktopPlatform for WindowsPlatform {
     async fn move_mouse_relative(&self, dx: f64, dy: f64, steps: u16) -> Result<()> {
         let steps = steps.max(1) as usize;
         tokio::task::spawn_blocking(move || {
+            check_foreground_uipi(None)?;
             let sx = dx / steps as f64;
             let sy = dy / steps as f64;
             let mut ax = 0.0;
@@ -325,7 +365,7 @@ impl DesktopPlatform for WindowsPlatform {
                         },
                     },
                 };
-                unsafe { SendInput(&[inp], size_of::<INPUT>() as i32) };
+                send_inputs(&[inp])?;
                 if steps > 1 {
                     thread::sleep(Duration::from_millis(8));
                 }
@@ -343,23 +383,57 @@ impl DesktopPlatform for WindowsPlatform {
         count: u8,
         speed: CursorSpeed,
     ) -> Result<()> {
-        self.move_mouse(at, speed).await?;
+        self.overlay.click_at(at);
+        let saved = if restore_cursor_enabled() {
+            self.cursor_position().ok()
+        } else {
+            None
+        };
+        if saved.is_none() {
+            self.move_mouse(at, speed).await?;
+        }
         tokio::task::spawn_blocking(move || {
+            if saved.is_some() {
+                check_foreground_uipi(Some(at))?;
+                // Instant warp minimizes physical cursor displacement; the AI virtual cursor
+                // overlay provides the smooth visual cue and ripple instead.
+                send_mouse_abs(at, MOUSEEVENTF_MOVE)?;
+                // Let game UI raycasters (e.g. Unity EventSystem) register hover across ~2 frames
+                // before the button goes down.
+                thread::sleep(Duration::from_millis(35));
+            }
             let (down, up) = match button {
                 MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
                 MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
                 MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             };
             let n = count.max(1);
+            let mut result = Ok(());
             for i in 1..=n {
-                send_mouse_abs(at, down);
-                thread::sleep(Duration::from_millis(12));
-                send_mouse_abs(at, up);
+                if let Err(e) = send_mouse_button(down) {
+                    result = Err(e);
+                    break;
+                }
+                // 28 ms spans a full 60 FPS game frame (16.7 ms) so Unity/DirectInput never drops
+                // a click between ticks.
+                thread::sleep(Duration::from_millis(28));
+                if let Err(e) = send_mouse_button(up) {
+                    result = Err(e);
+                    break;
+                }
                 if i < n {
                     thread::sleep(Duration::from_millis(25));
                 }
             }
-            Ok(())
+            if let Some(orig) = saved {
+                // Keep the pointer over the button for one frame after release so UI event systems
+                // commit OnPointerClick, then snap the user's real cursor straight back.
+                if result.is_ok() {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let _ = send_mouse_abs(orig, MOUSEEVENTF_MOVE);
+            }
+            result
         })
         .await
         .map_err(|e| PlatformError::InputFailed(e.to_string()))?
@@ -372,29 +446,75 @@ impl DesktopPlatform for WindowsPlatform {
         duration_ms: u64,
         speed: CursorSpeed,
     ) -> Result<()> {
-        self.move_mouse(from, speed).await?;
-        tokio::task::spawn_blocking(move || {
-            send_mouse_abs(from, MOUSEEVENTF_LEFTDOWN);
+        self.overlay.click_at(from);
+        let saved = if restore_cursor_enabled() {
+            self.cursor_position().ok()
+        } else {
+            None
+        };
+        if saved.is_none() {
+            self.move_mouse(from, speed).await?;
+        }
+        let res = tokio::task::spawn_blocking(move || {
+            if saved.is_some() {
+                check_foreground_uipi(Some(from))?;
+                send_mouse_abs(from, MOUSEEVENTF_MOVE)?;
+                thread::sleep(Duration::from_millis(35));
+            }
+            send_mouse_button(MOUSEEVENTF_LEFTDOWN)?;
             let steps = ((duration_ms / 8) as usize).clamp(4, 120);
             let dt = Duration::from_millis((duration_ms / steps as u64).max(4));
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
                 let pt = Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
-                send_mouse_abs(pt, MOUSEEVENTF_MOVE);
+                if let Err(e) = send_mouse_abs(pt, MOUSEEVENTF_MOVE) {
+                    let _ = send_mouse_button(MOUSEEVENTF_LEFTUP);
+                    if let Some(orig) = saved {
+                        let _ = send_mouse_abs(orig, MOUSEEVENTF_MOVE);
+                    }
+                    return Err(e);
+                }
                 thread::sleep(dt);
             }
-            send_mouse_abs(to, MOUSEEVENTF_LEFTUP);
-            Ok(())
+            let up_res = send_mouse_button(MOUSEEVENTF_LEFTUP);
+            if let Some(orig) = saved {
+                if up_res.is_ok() {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                let _ = send_mouse_abs(orig, MOUSEEVENTF_MOVE);
+            }
+            up_res
         })
         .await
-        .map_err(|e| PlatformError::InputFailed(e.to_string()))?
+        .map_err(|e| PlatformError::InputFailed(e.to_string()))?;
+        self.overlay.move_to(to);
+        res
     }
 
     async fn scroll(&self, dx: i32, dy: i32, at: Option<Point>) -> Result<()> {
         if let Some(p) = at {
+            self.overlay.move_to(p);
+        }
+        let saved = if at.is_some() && restore_cursor_enabled() {
+            self.cursor_position().ok()
+        } else {
+            None
+        };
+        if let Some(p) = at
+            && saved.is_none()
+        {
             self.move_mouse(p, CursorSpeed::Fast).await?;
         }
         tokio::task::spawn_blocking(move || {
+            if let Some(p) = at {
+                if saved.is_some() {
+                    check_foreground_uipi(Some(p))?;
+                    send_mouse_abs(p, MOUSEEVENTF_MOVE)?;
+                    thread::sleep(Duration::from_millis(8));
+                }
+            } else {
+                check_foreground_uipi(None)?;
+            }
             let mut batch = Vec::new();
             if dy != 0 {
                 batch.push(INPUT {
@@ -426,10 +546,18 @@ impl DesktopPlatform for WindowsPlatform {
                     },
                 });
             }
-            if !batch.is_empty() {
-                unsafe { SendInput(&batch, size_of::<INPUT>() as i32) };
+            let res = if !batch.is_empty() {
+                send_inputs(&batch)
+            } else {
+                Ok(())
+            };
+            if let Some(orig) = saved {
+                if res.is_ok() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let _ = send_mouse_abs(orig, MOUSEEVENTF_MOVE);
             }
-            Ok(())
+            res
         })
         .await
         .map_err(|e| PlatformError::InputFailed(e.to_string()))?
@@ -438,6 +566,7 @@ impl DesktopPlatform for WindowsPlatform {
     async fn type_text(&self, text: &str, _interval_us: u64) -> Result<()> {
         let units: Vec<u16> = text.encode_utf16().collect();
         tokio::task::spawn_blocking(move || {
+            check_foreground_uipi(None)?;
             // Single batched SendInput call for ultra-fast Unicode typing.
             let mut batch = Vec::with_capacity(units.len() * 2);
             for u in units {
@@ -467,7 +596,7 @@ impl DesktopPlatform for WindowsPlatform {
                 });
             }
             if !batch.is_empty() {
-                unsafe { SendInput(&batch, size_of::<INPUT>() as i32) };
+                send_inputs(&batch)?;
             }
             Ok(())
         })
@@ -477,16 +606,16 @@ impl DesktopPlatform for WindowsPlatform {
 
     async fn key_down(&self, key: &str) -> Result<()> {
         let vk = win_vk(key).ok_or_else(|| PlatformError::InputFailed(format!("unknown key `{key}`")))?;
+        check_foreground_uipi(None)?;
         let inp = make_scancode_key(vk, false);
-        unsafe { SendInput(&[inp], size_of::<INPUT>() as i32) };
-        Ok(())
+        send_inputs(&[inp])
     }
 
     async fn key_up(&self, key: &str) -> Result<()> {
         let vk = win_vk(key).ok_or_else(|| PlatformError::InputFailed(format!("unknown key `{key}`")))?;
+        check_foreground_uipi(None)?;
         let inp = make_scancode_key(vk, true);
-        unsafe { SendInput(&[inp], size_of::<INPUT>() as i32) };
-        Ok(())
+        send_inputs(&[inp])
     }
 
     async fn press_keys(&self, keys: &[String], hold_ms: u64) -> Result<()> {
@@ -505,28 +634,35 @@ impl DesktopPlatform for WindowsPlatform {
         vks.extend(mod_vks);
         vks.extend(main_vks);
         tokio::task::spawn_blocking(move || {
+            check_foreground_uipi(None)?;
             let downs: Vec<INPUT> = vks.iter().map(|&vk| make_scancode_key(vk, false)).collect();
-            unsafe { SendInput(&downs, size_of::<INPUT>() as i32) };
+            send_inputs(&downs)?;
             thread::sleep(Duration::from_millis(hold_ms.max(12)));
             let ups: Vec<INPUT> = vks
                 .iter()
                 .rev()
                 .map(|&vk| make_scancode_key(vk, true))
                 .collect();
-            unsafe { SendInput(&ups, size_of::<INPUT>() as i32) };
+            send_inputs(&ups)?;
             Ok(())
         })
         .await
         .map_err(|e| PlatformError::InputFailed(e.to_string()))?
     }
 
-    async fn focus_window(&self, window_id: u64, _pid: u32) -> Result<()> {
+    async fn focus_window(&self, window_id: u64, pid: u32) -> Result<()> {
         let raw = window_id as usize as isize;
         tokio::task::spawn_blocking(move || {
             let hwnd = HWND(raw as *mut _);
             if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                 return Err(PlatformError::TargetNotFound(format!("window_id={window_id}")));
             }
+            let mut owner_pid = pid;
+            if owner_pid == 0 {
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
+            }
+            // Refuse before stealing focus if UIPI will block all foreground input anyway.
+            check_uipi_for_pid(owner_pid)?;
             let is_front = || unsafe {
                 let fg = GetForegroundWindow();
                 !fg.is_invalid() && GetAncestor(fg, GA_ROOT) == hwnd
@@ -574,6 +710,18 @@ impl DesktopPlatform for WindowsPlatform {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
         (pid != 0).then_some(pid)
+    }
+
+    fn foreground_window(&self) -> Option<(u64, u32)> {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return None;
+        }
+        let root = unsafe { GetAncestor(fg, GA_ROOT) };
+        let top = if root.is_invalid() { fg } else { root };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(top, Some(&mut pid)) };
+        (pid != 0).then_some((top.0 as usize as u64, pid))
     }
 
     fn is_part_of_window(&self, window_id: u64, target: u64) -> bool {
@@ -626,15 +774,242 @@ impl DesktopPlatform for WindowsPlatform {
     }
 }
 
-fn send_mouse_abs(pt: Point, flags: MOUSE_EVENT_FLAGS) {
+const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+
+pub(super) struct OwnedHandle(pub(super) HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelfPrivilege {
+    integrity_rid: u32,
+    ui_access: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetIntegrity {
+    Level(u32),
+    AccessDenied,
+    Unknown,
+}
+
+fn uipi_blocks(caller: SelfPrivilege, target: TargetIntegrity) -> bool {
+    match target {
+        TargetIntegrity::Level(il) => {
+            if caller.ui_access {
+                il >= SECURITY_MANDATORY_SYSTEM_RID && caller.integrity_rid < il
+            } else {
+                caller.integrity_rid < il
+            }
+        }
+        // A non-elevated process gets ERROR_ACCESS_DENIED opening the token of a UAC-elevated
+        // process whose default token owner is BUILTIN\Administrators.
+        TargetIntegrity::AccessDenied => {
+            !caller.ui_access && caller.integrity_rid < SECURITY_MANDATORY_HIGH_RID
+        }
+        TargetIntegrity::Unknown => false,
+    }
+}
+
+fn token_integrity_rid(token: HANDLE) -> Option<u32> {
+    let mut len = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut len) };
+    if (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+        return None;
+    }
+    let words = (len as usize).div_ceil(size_of::<usize>());
+    let mut buf = vec![0usize; words];
     unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            len,
+            &mut len,
+        )
+    }
+    .ok()?;
+    let label = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+    let sid = label.Label.Sid;
+    if sid.is_invalid() || !unsafe { IsValidSid(sid) }.as_bool() {
+        return None;
+    }
+    let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+    if count_ptr.is_null() {
+        return None;
+    }
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return None;
+    }
+    let rid_ptr = unsafe { GetSidSubAuthority(sid, (count - 1) as u32) };
+    if rid_ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { *rid_ptr })
+}
+
+fn token_ui_access(token: HANDLE) -> bool {
+    let mut flag = 0u32;
+    let mut len = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUIAccess,
+            Some((&mut flag as *mut u32).cast()),
+            size_of::<u32>() as u32,
+            &mut len,
+        )
+    }
+    .is_ok()
+        && flag != 0
+}
+
+fn self_privilege() -> Option<SelfPrivilege> {
+    static CACHE: OnceLock<Option<SelfPrivilege>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let mut tok = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) }.ok()?;
+        let tok = OwnedHandle(tok);
+        let integrity_rid = token_integrity_rid(tok.0)?;
+        let ui_access = token_ui_access(tok.0);
+        Some(SelfPrivilege {
+            integrity_rid,
+            ui_access,
+        })
+    })
+}
+
+/// Whether the current process runs with High (Administrator) integrity or higher.
+pub fn is_current_process_elevated() -> bool {
+    self_privilege().is_some_and(|p| p.integrity_rid >= SECURITY_MANDATORY_HIGH_RID)
+}
+
+fn query_process_integrity(pid: u32) -> TargetIntegrity {
+    if pid == 0 || pid == std::process::id() {
+        return TargetIntegrity::Unknown;
+    }
+    let proc = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => OwnedHandle(h),
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            return TargetIntegrity::AccessDenied;
+        }
+        Err(_) => return TargetIntegrity::Unknown,
+    };
+    let mut tok = HANDLE::default();
+    match unsafe { OpenProcessToken(proc.0, TOKEN_QUERY, &mut tok) } {
+        Ok(()) => {
+            let tok = OwnedHandle(tok);
+            match token_integrity_rid(tok.0) {
+                Some(rid) => TargetIntegrity::Level(rid),
+                None => TargetIntegrity::Unknown,
+            }
+        }
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => TargetIntegrity::AccessDenied,
+        Err(_) => TargetIntegrity::Unknown,
+    }
+}
+
+fn check_uipi_for_pid(pid: u32) -> Result<()> {
+    if pid == 0 || pid == std::process::id() {
+        return Ok(());
+    }
+    let Some(caller) = self_privilege() else {
+        return Ok(());
+    };
+    if uipi_blocks(caller, query_process_integrity(pid)) {
+        return Err(PlatformError::PermissionDenied(ADMIN_INPUT_DENIED.into()));
+    }
+    Ok(())
+}
+
+/// Windows UIPI silently drops `SendInput` when the foreground window (or the window under an
+/// absolute pointer target) runs at a higher integrity level than our process. Check before
+/// injecting so foreground mode fails honestly instead of reporting `"sent"`.
+fn check_foreground_uipi(point: Option<Point>) -> Result<()> {
+    ensure_dpi_aware();
+    let mut fg_pid = 0u32;
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.is_invalid() {
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+        check_uipi_for_pid(fg_pid)?;
+    }
+    if let Some(at) = point {
+        let pt = POINT {
+            x: at.x.round() as i32,
+            y: at.y.round() as i32,
+        };
+        let hit = unsafe { WindowFromPoint(pt) };
+        if !hit.is_invalid() {
+            let top = unsafe { GetAncestor(hit, GA_ROOT) };
+            let top = if top.is_invalid() { hit } else { top };
+            let mut pt_pid = 0u32;
+            unsafe { GetWindowThreadProcessId(top, Some(&mut pt_pid)) };
+            if pt_pid != 0 && pt_pid != fg_pid {
+                check_uipi_for_pid(pt_pid)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn send_inputs(inputs: &[INPUT]) -> Result<()> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
+    if sent == inputs.len() {
+        return Ok(());
+    }
+    let err = windows::core::Error::from_thread();
+    if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+        return Err(PlatformError::PermissionDenied(ADMIN_INPUT_DENIED.into()));
+    }
+    // UIPI can cause SendInput to return 0 without setting ERROR_ACCESS_DENIED.
+    check_foreground_uipi(None)?;
+    Err(PlatformError::InputFailed(format!(
+        "SendInput delivered {sent} of {} event(s): {err}",
+        inputs.len()
+    )))
+}
+
+/// Send a pure mouse button down/up event with zero delta (`dx=0, dy=0`), matching physical mouse
+/// Raw Input (`RAWMOUSE`) packets so games like Unity never mistake a click for a huge drag.
+fn send_mouse_button(flag: MOUSE_EVENT_FLAGS) -> Result<()> {
+    let inp = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flag,
+                time: 0,
+                dwExtraInfo: ZEROFRAME_EXTRA_INFO,
+            },
+        },
+    };
+    send_inputs(&[inp])
+}
+
+fn send_mouse_abs(pt: Point, flags: MOUSE_EVENT_FLAGS) -> Result<()> {
+    let inp = unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f64;
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f64;
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as f64;
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as f64;
         let nx = (((pt.x - vx) * 65535.0) / vw).round().clamp(0.0, 65535.0) as i32;
         let ny = (((pt.y - vy) * 65535.0) / vh).round().clamp(0.0, 65535.0) as i32;
-        let inp = INPUT {
+        INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
@@ -646,9 +1021,9 @@ fn send_mouse_abs(pt: Point, flags: MOUSE_EVENT_FLAGS) {
                     dwExtraInfo: ZEROFRAME_EXTRA_INFO,
                 },
             },
-        };
-        SendInput(&[inp], size_of::<INPUT>() as i32);
-    }
+        }
+    };
+    send_inputs(&[inp])
 }
 
 /// Keys that sit outside the original keyboard block and carry the "extended" flag, so arrows are
@@ -768,27 +1143,43 @@ fn resolve_monitor(target: &CaptureTarget) -> MonitorEntry {
     }
 }
 
-fn encode_rgba_to_jpeg(
-    rgba: Vec<u8>,
-    src_w: u32,
-    src_h: u32,
-    max_width: u32,
-    jpeg_quality: u8,
-) -> Result<(u32, u32, Vec<u8>)> {
-    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(src_w, src_h, rgba)
-        .ok_or_else(|| PlatformError::CaptureFailed("buffer size mismatch".into()))?;
-    let (out_w, out_h) = fit_patch_aligned(src_w, src_h, max_width);
-    let dyn_img = if out_w != src_w || out_h != src_h {
-        image::DynamicImage::ImageRgba8(img).resize_exact(out_w, out_h, FilterType::Triangle)
-    } else {
-        image::DynamicImage::ImageRgba8(img)
-    };
-    let rgb = dyn_img.to_rgb8();
-    let mut jpeg = Vec::with_capacity(65536);
-    let mut enc = JpegEncoder::new_with_quality(&mut jpeg, jpeg_quality);
-    enc.encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
-        .map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
-    Ok((out_w, out_h, jpeg))
+/// Fast O(1) window resolution for `WindowId` / `Pinned` targets (avoids enumerating all desktop
+/// windows and querying every process on every frame). Falls back to full enumeration for title/pid.
+fn resolve_target_window_fast(
+    platform: &WindowsPlatform,
+    target: &CaptureTarget,
+) -> Result<Option<TargetWindow>> {
+    match target {
+        CaptureTarget::PrimaryDisplay | CaptureTarget::Display(_) => Ok(None),
+        CaptureTarget::WindowId(wid) => {
+            let hwnd = HWND(*wid as usize as *mut _);
+            if unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                && let Some(mut win) = window_info(hwnd, unsafe { GetForegroundWindow() }, false)
+            {
+                if let Some(name) = app_name_for_pid(win.pid) {
+                    win.app_name = name;
+                }
+                return Ok(Some(win));
+            }
+            Err(PlatformError::TargetNotFound(format!("window_id={wid}")))
+        }
+        CaptureTarget::Pinned { window_id, pid } => {
+            let hwnd = HWND(*window_id as usize as *mut _);
+            if unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                && let Some(mut win) = window_info(hwnd, unsafe { GetForegroundWindow() }, false)
+                && win.pid == *pid
+            {
+                if let Some(name) = app_name_for_pid(win.pid) {
+                    win.app_name = name;
+                }
+                return Ok(Some(win));
+            }
+            Err(PlatformError::TargetNotFound(format!(
+                "window_id={window_id} pid={pid}"
+            )))
+        }
+        _ => resolve_target_window(platform, target),
+    }
 }
 
 /// GDI capture used when Windows.Graphics.Capture is unavailable. A window is asked to draw itself,
@@ -800,21 +1191,19 @@ fn capture_rect_bgra(
     jpeg_quality: u8,
 ) -> Result<(u32, u32, u32, u32, Vec<u8>, LumaGrid)> {
     let printed = window.and_then(|id| print_window_bgra(HWND(id as usize as *mut _), rect));
-    let (w, h, mut bgra) = match printed {
+    let (w, h, bgra) = match printed {
         Some(found) => found,
         None => screen_bgra(rect)?,
     };
 
     let src_w = w as u32;
     let src_h = h as u32;
-    let luma = LumaGrid::from_bgra(&bgra, src_w, src_h, (src_w as usize) * 4);
+    let stride = (src_w as usize) * 4;
+    let luma = LumaGrid::from_bgra(&bgra, src_w, src_h, stride);
 
-    // Convert BGRA -> RGBA and downscale aligned to 28px vision patches.
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-        px[3] = 255;
-    }
-    let (out_w, out_h, jpeg) = encode_rgba_to_jpeg(bgra, src_w, src_h, max_width, jpeg_quality)?;
+    let mut scratch = Vec::new();
+    let (out_w, out_h, jpeg) =
+        wic::encode_bgra_scaled(&bgra, src_w, src_h, stride, max_width, jpeg_quality, &mut scratch)?;
 
     Ok((src_w, src_h, out_w, out_h, jpeg, luma))
 }
@@ -1018,11 +1407,12 @@ fn window_info(hwnd: HWND, fg: HWND, minimized: bool) -> Option<TargetWindow> {
     })
 }
 
+static APP_NAME_CACHE: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+
 /// Executable name without `.exe` per process, e.g. `MyGame`. Window lists are read on every frame,
 /// so names are cached; entries for processes that no longer own a window are dropped.
 fn app_names(pids: impl Iterator<Item = u32>) -> HashMap<u32, String> {
-    static CACHE: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = APP_NAME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(HashMap::new);
     let mut current = HashMap::new();
     for pid in pids {
@@ -1039,6 +1429,17 @@ fn app_names(pids: impl Iterator<Item = u32>) -> HashMap<u32, String> {
     }
     *cache = current.clone();
     current
+}
+
+fn app_name_for_pid(pid: u32) -> Option<String> {
+    let mut guard = APP_NAME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if let Some(name) = cache.get(&pid) {
+        return Some(name.clone());
+    }
+    let name = process_name(pid)?;
+    cache.insert(pid, name.clone());
+    Some(name)
 }
 
 fn process_name(pid: u32) -> Option<String> {
@@ -1153,5 +1554,43 @@ mod tests {
         assert!(!plat.wgc.is_hot_active());
         // Display enumeration should succeed even on headless CI runners.
         assert!(plat.list_displays().is_ok());
+    }
+
+    #[test]
+    fn uipi_blocks_matches_windows_integrity_rules() {
+        let medium = SelfPrivilege {
+            integrity_rid: 0x2000,
+            ui_access: false,
+        };
+        let high = SelfPrivilege {
+            integrity_rid: SECURITY_MANDATORY_HIGH_RID,
+            ui_access: false,
+        };
+        let ui_access = SelfPrivilege {
+            integrity_rid: 0x2010,
+            ui_access: true,
+        };
+
+        assert!(!uipi_blocks(medium, TargetIntegrity::Level(0x1000)));
+        assert!(!uipi_blocks(medium, TargetIntegrity::Level(0x2000)));
+        assert!(uipi_blocks(medium, TargetIntegrity::Level(SECURITY_MANDATORY_HIGH_RID)));
+        assert!(uipi_blocks(medium, TargetIntegrity::AccessDenied));
+        assert!(!uipi_blocks(medium, TargetIntegrity::Unknown));
+
+        assert!(!uipi_blocks(high, TargetIntegrity::Level(0x2000)));
+        assert!(!uipi_blocks(high, TargetIntegrity::Level(SECURITY_MANDATORY_HIGH_RID)));
+        assert!(uipi_blocks(high, TargetIntegrity::Level(SECURITY_MANDATORY_SYSTEM_RID)));
+        assert!(!uipi_blocks(high, TargetIntegrity::AccessDenied));
+
+        assert!(!uipi_blocks(ui_access, TargetIntegrity::Level(SECURITY_MANDATORY_HIGH_RID)));
+        assert!(uipi_blocks(ui_access, TargetIntegrity::Level(SECURITY_MANDATORY_SYSTEM_RID)));
+        assert!(!uipi_blocks(ui_access, TargetIntegrity::AccessDenied));
+    }
+
+    #[test]
+    fn self_privilege_reads_current_process_token() {
+        let privs = self_privilege().expect("current process token integrity must be readable");
+        assert!(privs.integrity_rid >= 0x1000, "{privs:?}");
+        assert!(check_uipi_for_pid(std::process::id()).is_ok());
     }
 }

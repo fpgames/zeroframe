@@ -216,9 +216,37 @@ pub fn move_mouse_relative(dx: f64, dy: f64, steps: u16) -> Result<()> {
     Ok(())
 }
 
+fn restore_cursor_enabled() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    if let Ok(v) = std::env::var("ZEROFRAME_RESTORE_CURSOR")
+        && matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    {
+        return false;
+    }
+    true
+}
+
 pub fn click(at: Point, button: MouseButton, count: u8, speed: CursorSpeed) -> Result<()> {
     let src = ZeroSuppressionSource::new()?;
-    move_mouse_with_source(&src, at, speed);
+    let saved = if restore_cursor_enabled() {
+        cursor_position().ok()
+    } else {
+        None
+    };
+    if saved.is_some() {
+        // Instant warp minimizes physical pointer displacement; the macOS AI virtual cursor
+        // overlay shows the smooth glide and click ripple instead.
+        src.warp(at);
+        src.post_mouse(K_CG_EVENT_MOUSE_MOVED, at, K_CG_MOUSE_BUTTON_LEFT, 0);
+        thread::sleep(Duration::from_millis(25));
+    } else {
+        move_mouse_with_source(&src, at, speed);
+    }
     let (down_ty, up_ty, btn) = match button {
         MouseButton::Left => (
             K_CG_EVENT_LEFT_MOUSE_DOWN,
@@ -239,18 +267,34 @@ pub fn click(at: Point, button: MouseButton, count: u8, speed: CursorSpeed) -> R
     let n = count.max(1);
     for i in 1..=n {
         src.post_mouse(down_ty, at, btn, i as i64);
-        thread::sleep(Duration::from_millis(12));
+        thread::sleep(Duration::from_millis(24));
         src.post_mouse(up_ty, at, btn, i as i64);
         if i < n {
             thread::sleep(Duration::from_millis(25));
         }
+    }
+    if let Some(orig) = saved {
+        thread::sleep(Duration::from_millis(16));
+        src.warp(orig);
+        src.post_mouse(K_CG_EVENT_MOUSE_MOVED, orig, K_CG_MOUSE_BUTTON_LEFT, 0);
     }
     Ok(())
 }
 
 pub fn drag(from: Point, to: Point, duration_ms: u64, speed: CursorSpeed) -> Result<()> {
     let src = ZeroSuppressionSource::new()?;
-    move_mouse_with_source(&src, from, speed);
+    let saved = if restore_cursor_enabled() {
+        cursor_position().ok()
+    } else {
+        None
+    };
+    if saved.is_some() {
+        src.warp(from);
+        src.post_mouse(K_CG_EVENT_MOUSE_MOVED, from, K_CG_MOUSE_BUTTON_LEFT, 0);
+        thread::sleep(Duration::from_millis(12));
+    } else {
+        move_mouse_with_source(&src, from, speed);
+    }
     src.post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, from, K_CG_MOUSE_BUTTON_LEFT, 1);
     let steps = ((duration_ms / 8) as usize).clamp(4, 120);
     let dt = Duration::from_millis((duration_ms / steps as u64).max(4));
@@ -262,13 +306,29 @@ pub fn drag(from: Point, to: Point, duration_ms: u64, speed: CursorSpeed) -> Res
         thread::sleep(dt);
     }
     src.post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, to, K_CG_MOUSE_BUTTON_LEFT, 1);
+    if let Some(orig) = saved {
+        thread::sleep(Duration::from_millis(15));
+        src.warp(orig);
+        src.post_mouse(K_CG_EVENT_MOUSE_MOVED, orig, K_CG_MOUSE_BUTTON_LEFT, 0);
+    }
     Ok(())
 }
 
 pub fn scroll(dx: i32, dy: i32, at: Option<Point>) -> Result<()> {
     let src = ZeroSuppressionSource::new()?;
+    let saved = if at.is_some() && restore_cursor_enabled() {
+        cursor_position().ok()
+    } else {
+        None
+    };
     if let Some(p) = at {
-        move_mouse_with_source(&src, p, CursorSpeed::Fast);
+        if saved.is_some() {
+            src.warp(p);
+            src.post_mouse(K_CG_EVENT_MOUSE_MOVED, p, K_CG_MOUSE_BUTTON_LEFT, 0);
+            thread::sleep(Duration::from_millis(8));
+        } else {
+            move_mouse_with_source(&src, p, CursorSpeed::Fast);
+        }
     }
     unsafe {
         let ev = CGEventCreateScrollWheelEvent2(
@@ -284,6 +344,11 @@ pub fn scroll(dx: i32, dy: i32, at: Option<Point>) -> Result<()> {
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev);
         }
+    }
+    if let Some(orig) = saved {
+        thread::sleep(Duration::from_millis(10));
+        src.warp(orig);
+        src.post_mouse(K_CG_EVENT_MOUSE_MOVED, orig, K_CG_MOUSE_BUTTON_LEFT, 0);
     }
     Ok(())
 }

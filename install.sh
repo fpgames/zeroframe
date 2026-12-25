@@ -47,4 +47,5 @@ case ":$PATH:" in
     echo "To call it as \`zeroframe\`, add this line to ~/.zshrc:  export PATH=\"$dir:\$PATH\""
     ;;
 esac
-echo "Next: $run setup    (adds it to the AI agents on this computer)"
+echo "Next: $run setup            (adds it to the AI agents on this computer)"
+echo "Permissions: $run doctor --fix  (prompts for Screen Recording & Accessibility once)"

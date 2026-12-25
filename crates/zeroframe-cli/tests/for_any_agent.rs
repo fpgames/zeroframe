@@ -103,3 +103,18 @@ fn setup_changes_only_the_agent_it_was_asked_for() {
     assert!(!ok && said.contains("unknown agent") && said.contains("claude-code"), "{said}");
     let _ = std::fs::remove_dir_all(home);
 }
+
+#[test]
+fn service_status_prints_valid_json() {
+    let dir = folder("service");
+    let out = Command::new(env!("CARGO_BIN_EXE_zeroframe"))
+        .args(["service", "status", "--state-dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v = json(&out);
+    assert!(v["platform"].is_string(), "{v}");
+    assert!(v["installed"].is_boolean(), "{v}");
+    assert!(v["running"].is_boolean(), "{v}");
+    let _ = std::fs::remove_dir_all(dir);
+}

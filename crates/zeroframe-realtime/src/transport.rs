@@ -2,11 +2,15 @@
 //! - Production WebSocket client via `tokio-tungstenite` + `rustls` (zero OpenSSL C dependency)
 //! - Ephemeral WebRTC SDP session negotiation helper for OpenAI Realtime / custom WebRTC endpoints
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
@@ -21,8 +25,33 @@ pub trait RealtimeTransport: Send {
     async fn close(&mut self) -> Result<()>;
 }
 
+/// Concurrent outbound half of a full-duplex realtime transport.
+#[async_trait]
+pub trait RealtimeSender: Send + Sync {
+    async fn send_text(&self, text: String) -> Result<()>;
+    async fn close(&self) -> Result<()>;
+}
+
+/// Concurrent inbound half of a full-duplex realtime transport.
+#[async_trait]
+pub trait RealtimeReceiver: Send {
+    async fn recv_text(&mut self) -> Result<Option<String>>;
+}
+
 pub struct WebSocketTransport {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+type WsStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
+
+pub struct WebSocketSender {
+    sink: Arc<Mutex<WsSink>>,
+}
+
+pub struct WebSocketReceiver {
+    stream: WsStream,
+    sink: Arc<Mutex<WsSink>>,
 }
 
 impl WebSocketTransport {
@@ -45,6 +74,63 @@ impl WebSocketTransport {
             .await
             .map_err(|e| RealtimeError::Transport(format!("websocket connect failed: {e}")))?;
         Ok(Self { ws })
+    }
+
+    /// Split the WebSocket into independent concurrent sender and receiver halves for full-duplex
+    /// continuous frame pumping and action streaming.
+    pub fn split(self) -> (Arc<dyn RealtimeSender>, Box<dyn RealtimeReceiver>) {
+        let (sink, stream) = self.ws.split();
+        let sink = Arc::new(Mutex::new(sink));
+        let sender = Arc::new(WebSocketSender {
+            sink: Arc::clone(&sink),
+        });
+        let receiver = Box::new(WebSocketReceiver { stream, sink });
+        (sender, receiver)
+    }
+}
+
+#[async_trait]
+impl RealtimeSender for WebSocketSender {
+    async fn send_text(&self, text: String) -> Result<()> {
+        self.sink
+            .lock()
+            .await
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|e| RealtimeError::Transport(format!("websocket send failed: {e}")))
+    }
+
+    async fn close(&self) -> Result<()> {
+        let _ = self.sink.lock().await.close().await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl RealtimeReceiver for WebSocketReceiver {
+    async fn recv_text(&mut self) -> Result<Option<String>> {
+        while let Some(item) = self.stream.next().await {
+            match item {
+                Ok(Message::Text(txt)) => return Ok(Some(txt.to_string())),
+                Ok(Message::Binary(bin)) => {
+                    if let Ok(s) = String::from_utf8(bin.to_vec()) {
+                        return Ok(Some(s));
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = self.sink.lock().await.send(Message::Pong(payload)).await;
+                }
+                Ok(Message::Pong(_)) => {}
+                Ok(Message::Close(_)) => return Ok(None),
+                Ok(Message::Frame(_)) => {}
+                Err(e) => {
+                    return Err(RealtimeError::Transport(format!(
+                        "websocket recv failed: {e}"
+                    )));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 

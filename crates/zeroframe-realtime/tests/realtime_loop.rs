@@ -190,3 +190,332 @@ async fn realtime_ws_loop_detects_game_process_crash_between_turns() {
             .any(|a| a.contains("exited unexpectedly"))
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_duplex_pump_streams_dirty_frames_concurrently_without_spamming_static_screen() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let platform = Arc::new(MockPlatform::new());
+    let scene_driver = platform.clone();
+
+    let dirty_frames_during_t1 = Arc::new(AtomicUsize::new(0));
+    let static_frames_during_t2 = Arc::new(AtomicUsize::new(0));
+    let dirty_c = dirty_frames_during_t1.clone();
+    let static_c = static_frames_during_t2.clone();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        // Setup handshake
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into()))
+            .await
+            .unwrap();
+
+        let mut turn = 0u32;
+        while let Some(Ok(msg)) = ws.next().await {
+            if !msg.is_text() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+            if v.get("clientContent").is_none() {
+                continue;
+            }
+            turn += 1;
+
+            if turn == 1 {
+                // While the server "thinks" for 900 ms, mutate the game scene twice and drain
+                // incoming background realtimeInput frames arriving concurrently on the socket!
+                let d1 = scene_driver.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    d1.bump_scene(200);
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    d1.bump_scene(40);
+                });
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+                while let Ok(Some(Ok(bg))) =
+                    tokio::time::timeout_at(deadline, ws.next()).await
+                {
+                    if let Ok(txt) = bg.into_text()
+                        && let Ok(bv) = serde_json::from_str::<Value>(&txt)
+                        && bv.get("realtimeInput").is_some()
+                    {
+                        dirty_c.fetch_add(1, Ordering::Relaxed);
+                        if dirty_c.load(Ordering::Relaxed) >= 2 {
+                            break;
+                        }
+                    }
+                }
+                ws.send(Message::Text(
+                    json!({
+                        "serverContent": {
+                            "modelTurn": { "parts": [{ "text": "click 500 500\n" }] }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({ "serverContent": { "turnComplete": true } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            } else if turn == 2 {
+                // Static screen window: hold 350 ms with ZERO scene changes and verify the pump
+                // does not spam duplicate frames.
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+                while let Ok(Some(Ok(bg))) =
+                    tokio::time::timeout_at(deadline, ws.next()).await
+                {
+                    if let Ok(txt) = bg.into_text()
+                        && let Ok(bv) = serde_json::from_str::<Value>(&txt)
+                        && bv.get("realtimeInput").is_some()
+                    {
+                        static_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                ws.send(Message::Text(
+                    json!({
+                        "serverContent": {
+                            "modelTurn": { "parts": [{ "text": "done \"Stream verified\"\n" }] }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({ "serverContent": { "turnComplete": true } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            } else {
+                // Reviewer turn
+                ws.send(Message::Text(
+                    json!({
+                        "serverContent": {
+                            "modelTurn": { "parts": [{ "text": "pass 1 #1 \"verified\"\n" }] }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({ "serverContent": { "turnComplete": true } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let runner = RealtimeAgentRunner::new(platform);
+    let report = runner
+        .run_ws(
+            RealtimeRunOptions {
+                provider: RealtimeProviderKind::GeminiLive,
+                ws_url: Some(format!("ws://{addr}/v1/realtime")),
+                api_key: Some("test-key".into()),
+                task: "Verify full-duplex dirty frame streaming".into(),
+                target: CaptureTarget::WindowTitle("DemoGame".into()),
+                max_image_width: 320,
+                max_turns: 4,
+                settle_timeout_ms: 120,
+                full_duplex: true,
+                stream_fps: 10.0,
+                barge_in_on_scene_change: false,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("full-duplex streaming run");
+
+    assert!(report.passed, "report: {report:#?}");
+    assert!(
+        dirty_frames_during_t1.load(Ordering::Relaxed) >= 2,
+        "expected >= 2 dirty frames pushed concurrently during turn 1, got {}",
+        dirty_frames_during_t1.load(Ordering::Relaxed)
+    );
+    assert_eq!(
+        static_frames_during_t2.load(Ordering::Relaxed),
+        0,
+        "static screen should not push duplicate frames"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_duplex_barge_in_cancels_stale_actions_on_major_scene_change() {
+    use std::sync::atomic::{AtomicBool as StdBool, Ordering};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let platform = Arc::new(MockPlatform::new());
+    let scene_driver = platform.clone();
+    let saw_cancel = Arc::new(StdBool::new(false));
+    let saw_cancel_srv = saw_cancel.clone();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "session.updated" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut turn = 0u32;
+        while let Some(Ok(msg)) = ws.next().await {
+            if !msg.is_text() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+            if v.get("type").and_then(Value::as_str) == Some("response.cancel") {
+                saw_cancel_srv.store(true, Ordering::Relaxed);
+                let _ = ws
+                    .send(Message::Text(
+                        json!({ "type": "response.cancelled" }).to_string().into(),
+                    ))
+                    .await;
+                continue;
+            }
+            if v.get("type").and_then(Value::as_str) != Some("response.create") {
+                continue;
+            }
+            turn += 1;
+
+            if turn == 1 {
+                // First action executes immediately; then the scene jumps dramatically before the
+                // model emits a stale second click.
+                ws.send(Message::Text(
+                    json!({ "type": "response.text.delta", "delta": "click 500 500\n" })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+
+                let sd = scene_driver.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    sd.bump_scene(235);
+                });
+
+                // Wait for barge-in cancel (up to 900 ms) before sending the stale click.
+                let mut cancelled = false;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+                while let Ok(Some(Ok(in_msg))) =
+                    tokio::time::timeout_at(deadline, ws.next()).await
+                {
+                    if let Ok(txt) = in_msg.into_text()
+                        && let Ok(iv) = serde_json::from_str::<Value>(&txt)
+                        && iv.get("type").and_then(Value::as_str) == Some("response.cancel")
+                    {
+                        saw_cancel_srv.store(true, Ordering::Relaxed);
+                        cancelled = true;
+                        let _ = ws
+                            .send(Message::Text(
+                                json!({ "type": "response.cancelled" }).to_string().into(),
+                            ))
+                            .await;
+                        break;
+                    }
+                }
+                if !cancelled {
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "type": "response.text.delta", "delta": "click 100 100\n" })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "type": "response.done" }).to_string().into(),
+                        ))
+                        .await;
+                }
+            } else if turn == 2 {
+                ws.send(Message::Text(
+                    json!({ "type": "response.text.delta", "delta": "done \"Recovered after barge-in\"\n" })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({ "type": "response.done" }).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            } else {
+                ws.send(Message::Text(
+                    json!({ "type": "response.text.delta", "delta": "pass 1 #1 \"scene transition confirmed\"\n" })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({ "type": "response.done" }).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let runner = RealtimeAgentRunner::new(platform.clone());
+    let report = runner
+        .run_ws(
+            RealtimeRunOptions {
+                provider: RealtimeProviderKind::OpenAiRealtime,
+                ws_url: Some(format!("ws://{addr}/v1/realtime")),
+                api_key: Some("test-key".into()),
+                task: "Verify barge-in cancels stale actions".into(),
+                target: CaptureTarget::WindowTitle("DemoGame".into()),
+                max_image_width: 320,
+                max_turns: 4,
+                settle_timeout_ms: 120,
+                full_duplex: true,
+                stream_fps: 10.0,
+                barge_in_on_scene_change: true,
+                barge_in_threshold: 0.30,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("barge-in run");
+
+    assert!(report.passed, "report: {report:#?}");
+    assert!(
+        saw_cancel.load(Ordering::Relaxed),
+        "expected response.cancel to be sent on major mid-reply scene change"
+    );
+    let clicks: Vec<_> = platform
+        .recorded_events()
+        .into_iter()
+        .filter(|e| e.contains("Click {"))
+        .collect();
+    assert_eq!(clicks.len(), 1, "stale second click must be dropped: {clicks:?}");
+}

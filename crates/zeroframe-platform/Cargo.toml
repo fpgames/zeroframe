@@ -7,6 +7,9 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
 zeroframe-core.workspace = true
 zeroframe-dsl.workspace = true
 image.workspace = true
@@ -15,6 +18,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [build-dependencies]
 cc.workspace = true
@@ -34,10 +38,19 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_Xps",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",

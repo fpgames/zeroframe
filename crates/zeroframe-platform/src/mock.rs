@@ -9,7 +9,7 @@ use zeroframe_core::{
 };
 use image::{ImageBuffer, Rgb, codecs::jpeg::JpegEncoder};
 
-use crate::{DesktopPlatform, Result, resolve_target_window};
+use crate::{DesktopPlatform, PlatformError, Result, resolve_target_window};
 
 /// Deterministic in-memory mock platform simulating a game window for tests & offline benchmarks.
 pub struct MockPlatform {
@@ -50,6 +50,8 @@ struct MockState {
     button: Option<(Rect, u8, u8)>,
     /// Where the last click left the pointer, as the app sees it.
     pointer: Option<Point>,
+    /// Every input action fails with `PlatformError::PermissionDenied`, like an elevated Windows game.
+    permission_denied: Option<String>,
 }
 
 impl MockState {
@@ -126,6 +128,7 @@ impl MockPlatform {
                 layer_open: false,
                 button: None,
                 pointer: None,
+                permission_denied: None,
             }),
         }
     }
@@ -214,6 +217,10 @@ impl MockPlatform {
     /// Draw a rectangle (window points) of this brightness over the picture, like a popup.
     pub fn set_patch(&self, patch: Option<(Rect, u8)>) {
         self.state.lock().unwrap().patch = patch;
+    }
+
+    pub fn set_permission_denied(&self, reason: Option<String>) {
+        self.state.lock().unwrap().permission_denied = reason;
     }
 
     /// Give the target window a new size, as when the user drags its border; the picture is
@@ -318,6 +325,9 @@ impl DesktopPlatform for MockPlatform {
 
     async fn background_input(&self, win: &TargetWindow, input: BackgroundInput) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         if let BackgroundInput::Click { at, .. } = input {
             // A share of the window's width and height.
             st.clicked(Point::new(win.bounds.x + at.x * win.bounds.width, win.bounds.y + at.y * win.bounds.height));
@@ -393,6 +403,9 @@ impl DesktopPlatform for MockPlatform {
 
     async fn move_mouse(&self, to: Point, _speed: CursorSpeed) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         st.cursor = to;
         st.events.push(format!("move {:.0} {:.0}", to.x, to.y));
         Ok(())
@@ -400,6 +413,9 @@ impl DesktopPlatform for MockPlatform {
 
     async fn move_mouse_relative(&self, dx: f64, dy: f64, steps: u16) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         st.cursor.x += dx;
         st.cursor.y += dy;
         if !st.frozen {
@@ -418,6 +434,9 @@ impl DesktopPlatform for MockPlatform {
         _speed: CursorSpeed,
     ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         st.cursor = at;
         st.clicked(at);
         st.events
@@ -433,6 +452,9 @@ impl DesktopPlatform for MockPlatform {
         _speed: CursorSpeed,
     ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         st.cursor = to;
         if !st.frozen {
             st.screen_luma = st.screen_luma.wrapping_add(19);
@@ -446,6 +468,9 @@ impl DesktopPlatform for MockPlatform {
 
     async fn scroll(&self, dx: i32, dy: i32, at: Option<Point>) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         if let Some(p) = at {
             st.cursor = p;
         }
@@ -458,6 +483,9 @@ impl DesktopPlatform for MockPlatform {
 
     async fn type_text(&self, text: &str, _interval_us: u64) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         if !st.frozen {
             st.screen_luma = st.screen_luma.wrapping_add(29);
         }
@@ -467,18 +495,27 @@ impl DesktopPlatform for MockPlatform {
 
     async fn key_down(&self, key: &str) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         st.events.push(format!("key_down {key}"));
         Ok(())
     }
 
     async fn key_up(&self, key: &str) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         st.events.push(format!("key_up {key}"));
         Ok(())
     }
 
     async fn press_keys(&self, keys: &[String], hold_ms: u64) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         if !st.frozen {
             st.screen_luma = st.screen_luma.wrapping_add(31);
         }
@@ -491,6 +528,22 @@ impl DesktopPlatform for MockPlatform {
         let st = self.state.lock().unwrap();
         st.front_pid
             .or_else(|| st.windows.iter().find(|w| w.is_focused).map(|w| w.pid))
+    }
+
+    fn foreground_window(&self) -> Option<(u64, u32)> {
+        let st = self.state.lock().unwrap();
+        if let Some(pid) = st.front_pid {
+            let id = st
+                .windows
+                .iter()
+                .find(|w| w.pid == pid)
+                .map_or(pid as u64, |w| w.window_id);
+            return Some((id, pid));
+        }
+        st.windows
+            .iter()
+            .find(|w| w.is_focused)
+            .map(|w| (w.window_id, w.pid))
     }
 
     fn window_at(&self, at: Point) -> Result<Option<(u64, u32)>> {
@@ -509,6 +562,9 @@ impl DesktopPlatform for MockPlatform {
 
     async fn focus_window(&self, window_id: u64, pid: u32) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.permission_denied.clone() {
+            return Err(PlatformError::PermissionDenied(reason));
+        }
         st.events.push(format!("focus win={window_id} pid={pid}"));
         if st.refuse_focus {
             return Err(crate::PlatformError::InputFailed(format!(

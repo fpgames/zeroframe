@@ -24,8 +24,9 @@ use zeroframe_core::{
 use zeroframe_dsl::parse_script;
 use zeroframe_engine::{
     AgentRunner, ExecutionContext, ReviewMode, RunOptions, ScreenWatch, SuiteRunOptions, SuiteRunner,
-    TestSuiteSpec, ensure_target_focused, execute_batch,
+    TestSuiteSpec, capture_user_focus, ensure_target_focused, execute_batch,
     executor::{wait_for_screen_change, wait_for_screen_stable},
+    restore_user_focus,
 };
 use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
 use zeroframe_providers::{ZeroFrameConfig, build_provider, detect_available_providers};
@@ -420,6 +421,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             if let (Some(m), Some(w)) = (cached_mapping.as_mut(), window.as_ref()) {
                 m.target_rect = w.bounds;
             }
+            let prev_focus = capture_user_focus(&state.platform, window.as_ref(), mode);
             ensure_target_focused(&state.platform, window.as_ref(), mode).await;
             let mapping = match cached_mapping {
                 Some(m) => m,
@@ -463,11 +465,15 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .get("observe_after")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if observe_after
-                && let Ok(frame) =
-                    wait_for_screen_stable(&state.platform, &ctx, Duration::from_millis(900), &state.stop_flag)
-                        .await
-            {
+            let settled_frame = if observe_after {
+                wait_for_screen_stable(&state.platform, &ctx, Duration::from_millis(900), &state.stop_flag)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            restore_user_focus(&state.platform, prev_focus, window.as_ref().map(|w| w.pid)).await;
+            if let Some(frame) = settled_frame {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
                 return Ok(json!({
                     "content": [

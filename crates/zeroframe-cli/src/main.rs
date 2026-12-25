@@ -1,3 +1,4 @@
+mod service_cmd;
 mod setup;
 
 use std::fs;
@@ -17,7 +18,8 @@ use zeroframe_dsl::{StreamingActionParser, parse_script};
 use zeroframe_engine::{
     AgentRunner, ExecutionContext, ReplayCase, ReviewInput, ReviewMode, RunOptions, SuiteRunOptions, SuiteRunner,
     TestSuiteSpec, rebuild_review, review as review_run,
-    BatchOutcome, bind_target, ensure_target_focused, execute_batch, executor::wait_for_screen_stable,
+    BatchOutcome, bind_target, capture_user_focus, ensure_target_focused, execute_batch,
+    executor::wait_for_screen_stable, restore_user_focus,
 };
 use zeroframe_mcp::{McpState, serve_http, serve_stdio};
 use zeroframe_platform::{DesktopPlatform, mock::MockPlatform, native_platform};
@@ -124,7 +126,11 @@ enum Command {
         force: bool,
     },
     /// Check OS permissions, displays, active windows, and ready subscription CLIs / API keys
-    Doctor,
+    Doctor {
+        /// Request missing OS permissions (macOS TCC prompts) or ensure the elevated helper service (Windows)
+        #[arg(long)]
+        fix: bool,
+    },
     /// List all supported domestic, overseas, subscription CLI, and local providers
     Providers,
     /// List visible desktop and game windows
@@ -154,6 +160,9 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = CoordArg::Norm1000)]
         coord: CoordArg,
+        /// Keep the target window in front after foreground actions instead of restoring your previous window
+        #[arg(long)]
+        keep_focus: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -289,6 +298,15 @@ enum Command {
         window: WindowArgs,
         #[arg(long, default_value_t = 20)]
         max_turns: u32,
+        /// Continuous background frame streaming rate in Hz (0.5..=10.0) in full-duplex mode
+        #[arg(long, default_value_t = 2.0)]
+        stream_fps: f32,
+        /// Disable full-duplex background frame pumping (revert to strict turn-by-turn frames)
+        #[arg(long)]
+        no_full_duplex: bool,
+        /// Disable mid-reply barge-in cancellation when a major scene change happens
+        #[arg(long)]
+        no_barge_in: bool,
         #[arg(long)]
         trace_dir: Option<PathBuf>,
         #[arg(long)]
@@ -308,10 +326,47 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         frames: usize,
     },
+    /// Manage the persistent elevated Windows service (lets normal agents control admin games)
+    Service {
+        #[command(subcommand)]
+        action: service_cmd::ServiceAction,
+    },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Give the execution thread an 8 MiB stack (matching macOS/Linux defaults) so unoptimized
+    // debug builds never hit Windows' 1 MiB default stack limit when constructing async CLI futures,
+    // and on macOS keep the OS main thread free to pump CFRunLoop for the native AppKit cursor overlay.
+    let handle = std::thread::Builder::new()
+        .name("zeroframe-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            #[cfg(target_os = "macos")]
+            struct RunLoopGuard;
+            #[cfg(target_os = "macos")]
+            impl Drop for RunLoopGuard {
+                fn drop(&mut self) {
+                    zeroframe_platform::macos::stop_main_runloop();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            let _rl_guard = RunLoopGuard;
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .thread_stack_size(4 * 1024 * 1024)
+                .enable_all()
+                .build()?;
+            rt.block_on(Box::pin(async_main()))
+        })?;
+    #[cfg(target_os = "macos")]
+    zeroframe_platform::macos::run_main_runloop();
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     // Keep stdout clean for MCP stdio JSON-RPC by sending tracing logs to stderr.
@@ -324,14 +379,17 @@ async fn main() -> Result<()> {
         .init();
 
     // These need neither the screen nor a configuration.
-    match &cli.cmd {
-        Command::Setup { agents, list, remove } => return run_setup(agents, *list, *remove),
+    let cmd = match cli.cmd {
+        Command::Setup { agents, list, remove } => return run_setup(&agents, list, remove),
         Command::Guide => {
             print!("{}", guide());
             return Ok(());
         }
-        _ => {}
-    }
+        Command::Service { action } => {
+            return Box::pin(service_cmd::run_service_command(action)).await;
+        }
+        other => other,
+    };
 
     let mut cfg = ZeroFrameConfig::load(cli.config.as_deref());
     let mode_flag = match (cli.background, cli.foreground) {
@@ -348,8 +406,10 @@ async fn main() -> Result<()> {
         native_platform()?
     };
 
-    match cli.cmd {
-        Command::Setup { .. } | Command::Guide => unreachable!("done above"),
+    match cmd {
+        Command::Setup { .. } | Command::Guide | Command::Service { .. } => {
+            unreachable!("done above")
+        }
         Command::Init { force } => {
             let path = cli
                 .config
@@ -374,7 +434,29 @@ async fn main() -> Result<()> {
             println!("Created ZeroFrame config at {}", path.display());
             println!("Recommended model: {recommended}");
         }
-        Command::Doctor => {
+        Command::Doctor { fix } => {
+            if fix && !cli.mock {
+                #[cfg(target_os = "windows")]
+                {
+                    let dir = zeroframe_platform::windows::service::default_state_dir();
+                    match zeroframe_platform::windows::service::ensure_service(None, &dir) {
+                        Ok(svc) => eprintln!(
+                            "[ZeroFrame] Elevated service ready (pid {}, High IL)",
+                            svc.pid.unwrap_or(0)
+                        ),
+                        Err(e) => eprintln!("[ZeroFrame] Elevated service setup failed: {e}"),
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let (screen, ax) = zeroframe_platform::macos::request_permissions();
+                    eprintln!(
+                        "[ZeroFrame] macOS permissions: Screen Recording={}, Accessibility={}",
+                        yes_no(screen),
+                        yes_no(ax)
+                    );
+                }
+            }
             let caps = platform.capabilities();
             let displays = platform.list_displays().unwrap_or_default();
             let windows = platform.list_windows().unwrap_or_default();
@@ -387,6 +469,31 @@ async fn main() -> Result<()> {
             println!("Relative Mouse (3D) : {}", yes_no(caps.supports_relative_mouse));
             println!("Hardware ScanCode   : {}", yes_no(caps.supports_scancode_input));
             println!("Background Control  : {}", yes_no(caps.supports_background_input));
+            #[cfg(target_os = "windows")]
+            if !cli.mock {
+                let svc = zeroframe_platform::windows::service::service_status(
+                    &zeroframe_platform::windows::service::default_state_dir(),
+                );
+                let line = if svc.running && svc.elevated {
+                    format!(
+                        "RUNNING (pid {}, High IL — {})",
+                        svc.pid.unwrap_or(0),
+                        if svc.will_use_service {
+                            "active for this session"
+                        } else {
+                            "current shell is already elevated"
+                        }
+                    )
+                } else if svc.installed {
+                    format!(
+                        "INSTALLED ({}, not responding — run `zeroframe doctor --fix`)",
+                        svc.task_state
+                    )
+                } else {
+                    "NOT INSTALLED (run `zeroframe doctor --fix` once to control administrator games)".into()
+                };
+                println!("Elevated Service    : {line}");
+            }
             println!(
                 "Input Mode          : {}",
                 match cfg.mode {
@@ -490,6 +597,7 @@ async fn main() -> Result<()> {
             window,
             out,
             coord,
+            keep_focus,
             dry_run,
         } => {
             let actions = if actions == "-" {
@@ -511,6 +619,11 @@ async fn main() -> Result<()> {
             let frame = platform
                 .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
                 .await?;
+            let prev_focus = if keep_focus {
+                None
+            } else {
+                capture_user_focus(&platform, frame.window.as_ref(), mode)
+            };
             ensure_target_focused(&platform, frame.window.as_ref(), mode).await;
             let ctx = ExecutionContext {
                 mode,
@@ -530,9 +643,13 @@ async fn main() -> Result<()> {
             if let Some(path) = &out {
                 let after = wait_for_screen_stable(&platform, &ctx, Duration::from_millis(3000), &stop)
                     .await
-                    .map_err(|e| anyhow::anyhow!("no screenshot of the result: {e}"))?;
+                    .map_err(|e| anyhow::anyhow!("no screenshot of the result: {e}"));
+                restore_user_focus(&platform, prev_focus, frame.window.as_ref().map(|w| w.pid)).await;
+                let after = after?;
                 fs::write(path, &after.jpeg).with_context(|| format!("cannot write {}", path.display()))?;
                 result["screenshot"] = serde_json::json!(path.display().to_string());
+            } else {
+                restore_user_focus(&platform, prev_focus, frame.window.as_ref().map(|w| w.pid)).await;
             }
             println!("{}", serde_json::to_string_pretty(&result)?);
             done_or_error(&res)?;
@@ -889,6 +1006,9 @@ async fn main() -> Result<()> {
             url,
             window,
             max_turns,
+            stream_fps,
+            no_full_duplex,
+            no_barge_in,
             trace_dir,
             dry_run,
         } => {
@@ -898,10 +1018,12 @@ async fn main() -> Result<()> {
                 )
             })?;
             eprintln!(
-                "[ZeroFrame Realtime] provider={} model={} url={}",
+                "[ZeroFrame Realtime] provider={} model={} url={} full_duplex={} fps={:.1}",
                 spec.id,
                 model.as_deref().unwrap_or(spec.default_model),
-                url.as_deref().unwrap_or(spec.default_ws_url)
+                url.as_deref().unwrap_or(spec.default_ws_url),
+                !no_full_duplex,
+                stream_fps.clamp(0.5, 10.0),
             );
             let runner = RealtimeAgentRunner::new(platform);
             let opts = RealtimeRunOptions {
@@ -922,10 +1044,13 @@ async fn main() -> Result<()> {
                 jpeg_quality: cfg.jpeg_quality,
                 max_turns,
                 trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
+                full_duplex: !no_full_duplex,
+                stream_fps,
+                barge_in_on_scene_change: !no_barge_in,
                 ..Default::default()
             };
             let stop = Arc::new(AtomicBool::new(false));
-            let report = runner.run_ws(opts, stop).await?;
+            let report = Box::pin(runner.run_ws(opts, stop)).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Mcp { http, token } => {

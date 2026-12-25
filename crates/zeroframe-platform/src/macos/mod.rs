@@ -1,5 +1,6 @@
 mod background;
 pub mod input;
+mod overlay;
 
 use std::ffi::{CStr, c_char};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use serde::Deserialize;
 
 use crate::{DesktopPlatform, PlatformError, Result, resolve_target_window};
 use background::BackgroundState;
+use overlay::CursorOverlay;
 
 #[repr(C)]
 struct ZeroFrameOut {
@@ -69,8 +71,30 @@ unsafe extern "C" {
     fn CGDisplayPixelsWide(display: u32) -> usize;
     fn kill(pid: i32, sig: i32) -> i32;
 
-    // ApplicationServices Accessibility trust check
+    // ApplicationServices Accessibility trust check & public TCC consent prompt
     fn AXIsProcessTrusted() -> bool;
+    fn zf_request_permissions(out_screen: *mut i32, out_ax: *mut i32);
+    fn zf_run_main_runloop();
+    fn zf_stop_main_runloop();
+}
+
+/// Request macOS Screen Recording and Accessibility permissions using Apple's documented public
+/// system prompts (`CGRequestScreenCaptureAccess` and `AXIsProcessTrustedWithOptions`).
+pub fn request_permissions() -> (bool, bool) {
+    let mut screen = 0i32;
+    let mut ax = 0i32;
+    unsafe { zf_request_permissions(&mut screen, &mut ax) };
+    (screen != 0, ax != 0)
+}
+
+/// Pump the macOS main CFRunLoop until [`stop_main_runloop`] is called from the worker thread.
+pub fn run_main_runloop() {
+    unsafe { zf_run_main_runloop() };
+}
+
+/// Wake and exit [`run_main_runloop`] on the macOS main thread.
+pub fn stop_main_runloop() {
+    unsafe { zf_stop_main_runloop() };
 }
 
 #[repr(C)]
@@ -146,6 +170,7 @@ fn front_window_pid() -> Option<u32> {
 pub struct MacPlatform {
     gate: Mutex<FrameGate>,
     background: Arc<Mutex<BackgroundState>>,
+    overlay: CursorOverlay,
 }
 
 impl Default for MacPlatform {
@@ -159,6 +184,7 @@ impl MacPlatform {
         Self {
             gate: Mutex::new(FrameGate::default()),
             background: Arc::default(),
+            overlay: CursorOverlay::default(),
         }
     }
 }
@@ -250,6 +276,22 @@ impl DesktopPlatform for MacPlatform {
             return Err(PlatformError::PermissionDenied(
                 "Accessibility permission is required to send input (System Settings -> Privacy & Security -> Accessibility)".into(),
             ));
+        }
+        let to_screen = |f: Point| {
+            Point::new(
+                win.bounds.x + f.x * win.bounds.width,
+                win.bounds.y + f.y * win.bounds.height,
+            )
+        };
+        match &input {
+            BackgroundInput::Click { at, .. } => self.overlay.click_at(to_screen(*at)),
+            BackgroundInput::Move { at } => self.overlay.move_to(to_screen(*at)),
+            BackgroundInput::Drag { from, to, .. } => {
+                self.overlay.click_at(to_screen(*from));
+                self.overlay.move_to(to_screen(*to));
+            }
+            BackgroundInput::Scroll { at: Some(at), .. } => self.overlay.move_to(to_screen(*at)),
+            _ => {}
         }
         let state = Arc::clone(&self.background);
         let win = win.clone();
@@ -376,6 +418,7 @@ impl DesktopPlatform for MacPlatform {
     }
 
     async fn move_mouse(&self, to: Point, speed: CursorSpeed) -> Result<()> {
+        self.overlay.move_to(to);
         tokio::task::spawn_blocking(move || input::move_mouse(to, speed))
             .await
             .map_err(|e| PlatformError::InputFailed(e.to_string()))?
@@ -394,6 +437,7 @@ impl DesktopPlatform for MacPlatform {
         count: u8,
         speed: CursorSpeed,
     ) -> Result<()> {
+        self.overlay.click_at(at);
         tokio::task::spawn_blocking(move || input::click(at, button, count, speed))
             .await
             .map_err(|e| PlatformError::InputFailed(e.to_string()))?
@@ -406,12 +450,18 @@ impl DesktopPlatform for MacPlatform {
         duration_ms: u64,
         speed: CursorSpeed,
     ) -> Result<()> {
-        tokio::task::spawn_blocking(move || input::drag(from, to, duration_ms, speed))
+        self.overlay.click_at(from);
+        let res = tokio::task::spawn_blocking(move || input::drag(from, to, duration_ms, speed))
             .await
-            .map_err(|e| PlatformError::InputFailed(e.to_string()))?
+            .map_err(|e| PlatformError::InputFailed(e.to_string()))?;
+        self.overlay.move_to(to);
+        res
     }
 
     async fn scroll(&self, dx: i32, dy: i32, at: Option<Point>) -> Result<()> {
+        if let Some(p) = at {
+            self.overlay.move_to(p);
+        }
         tokio::task::spawn_blocking(move || input::scroll(dx, dy, at))
             .await
             .map_err(|e| PlatformError::InputFailed(e.to_string()))?
@@ -465,6 +515,19 @@ impl DesktopPlatform for MacPlatform {
     fn foreground_pid(&self) -> Option<u32> {
         let pid = unsafe { zf_frontmost_pid() };
         (pid > 0).then_some(pid as u32)
+    }
+
+    fn foreground_window(&self) -> Option<(u64, u32)> {
+        let pid = self.foreground_pid()?;
+        let win_id = unsafe { parse_window_list(zf_sck_list_windows_json()) }
+            .ok()
+            .and_then(|wins| {
+                wins.into_iter()
+                    .find(|w| w.pid == pid && w.is_focused)
+                    .map(|w| w.window_id)
+            })
+            .unwrap_or(0);
+        Some((win_id, pid))
     }
 
     fn window_at(&self, at: Point) -> Result<Option<(u64, u32)>> {

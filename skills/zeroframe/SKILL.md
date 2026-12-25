@@ -66,4 +66,4 @@ Exit code 0 means every case passed. Each case ends as **passed**, **failed** (t
 
 ## When something is off
 
-`zeroframe doctor` checks permissions, windows and models. On macOS the program that starts ZeroFrame needs Screen Recording and Accessibility permission. If a Windows app runs as administrator, ZeroFrame has to as well.
+`zeroframe doctor` checks permissions, windows and models; `zeroframe doctor --fix` opens the OS permission prompts on macOS (Screen Recording and Accessibility) or installs/starts the persistent elevated helper on Windows (`ZeroFrameElevatedService`, so normal agents and shells can control administrator games without repeated UAC prompts).

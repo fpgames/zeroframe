@@ -11,8 +11,9 @@
 //! - Overlay window exclusion via `SetWindowDisplayAffinity(..., WDA_EXCLUDEFROMCAPTURE)`
 
 use std::cell::Cell;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Foundation::TypedEventHandler;
@@ -22,25 +23,39 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL,
+    DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
-use windows::core::{IInspectable, Interface, Ref, factory};
-use zeroframe_core::LumaGrid;
+use windows::core::{BOOL, IInspectable, Interface, Ref, factory};
+use zeroframe_core::{LumaGrid, fit_patch_aligned};
 
+use super::wic;
 use crate::{PlatformError, Result};
 
 thread_local! {
@@ -62,7 +77,14 @@ impl<T> SendCom<T> {
 // `GraphicsCaptureItem`, `GraphicsCaptureSession`) or exclusively accessed under a `Mutex`.
 unsafe impl<T> Send for SendCom<T> {}
 
+static MTA_KEEPALIVE: Once = Once::new();
+
 pub fn ensure_winrt_mta() {
+    // Pin the process-wide COM/WinRT MTA so short-lived worker/test threads exiting never tear
+    // down the MTA and invalidate windows-rs's cached WinRT activation factories.
+    MTA_KEEPALIVE.call_once(|| unsafe {
+        let _ = CoIncrementMTAUsage();
+    });
     WINRT_THREAD_INIT.with(|init| {
         if !init.get() {
             unsafe {
@@ -92,19 +114,209 @@ pub enum WgcTargetKey {
     Monitor(isize),
 }
 
-pub struct WgcRawFrame {
+pub struct WgcEncodedFrame {
     pub seq: u64,
     pub timestamp_ms: u64,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub jpeg: Vec<u8>,
     pub luma: LumaGrid,
+}
+
+/// Hardware GPU downscaler (`ID3D11VideoProcessor`) so 4K/1440p/1080p textures shrink to target
+/// vision patch bounds right on the GPU before PCIe staging readback (up to 9× less memory traffic).
+struct GpuScaler {
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    scaled_tex: ID3D11Texture2D,
+    out_view: ID3D11VideoProcessorOutputView,
+    cached_in: Option<(usize, ID3D11VideoProcessorInputView)>,
+}
+
+impl GpuScaler {
+    fn try_new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+    ) -> Option<Self> {
+        let video_device: ID3D11VideoDevice = device.cast().ok()?;
+        let video_context: ID3D11VideoContext = context.cast().ok()?;
+
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: in_w,
+            InputHeight: in_h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: out_w,
+            OutputHeight: out_h,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&desc) }.ok()?;
+        let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }.ok()?;
+
+        let scaled_tex = create_render_target_texture(device, out_w, out_h).ok()?;
+        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+        unsafe {
+            video_device.CreateVideoProcessorOutputView(
+                &scaled_tex,
+                &enumerator,
+                &out_desc,
+                Some(&mut out_view),
+            )
+        }
+        .ok()?;
+        let out_view = out_view?;
+
+        let src_rect = RECT {
+            left: 0,
+            top: 0,
+            right: in_w as i32,
+            bottom: in_h as i32,
+        };
+        let dst_rect = RECT {
+            left: 0,
+            top: 0,
+            right: out_w as i32,
+            bottom: out_h as i32,
+        };
+        // Full-range RGB 0..255 (`RGB_Range = 0`, `Nominal_Range = 2 << 4`) so GPU scaling never
+        // compresses desktop blacks/whites into studio TV range (16..235).
+        let full_rgb = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
+        unsafe {
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &full_rgb);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &full_rgb);
+            if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+                vc1.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+            }
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+        }
+
+        Some(Self {
+            video_device,
+            video_context,
+            enumerator,
+            processor,
+            in_w,
+            in_h,
+            out_w,
+            out_h,
+            scaled_tex,
+            out_view,
+            cached_in: None,
+        })
+    }
+
+    fn matches(&self, in_w: u32, in_h: u32, out_w: u32, out_h: u32) -> bool {
+        self.in_w == in_w && self.in_h == in_h && self.out_w == out_w && self.out_h == out_h
+    }
+
+    fn scale(&mut self, src_tex: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
+        let src_ptr = src_tex.as_raw() as usize;
+        let need_new_view = self
+            .cached_in
+            .as_ref()
+            .is_none_or(|(ptr, _)| *ptr != src_ptr);
+        if need_new_view {
+            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    src_tex,
+                    &self.enumerator,
+                    &in_desc,
+                    Some(&mut in_view),
+                )
+            }
+            .map_err(|e| {
+                PlatformError::CaptureFailed(format!("CreateVideoProcessorInputView failed: {e}"))
+            })?;
+            let in_view = in_view.ok_or_else(|| {
+                PlatformError::CaptureFailed("CreateVideoProcessorInputView returned null".into())
+            })?;
+            self.cached_in = Some((src_ptr, in_view));
+        }
+
+        let in_view = self.cached_in.as_ref().expect("input view cached").1.clone();
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: BOOL(1),
+            pInputSurface: ManuallyDrop::new(Some(in_view)),
+            ..Default::default()
+        }];
+        let blt_res = unsafe {
+            self.video_context
+                .VideoProcessorBlt(&self.processor, &self.out_view, 0, &streams)
+        };
+        // Release the ManuallyDrop COM reference we passed into D3D11_VIDEO_PROCESSOR_STREAM.
+        unsafe { ManuallyDrop::drop(&mut streams[0].pInputSurface) };
+        blt_res.map_err(|e| PlatformError::CaptureFailed(format!("VideoProcessorBlt failed: {e}")))?;
+        Ok(&self.scaled_tex)
+    }
+}
+
+struct UnmapGuard<'a> {
+    ctx: &'a ID3D11DeviceContext,
+    tex: &'a ID3D11Texture2D,
+}
+
+impl Drop for UnmapGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { self.ctx.Unmap(self.tex, 0) };
+    }
 }
 
 struct GpuFrameSlot {
     d3d_context: ID3D11DeviceContext,
     latest_gpu_tex: Option<ID3D11Texture2D>,
     staging_tex: Option<ID3D11Texture2D>,
+    staging_w: u32,
+    staging_h: u32,
+    gpu_scaler: Option<GpuScaler>,
+    gpu_scaler_unsupported: bool,
+    scratch_bgra: Vec<u8>,
     width: u32,
     height: u32,
     seq: u64,
@@ -206,6 +418,11 @@ impl ActiveWgcSession {
                 d3d_context,
                 latest_gpu_tex: None,
                 staging_tex: None,
+                staging_w: 0,
+                staging_h: 0,
+                gpu_scaler: None,
+                gpu_scaler_unsupported: false,
+                scratch_bgra: Vec::new(),
                 width: 0,
                 height: 0,
                 seq: 0,
@@ -279,6 +496,9 @@ impl ActiveWgcSession {
                                 {
                                     slot.latest_gpu_tex = Some(tex);
                                     slot.staging_tex = None;
+                                    slot.staging_w = 0;
+                                    slot.staging_h = 0;
+                                    slot.gpu_scaler = None;
                                     slot.width = copy_w;
                                     slot.height = copy_h;
                                 }
@@ -391,7 +611,12 @@ impl ActiveWgcSession {
         self.is_alive() && self.shared.gpu.lock().is_ok_and(|s| s.outgrown)
     }
 
-    fn grab_latest(&self, first_frame_timeout: Duration) -> Result<WgcRawFrame> {
+    fn grab_latest(
+        &self,
+        max_width: u32,
+        jpeg_quality: u8,
+        first_frame_timeout: Duration,
+    ) -> Result<WgcEncodedFrame> {
         let mut slot = self
             .shared
             .gpu
@@ -432,61 +657,116 @@ impl ActiveWgcSession {
             ));
         };
 
-        let w = slot.width;
-        let h = slot.height;
+        let src_w = slot.width;
+        let src_h = slot.height;
         let seq = slot.seq;
         let timestamp_ms = slot.timestamp_ms;
+        let (out_w, out_h) = fit_patch_aligned(src_w, src_h, max_width);
 
-        if slot.staging_tex.is_none() {
-            slot.staging_tex = Some(create_staging_texture(&self.d3d_device, w, h)?);
+        // Downscale right on the GPU via D3D11 VideoProcessor whenever shrinking so PCIe staging
+        // readback only transfers the target dimensions (e.g. 1280×720 = 3.6 MB instead of 4K 33 MB).
+        let (read_tex, read_w, read_h) = if (out_w < src_w || out_h < src_h)
+            && !slot.gpu_scaler_unsupported
+        {
+            let need_new_scaler = slot
+                .gpu_scaler
+                .as_ref()
+                .is_none_or(|s| !s.matches(src_w, src_h, out_w, out_h));
+            if need_new_scaler {
+                match GpuScaler::try_new(
+                    &self.d3d_device,
+                    &slot.d3d_context,
+                    src_w,
+                    src_h,
+                    out_w,
+                    out_h,
+                ) {
+                    Some(scaler) => slot.gpu_scaler = Some(scaler),
+                    None => {
+                        slot.gpu_scaler = None;
+                        slot.gpu_scaler_unsupported = true;
+                        tracing::debug!(
+                            "D3D11 VideoProcessor unavailable; falling back to CPU bilinear downscale"
+                        );
+                    }
+                }
+            }
+            if let Some(ref mut scaler) = slot.gpu_scaler {
+                match scaler.scale(&latest_gpu) {
+                    Ok(scaled) => (scaled.clone(), out_w, out_h),
+                    Err(err) => {
+                        tracing::debug!(error = %err, "VideoProcessorBlt failed; falling back to CPU downscale");
+                        slot.gpu_scaler = None;
+                        slot.gpu_scaler_unsupported = true;
+                        (latest_gpu, src_w, src_h)
+                    }
+                }
+            } else {
+                (latest_gpu, src_w, src_h)
+            }
+        } else {
+            (latest_gpu, src_w, src_h)
+        };
+
+        if slot.staging_tex.is_none() || slot.staging_w != read_w || slot.staging_h != read_h {
+            slot.staging_tex = Some(create_staging_texture(&self.d3d_device, read_w, read_h)?);
+            slot.staging_w = read_w;
+            slot.staging_h = read_h;
         }
-        let staging = slot.staging_tex.as_ref().unwrap();
+        let staging = slot.staging_tex.as_ref().expect("staging texture initialized").clone();
+        let d3d_ctx = slot.d3d_context.clone();
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            slot.d3d_context.CopyResource(staging, &latest_gpu);
-            slot.d3d_context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            d3d_ctx.CopyResource(&staging, &read_tex);
+            d3d_ctx
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| PlatformError::CaptureFailed(format!("D3D11 Map failed: {e}")))?;
         }
+        let _unmap = UnmapGuard {
+            ctx: &d3d_ctx,
+            tex: &staging,
+        };
 
         let row_pitch = mapped.RowPitch as usize;
-        let row_bytes = (w as usize) * 4;
+        let row_bytes = (read_w as usize) * 4;
         if mapped.pData.is_null() || row_pitch < row_bytes {
-            unsafe { slot.d3d_context.Unmap(staging, 0) };
             return Err(PlatformError::CaptureFailed(
                 "invalid D3D11 mapped staging buffer".into(),
             ));
         }
 
-        let total_mapped_bytes = row_pitch * (h as usize);
+        let total_mapped_bytes = row_pitch * (read_h as usize);
         let raw_slice =
             unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped_bytes) };
 
-        // Compute 256x160 BT.601 luma grid directly from mapped staging memory.
-        let luma = LumaGrid::from_bgra(raw_slice, w, h, row_pitch);
+        // Compute 256×160 BT.601 luma grid directly from mapped staging memory.
+        let luma = LumaGrid::from_bgra(raw_slice, read_w, read_h, row_pitch);
 
-        // Single-pass copy + BGRA -> RGBA swizzle from staging RAM into tight pixel buffer.
-        let mut rgba = vec![0u8; row_bytes * (h as usize)];
-        for y in 0..(h as usize) {
-            let src_row = &raw_slice[y * row_pitch..y * row_pitch + row_bytes];
-            let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
-            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                dst_px[0] = src_px[2];
-                dst_px[1] = src_px[1];
-                dst_px[2] = src_px[0];
-                dst_px[3] = 255;
-            }
-        }
+        // Encode JPEG directly from mapped BGRA staging memory via native WIC (zero BGRA→RGBA copy).
+        let (final_w, final_h, jpeg) = if read_w == out_w && read_h == out_h {
+            let bytes = wic::encode_bgra_direct(raw_slice, read_w, read_h, row_pitch, jpeg_quality)?;
+            (out_w, out_h, bytes)
+        } else {
+            wic::encode_bgra_scaled(
+                raw_slice,
+                read_w,
+                read_h,
+                row_pitch,
+                max_width,
+                jpeg_quality,
+                &mut slot.scratch_bgra,
+            )?
+        };
 
-        unsafe { slot.d3d_context.Unmap(staging, 0) };
-
-        Ok(WgcRawFrame {
+        Ok(WgcEncodedFrame {
             seq,
             timestamp_ms,
-            width: w,
-            height: h,
-            rgba,
+            src_w,
+            src_h,
+            out_w: final_w,
+            out_h: final_h,
+            jpeg,
             luma,
         })
     }
@@ -533,8 +813,10 @@ impl WgcManager {
     pub fn grab_frame(
         &self,
         target: WgcTargetKey,
+        max_width: u32,
+        jpeg_quality: u8,
         first_frame_timeout: Duration,
-    ) -> Result<WgcRawFrame> {
+    ) -> Result<WgcEncodedFrame> {
         let mut guard = self
             .session
             .lock()
@@ -555,13 +837,13 @@ impl WgcManager {
         let mut res = guard
             .as_ref()
             .expect("session initialized")
-            .grab_latest(first_frame_timeout);
+            .grab_latest(max_width, jpeg_quality, first_frame_timeout);
         // A window that grew and has not redrawn since sends no whole frame by itself. A new
         // session always starts with one.
         if guard.as_ref().is_some_and(ActiveWgcSession::is_outgrown) {
             *guard = None;
             let active = ActiveWgcSession::start(target)?;
-            res = active.grab_latest(first_frame_timeout);
+            res = active.grab_latest(max_width, jpeg_quality, first_frame_timeout);
             *guard = Some(active);
         }
         if res.is_err() {
@@ -573,7 +855,15 @@ impl WgcManager {
 }
 
 fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
-    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+    let attempts = [
+        (
+            D3D_DRIVER_TYPE_HARDWARE,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        ),
+        (D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+        (D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+    ];
+    for (driver, flags) in attempts {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         let hr = unsafe {
@@ -581,7 +871,7 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
                 None,
                 driver,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -598,6 +888,33 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     Err(PlatformError::CaptureFailed(
         "D3D11CreateDevice failed for both HARDWARE and WARP drivers".into(),
     ))
+}
+
+fn create_render_target_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex: Option<ID3D11Texture2D> = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| {
+        PlatformError::CaptureFailed(format!("CreateTexture2D(RENDER_TARGET): {e}"))
+    })?;
+    tex.ok_or_else(|| PlatformError::CaptureFailed("CreateTexture2D returned null".into()))
 }
 
 fn create_default_texture(

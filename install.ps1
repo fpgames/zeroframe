@@ -45,7 +45,8 @@
         }
         $key.Close()
         if (($env:Path -split ';') -notcontains $dir) { $env:Path = "$env:Path;$dir" }
-        Write-Host 'Next: zeroframe setup    (adds it to the AI agents on this computer)'
+        Write-Host 'Next: zeroframe setup            (adds it to the AI agents on this computer)'
+        Write-Host 'Optional: zeroframe doctor --fix (installs elevated helper once for administrator games)'
     }
     finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

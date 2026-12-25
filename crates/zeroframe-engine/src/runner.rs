@@ -491,10 +491,12 @@ impl AgentRunner {
                     history.push(outcome.history_line());
                     input_log.extend(input_log_line(step, &action, &outcome));
                     if outcome.blocked {
-                        let msg = format!(
-                            "Stopped for safety: {}",
-                            outcome.error.as_deref().unwrap_or("input refused")
-                        );
+                        let detail = outcome.error.as_deref().unwrap_or("input refused");
+                        let msg = if detail.starts_with(crate::INPUT_BLOCKED) {
+                            format!("Stopped for safety: {detail}")
+                        } else {
+                            format!("Stopped: {detail}")
+                        };
                         anomalies.push(msg.clone());
                         if let Some(ref mut rec) = trace {
                             let _ = rec.record(&TraceEvent::Anomaly {

@@ -22,7 +22,8 @@ pub enum ExecutionMode {
 /// One input gesture delivered to a specific window by `DesktopPlatform::background_input`.
 /// Positions are fractions (`0.0..=1.0`) of the window, so they stay correct when the user moves or
 /// resizes the window between the screenshot and the action.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BackgroundInput {
     Move { at: Point },
     MoveRelative { dx: f64, dy: f64, steps: u16 },

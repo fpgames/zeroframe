@@ -105,6 +105,7 @@ pub enum RealtimeServerEvent {
     SessionReady,
     TextDelta(String),
     TurnComplete,
+    Interrupted,
     Error(String),
     Ignored,
 }
@@ -299,6 +300,62 @@ pub fn encode_frame_and_turn(
     }
 }
 
+/// Encode only a fresh JPEG frame for continuous full-duplex background pumping (without forcing
+/// a new text response turn).
+pub fn encode_frame_only(kind: RealtimeProviderKind, jpeg: &[u8]) -> Vec<String> {
+    encode_frame_and_turn(kind, jpeg, "", false)
+}
+
+/// Trigger a decision turn using the most recent frame already pushed by the continuous stream
+/// pump (avoids uploading the identical JPEG twice).
+pub fn encode_turn_trigger(kind: RealtimeProviderKind, prompt: &str) -> Vec<String> {
+    match kind {
+        RealtimeProviderKind::GeminiLive => vec![
+            json!({
+                "clientContent": {
+                    "turns": [{
+                        "role": "user",
+                        "parts": [{ "text": prompt }]
+                    }],
+                    "turnComplete": true
+                }
+            })
+            .to_string(),
+        ],
+        RealtimeProviderKind::OpenAiRealtime
+        | RealtimeProviderKind::DoubaoRealtime
+        | RealtimeProviderKind::QwenOmniRealtime
+        | RealtimeProviderKind::CustomRealtime => vec![
+            json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": prompt }]
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "response.create",
+                "response": { "modalities": ["text"] }
+            })
+            .to_string(),
+        ],
+    }
+}
+
+/// Request cancellation of an in-flight model response when a major scene transition invalidates
+/// actions currently being streamed (barge-in).
+pub fn encode_response_cancel(kind: RealtimeProviderKind) -> Option<String> {
+    match kind {
+        RealtimeProviderKind::GeminiLive => None,
+        RealtimeProviderKind::OpenAiRealtime
+        | RealtimeProviderKind::DoubaoRealtime
+        | RealtimeProviderKind::QwenOmniRealtime
+        | RealtimeProviderKind::CustomRealtime => Some(json!({ "type": "response.cancel" }).to_string()),
+    }
+}
+
 /// Decode an incoming server JSON message into a normalized `RealtimeServerEvent`.
 pub fn decode_server_message(kind: RealtimeProviderKind, raw: &str) -> RealtimeServerEvent {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
@@ -314,6 +371,13 @@ pub fn decode_server_message(kind: RealtimeProviderKind, raw: &str) -> RealtimeS
                 return RealtimeServerEvent::Error(err.to_string());
             }
             if let Some(sc) = v.get("serverContent") {
+                if sc
+                    .get("interrupted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    return RealtimeServerEvent::Interrupted;
+                }
                 if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(Value::as_array) {
                     let mut text = String::new();
                     for p in parts {
@@ -349,8 +413,13 @@ pub fn decode_server_message(kind: RealtimeProviderKind, raw: &str) -> RealtimeS
                     .and_then(Value::as_str)
                     .map(|s| RealtimeServerEvent::TextDelta(s.to_string()))
                     .unwrap_or(RealtimeServerEvent::Ignored),
+                "response.cancelled" | "response.canceled" => RealtimeServerEvent::Interrupted,
                 "response.done" | "response.text.done" | "response.output_text.done" => {
-                    RealtimeServerEvent::TurnComplete
+                    if v.pointer("/response/status").and_then(Value::as_str) == Some("cancelled") {
+                        RealtimeServerEvent::Interrupted
+                    } else {
+                        RealtimeServerEvent::TurnComplete
+                    }
                 }
                 "error" => {
                     let msg = v

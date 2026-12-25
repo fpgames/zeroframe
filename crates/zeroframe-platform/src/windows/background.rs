@@ -704,11 +704,7 @@ fn post(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<()> {
     let sent = in_dpi_context_of(hwnd, || unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)) });
     sent.map_err(|e| {
         if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
-            PlatformError::PermissionDenied(
-                "this game runs as administrator, so Windows blocks input from normal programs. \
-                 Start ZeroFrame (or the agent that launches it) as administrator too"
-                    .into(),
-            )
+            PlatformError::PermissionDenied(super::ADMIN_INPUT_DENIED.into())
         } else {
             PlatformError::InputFailed(format!("PostMessage: {e}"))
         }

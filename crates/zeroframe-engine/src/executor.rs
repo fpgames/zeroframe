@@ -9,7 +9,7 @@ use zeroframe_core::{
 };
 use zeroframe_core::motion::{MotionMask, change_score};
 use zeroframe_dsl::{Action, DEFAULT_WAIT_CHANGE_MS};
-use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
+use zeroframe_platform::{DesktopPlatform, PlatformError, pin_target, resolve_target_window};
 use serde::Serialize;
 
 use crate::review::is_another_screen;
@@ -137,8 +137,67 @@ pub async fn ensure_target_focused(
         && !win.is_focused
         && platform.focus_window(win.window_id, win.pid).await.is_ok()
     {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Give engines like Unity enough time to wake from background throttling before the
+        // first foreground click lands.
+        tokio::time::sleep(Duration::from_millis(90)).await;
     }
+}
+
+fn keep_focus_enabled() -> bool {
+    std::env::var("ZEROFRAME_KEEP_FOCUS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn human_yield_enabled() -> bool {
+    if let Ok(v) = std::env::var("ZEROFRAME_HUMAN_YIELD")
+        && matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+const HUMAN_POINTER_YIELD_PX: f64 = 64.0;
+
+/// Snapshot the user's current foreground window before a foreground batch so focus can be
+/// returned once the batch (and post-action screenshot) finishes.
+pub fn capture_user_focus(
+    platform: &Arc<dyn DesktopPlatform>,
+    target: Option<&TargetWindow>,
+    mode: ExecutionMode,
+) -> Option<(u64, u32)> {
+    if mode != ExecutionMode::Foreground || keep_focus_enabled() {
+        return None;
+    }
+    let (fg_id, fg_pid) = platform.foreground_window()?;
+    if let Some(win) = target
+        && (win.window_id == fg_id || win.pid == fg_pid)
+    {
+        return None;
+    }
+    Some((fg_id, fg_pid))
+}
+
+/// Hand keyboard focus back to the user's previous window after a foreground batch if the target
+/// window is still the active one (never overrides if the user switched windows themselves).
+pub async fn restore_user_focus(
+    platform: &Arc<dyn DesktopPlatform>,
+    previous: Option<(u64, u32)>,
+    target_pid: Option<u32>,
+) {
+    let Some((prev_id, prev_pid)) = previous else {
+        return;
+    };
+    if let Some(tp) = target_pid
+        && platform.foreground_pid() != Some(tp)
+    {
+        return;
+    }
+    let _ = platform.focus_window(prev_id, prev_pid).await;
 }
 
 pub async fn execute_batch(
@@ -176,10 +235,43 @@ pub async fn execute_batch(
         }
     }
 
-    for action in actions {
+    let track_human_yield = ctx.mode == ExecutionMode::Foreground && human_yield_enabled();
+    let mut expected_cursor = if track_human_yield {
+        platform.cursor_position().ok()
+    } else {
+        None
+    };
+
+    for (idx, action) in actions.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             stopped = true;
             break;
+        }
+        if track_human_yield
+            && idx > 0
+            && action.is_input()
+            && let (Some(prev), Ok(now)) = (expected_cursor, platform.cursor_position())
+        {
+            let moved = ((now.x - prev.x).powi(2) + (now.y - prev.y).powi(2)).sqrt();
+            if moved > HUMAN_POINTER_YIELD_PX {
+                let reason = format!(
+                    "{INPUT_BLOCKED}: user moved the mouse ({:.0} px) — yielding control (human input active)",
+                    moved
+                );
+                outcomes.push(ActionOutcome {
+                    dsl: action.to_dsl(),
+                    ok: false,
+                    exec_ms: 0,
+                    wait_saved_ms: 0,
+                    note: None,
+                    error: Some(reason.clone()),
+                    blocked: true,
+                    keyframe: None,
+                });
+                failed_reason = Some(reason);
+                stopped = true;
+                break;
+            }
         }
         let outcome = execute_action(
             platform,
@@ -191,6 +283,9 @@ pub async fn execute_batch(
             trace.as_deref_mut(),
         )
         .await;
+        if track_human_yield && action.is_input() {
+            expected_cursor = platform.cursor_position().ok();
+        }
 
         if let Action::Checkpoint { label } = action {
             checkpoints.push(label.clone());
@@ -361,7 +456,11 @@ async fn guard_foreground(
     };
     let mut front = platform.foreground_pid();
     if front != Some(win.pid) {
-        let _ = platform.focus_window(win.window_id, win.pid).await;
+        if let Err(e @ PlatformError::PermissionDenied(_)) =
+            platform.focus_window(win.window_id, win.pid).await
+        {
+            return Err(e.to_string());
+        }
         front = platform.foreground_pid();
     }
     if front != Some(win.pid) {
@@ -442,15 +541,23 @@ async fn send_background(
     platform: &Arc<dyn DesktopPlatform>,
     ctx: &ExecutionContext,
     input: BackgroundInput,
+    blocked: &mut bool,
 ) -> Result<(), String> {
     // Looked up per action so input follows the window if the user moves or resizes it.
     match resolve_target_window(platform.as_ref(), &ctx.target).map_err(|e| e.to_string())? {
         Some(win) => platform
             .background_input(&win, input)
             .await
-            .map_err(|e| e.to_string()),
+            .map_err(|e| input_err(e, blocked)),
         None => Err(NO_BACKGROUND_WINDOW.into()),
     }
+}
+
+fn input_err(err: PlatformError, blocked: &mut bool) -> String {
+    if matches!(err, PlatformError::PermissionDenied(_)) {
+        *blocked = true;
+    }
+    err.to_string()
 }
 
 pub async fn execute_action(
@@ -600,7 +707,7 @@ pub async fn execute_action(
             Ok(())
         }
         _ if ctx.mode == ExecutionMode::Background => match background_input_for(ctx, action) {
-            Some(input) => send_background(platform, ctx, input).await,
+            Some(input) => send_background(platform, ctx, input, &mut blocked).await,
             None => Ok(()),
         },
         Action::Click {
@@ -613,19 +720,19 @@ pub async fn execute_action(
             platform
                 .click(p, *button, *count, ctx.cursor_speed)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| input_err(e, &mut blocked))
         }
         Action::Move { x, y } => {
             let p = ctx.mapping.to_logical(*x, *y, ctx.coord_space);
             platform
                 .move_mouse(p, ctx.cursor_speed)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| input_err(e, &mut blocked))
         }
         Action::MoveRel { dx, dy, steps } => platform
             .move_mouse_relative(*dx, *dy, *steps)
             .await
-            .map_err(|e| e.to_string()),
+            .map_err(|e| input_err(e, &mut blocked)),
         Action::Drag {
             x1,
             y1,
@@ -638,29 +745,35 @@ pub async fn execute_action(
             platform
                 .drag(from, to, *duration_ms, ctx.cursor_speed)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| input_err(e, &mut blocked))
         }
         Action::Scroll { dx, dy, at } => {
             let pt = at.map(|(x, y)| ctx.mapping.to_logical(x, y, ctx.coord_space));
             platform
                 .scroll(*dx, *dy, pt)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| input_err(e, &mut blocked))
         }
         Action::Type { text } => platform
             .type_text(text, ctx.typing_interval_us)
             .await
-            .map_err(|e| e.to_string()),
+            .map_err(|e| input_err(e, &mut blocked)),
         Action::Press { keys } => platform
             .press_keys(keys, 16)
             .await
-            .map_err(|e| e.to_string()),
-        Action::KeyDown { key } => platform.key_down(key).await.map_err(|e| e.to_string()),
-        Action::KeyUp { key } => platform.key_up(key).await.map_err(|e| e.to_string()),
+            .map_err(|e| input_err(e, &mut blocked)),
+        Action::KeyDown { key } => platform
+            .key_down(key)
+            .await
+            .map_err(|e| input_err(e, &mut blocked)),
+        Action::KeyUp { key } => platform
+            .key_up(key)
+            .await
+            .map_err(|e| input_err(e, &mut blocked)),
         Action::Hold { keys, duration_ms } => platform
             .press_keys(keys, *duration_ms)
             .await
-            .map_err(|e| e.to_string()),
+            .map_err(|e| input_err(e, &mut blocked)),
     };
 
     if live_input {

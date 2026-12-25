@@ -1,5 +1,6 @@
 pub mod connector;
 pub mod mock;
+pub mod service_proto;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -100,6 +101,15 @@ pub trait DesktopPlatform: Send + Sync {
             .into_iter()
             .find(|w| w.is_focused)
             .map(|w| w.pid)
+    }
+
+    /// Top-level window currently owning keyboard focus, as `(window_id, pid)`, if known.
+    fn foreground_window(&self) -> Option<(u64, u32)> {
+        self.list_windows()
+            .ok()?
+            .into_iter()
+            .find(|w| w.is_focused)
+            .map(|w| (w.window_id, w.pid))
     }
 
     /// Top-level window that would receive a click at a global logical point, as
@@ -256,6 +266,10 @@ fn describe_candidates(needle: &str, hits: &[TargetWindow]) -> String {
 }
 
 /// Create the native platform backend for the current OS.
+///
+/// On Windows, when running as a standard (non-elevated) user and `ZeroFrameElevatedService` is
+/// active, this transparently connects over the per-user Named Pipe so all CLI and MCP commands
+/// can control elevated (administrator) games without UAC prompts.
 pub fn native_platform() -> Result<Arc<dyn DesktopPlatform>> {
     #[cfg(target_os = "macos")]
     {
@@ -263,6 +277,9 @@ pub fn native_platform() -> Result<Arc<dyn DesktopPlatform>> {
     }
     #[cfg(target_os = "windows")]
     {
+        if let Some(remote) = windows::service::try_connect_elevated_service() {
+            return Ok(remote);
+        }
         Ok(Arc::new(windows::WindowsPlatform::new()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

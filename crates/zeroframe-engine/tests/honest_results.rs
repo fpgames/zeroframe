@@ -1421,3 +1421,131 @@ async fn a_wait_for_what_came_while_the_model_was_thinking_ends_at_once() {
     let waited = second.split("screen changed after ").nth(1).and_then(|t| t.split(' ').next()).expect(second);
     assert!(waited.parse::<u64>().unwrap() < 3000, "{second}");
 }
+
+#[tokio::test]
+async fn permission_denied_stops_the_run_as_inconclusive() {
+    let reason = "this game runs as administrator";
+    for mode in [ExecutionMode::Foreground, ExecutionMode::Background] {
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_permission_denied(Some(reason.into()));
+        let platform: Arc<dyn DesktopPlatform> = mock.clone();
+        let ctx = context(&platform, mode).await;
+        let stop = AtomicBool::new(false);
+        let mut credit = WaitBudget::zero();
+
+        let batch = execute_batch(&platform, &ctx, &script("click 500 500\nwait_change 2000"), &mut credit, &stop, 1, None).await;
+        assert_eq!(batch.outcomes.len(), 1, "must stop batch after permission denied: {batch:#?}");
+        assert!(!batch.outcomes[0].ok && batch.outcomes[0].blocked, "{batch:#?}");
+        assert!(batch.outcomes[0].error.as_deref().unwrap().contains(reason), "{batch:#?}");
+
+        let provider = Scripted::new(vec!["click 500 500\n", "click 500 500\n"], vec![]);
+        let report = AgentRunner::new(mock.clone(), provider)
+            .run(
+                RunOptions {
+                    mode,
+                    ..opts("press start")
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+        assert!(!report.passed && report.inconclusive, "{report:#?}");
+        assert_eq!(report.total_steps, 1, "must not spin on permission denied: {report:#?}");
+        assert!(report.summary.contains(reason), "{}", report.summary);
+        assert!(mock.recorded_events().is_empty(), "{:?}", mock.recorded_events());
+    }
+
+    // Even when another app is in front, foreground mode reports permission denied directly
+    // instead of stealing focus or claiming the window could not be brought forward.
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_front_pid(Some(999));
+    mock.set_permission_denied(Some(reason.into()));
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Foreground).await;
+    let batch = execute_batch(
+        &platform,
+        &ctx,
+        &script("click 500 500"),
+        &mut WaitBudget::zero(),
+        &AtomicBool::new(false),
+        1,
+        None,
+    )
+    .await;
+    assert!(!batch.outcomes[0].ok && batch.outcomes[0].blocked, "{batch:#?}");
+    assert!(batch.outcomes[0].error.as_deref().unwrap().contains(reason), "{batch:#?}");
+    assert_eq!(platform.foreground_pid(), Some(999), "must not steal focus");
+    assert!(mock.recorded_events().is_empty(), "{:?}", mock.recorded_events());
+}
+
+#[tokio::test]
+async fn foreground_focus_restore_returns_users_window_unless_they_switched() {
+    let mock = Arc::new(MockPlatform::new());
+    let user_win = MockPlatform::window(2002, 8888, "UserChat");
+    let mut game_win = MockPlatform::window(1001, 4242, "DemoGame");
+    game_win.is_focused = false;
+    mock.set_windows(vec![game_win.clone(), user_win.clone()]);
+    mock.set_front_pid(Some(8888));
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+
+    // Captures UserChat before focusing DemoGame, then hands focus back once done.
+    let prev = zeroframe_engine::capture_user_focus(&platform, Some(&game_win), ExecutionMode::Foreground);
+    assert_eq!(prev, Some((2002, 8888)));
+    zeroframe_engine::ensure_target_focused(&platform, Some(&game_win), ExecutionMode::Foreground).await;
+    assert_eq!(platform.foreground_pid(), Some(4242));
+    zeroframe_engine::restore_user_focus(&platform, prev, Some(4242)).await;
+    assert_eq!(platform.foreground_pid(), Some(8888));
+
+    // If the user switched to a third app (pid 7777) mid-batch, restore must not override them.
+    mock.set_front_pid(Some(7777));
+    zeroframe_engine::restore_user_focus(&platform, prev, Some(4242)).await;
+    assert_eq!(platform.foreground_pid(), Some(7777));
+}
+
+#[tokio::test]
+async fn foreground_human_pointer_movement_yields_mid_batch() {
+    let mock = Arc::new(MockPlatform::new());
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Foreground).await;
+
+    // Simulate the user physically moving their mouse across the screen during `wait 80`.
+    let mover: Arc<dyn DesktopPlatform> = mock.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = mover
+            .move_mouse(
+                zeroframe_core::Point::new(900.0, 600.0),
+                zeroframe_core::CursorSpeed::Fast,
+            )
+            .await;
+    });
+
+    let batch = execute_batch(
+        &platform,
+        &ctx,
+        &script("wait 80\nclick 500 500"),
+        &mut WaitBudget::zero(),
+        &AtomicBool::new(false),
+        1,
+        None,
+    )
+    .await;
+
+    assert!(batch.stopped, "{batch:#?}");
+    assert_eq!(batch.outcomes.len(), 2, "{batch:#?}");
+    assert!(batch.outcomes[0].ok);
+    assert!(!batch.outcomes[1].ok && batch.outcomes[1].blocked, "{batch:#?}");
+    assert!(
+        batch.outcomes[1]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("human input active"),
+        "{batch:#?}"
+    );
+    assert!(
+        !mock.recorded_events().iter().any(|e| e.starts_with("click ")),
+        "must not click after user moved the mouse: {:?}",
+        mock.recorded_events()
+    );
+}
