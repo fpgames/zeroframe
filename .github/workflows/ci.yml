@@ -27,3 +27,28 @@ jobs:
         env:
           ZEROFRAME_LIVE: "1"
         run: cargo test -p zeroframe-engine --test live_background_windows -- --nocapture --test-threads=1
+
+  installers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, shell: sh }
+          - { os: windows-latest, shell: powershell }
+          - { os: windows-latest, shell: pwsh }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install twice on macOS (the second time is an update)
+        if: runner.os == 'macOS'
+        run: |
+          sh install.sh && sh install.sh
+          "$HOME/.local/bin/zeroframe" --version
+      - name: Install twice on Windows PowerShell
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: .github/test-install.ps1
+      - name: Install twice on PowerShell 7
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: .github/test-install.ps1

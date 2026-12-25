@@ -11,6 +11,11 @@ Core goals:
    - Zero-key personal subscription CLI bridges (`claude-cli`, `codex-cli`, `gemini-cli`) + local Ollama/LM Studio.
    - 21+ domestic & overseas API providers (`doubao`, `qwen`, `zhipu`, `kimi`, `deepseek`, `siliconflow`, `minimax`, `openai`, `anthropic`, `gemini`, `openrouter`, `xai`, `groq`, `cerebras`, `custom`).
 
+## A Tool for Any Agent and for the Command Line
+- Nobody has to know ZeroFrame's code or edit a settings file to use it: `install.sh` / `install.ps1`, then `zeroframe setup` (`crates/zeroframe-cli/src/setup.rs`), which adds only its own entry, keeps a copy of the file and leaves alone what it cannot parse.
+- The MCP tools and the commands can do the same things. Commands print JSON only on standard output, and exit with 0 only if it worked.
+- How to use it is written once, in `skills/zeroframe/SKILL.md` (also printed by `zeroframe guide`); the short form every agent gets on connecting is `INSTRUCTIONS` in `zeroframe-mcp`. Keep both true when a tool, command or action changes. Nothing in them is about one app.
+
 ## Architecture & Performance Invariants
 - **macOS Capture (`crates/zeroframe-platform/src/macos/sck_bridge.m`)**: keep `SCStream` persistent with `minimumFrameInterval = CMTimeMake(1, 120)` and `queueDepth = 8`. Warm frame grab + 256×160 Luma grid + ImageIO JPEG should stay `< 5 ms` p50.
 - **macOS Input (`crates/zeroframe-platform/src/macos/input.rs`)**: always set `CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0)` around `CGWarpMouseCursorPosition` (eliminates macOS's default 250 ms post-warp suppression delay), default `250 µs` typing interval, critically damped spring ease, and keep AX inspection strictly opt-in off the hot path.

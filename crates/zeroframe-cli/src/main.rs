@@ -1,9 +1,12 @@
+mod setup;
+
 use std::fs;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use zeroframe_core::{
@@ -14,7 +17,7 @@ use zeroframe_dsl::{StreamingActionParser, parse_script};
 use zeroframe_engine::{
     AgentRunner, ExecutionContext, ReplayCase, ReviewInput, ReviewMode, RunOptions, SuiteRunOptions, SuiteRunner,
     TestSuiteSpec, rebuild_review, review as review_run,
-    bind_target, ensure_target_focused, execute_batch,
+    BatchOutcome, bind_target, ensure_target_focused, execute_batch, executor::wait_for_screen_stable,
 };
 use zeroframe_mcp::{McpState, serve_http, serve_stdio};
 use zeroframe_platform::{DesktopPlatform, mock::MockPlatform, native_platform};
@@ -30,7 +33,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "zeroframe",
     version,
-    about = "Ultra-fast Rust desktop & black-box game testing engine (MCP server + multi-provider CLI)"
+    about = "See, operate and test one desktop or game window, for any AI agent (MCP) and from the command line",
+    after_help = "Start here:\n  zeroframe setup     add ZeroFrame to the AI agents on this computer\n  zeroframe guide     how to use it, for agents and people\n  zeroframe doctor    check permissions, windows and models"
 )]
 struct Cli {
     /// Optional path to config.toml (defaults to ./zeroframe.toml or ~/.config/zeroframe/config.toml)
@@ -101,6 +105,19 @@ impl WindowArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Add ZeroFrame to the AI agents on this computer (Claude Code, Codex, Cursor, VS Code, ...)
+    Setup {
+        /// Only these agents, e.g. `claude-code codex` (default: every one that is installed)
+        agents: Vec<String>,
+        /// Show which agents are known and installed, and change nothing
+        #[arg(long)]
+        list: bool,
+        /// Take ZeroFrame out again
+        #[arg(long, conflicts_with = "list")]
+        remove: bool,
+    },
+    /// Print how to use ZeroFrame, written for AI agents (also as a skill in skills/zeroframe)
+    Guide,
     /// Generate a starter ~/.config/zeroframe/config.toml with auto-detected zero-key providers
     Init {
         #[arg(long)]
@@ -112,10 +129,11 @@ enum Command {
     Providers,
     /// List visible desktop and game windows
     Windows,
-    /// Capture one frame and print capture latency + dirty rect
+    /// Take a screenshot of a window (default: the whole main display) and print what it is as JSON
     Observe {
         #[command(flatten)]
         window: WindowArgs,
+        /// Save the screenshot to this .jpg file
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long, default_value_t = 1280)]
@@ -123,11 +141,17 @@ enum Command {
         #[arg(long, default_value_t = 75)]
         quality: u8,
     },
-    /// Execute one or more DSL action lines immediately
+    /// Click, type, press keys in a window and print what came of it as JSON. Fails (exit code 1) when
+    /// an action could not be carried out
     Act {
+        /// Action lines, e.g. "click 500 620"; several separated by line breaks; `-` reads them from
+        /// standard input. `zeroframe guide` lists them
         actions: String,
         #[command(flatten)]
         window: WindowArgs,
+        /// Wait for the window to settle and save a screenshot of the result to this .jpg file
+        #[arg(long)]
+        out: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = CoordArg::Norm1000)]
         coord: CoordArg,
         #[arg(long)]
@@ -299,6 +323,16 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    // These need neither the screen nor a configuration.
+    match &cli.cmd {
+        Command::Setup { agents, list, remove } => return run_setup(agents, *list, *remove),
+        Command::Guide => {
+            print!("{}", guide());
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let mut cfg = ZeroFrameConfig::load(cli.config.as_deref());
     let mode_flag = match (cli.background, cli.foreground) {
         (true, _) => Some(ExecutionMode::Background),
@@ -315,6 +349,7 @@ async fn main() -> Result<()> {
     };
 
     match cli.cmd {
+        Command::Setup { .. } | Command::Guide => unreachable!("done above"),
         Command::Init { force } => {
             let path = cli
                 .config
@@ -433,9 +468,8 @@ async fn main() -> Result<()> {
             let t0 = Instant::now();
             let frame = platform.capture(&target, max_width, quality).await?;
             let ms = t0.elapsed().as_millis();
-            if let Some(path) = out {
-                fs::write(&path, &frame.jpeg)?;
-                println!("Saved screenshot to {}", path.display());
+            if let Some(path) = &out {
+                fs::write(path, &frame.jpeg).with_context(|| format!("cannot write {}", path.display()))?;
             }
             println!(
                 "{}",
@@ -445,6 +479,7 @@ async fn main() -> Result<()> {
                     "width": frame.width,
                     "height": frame.height,
                     "jpeg_bytes": frame.jpeg.len(),
+                    "screenshot": out.as_ref().map(|p| p.display().to_string()),
                     "dirty_rect": frame.dirty_rect,
                     "window": frame.window
                 }))?
@@ -453,9 +488,17 @@ async fn main() -> Result<()> {
         Command::Act {
             actions,
             window,
+            out,
             coord,
             dry_run,
         } => {
+            let actions = if actions == "-" {
+                let mut lines = String::new();
+                std::io::stdin().read_to_string(&mut lines).context("cannot read the actions from standard input")?;
+                lines
+            } else {
+                actions
+            };
             let parsed = parse_script(&actions)
                 .map_err(|(line, err)| anyhow::anyhow!("DSL error at line {line}: {err}"))?;
             let target = window.target();
@@ -483,7 +526,16 @@ async fn main() -> Result<()> {
             let mut credit = WaitBudget::zero();
             let stop = AtomicBool::new(false);
             let res = execute_batch(&platform, &ctx, &parsed, &mut credit, &stop, 1, None).await;
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            let mut result = serde_json::to_value(&res)?;
+            if let Some(path) = &out {
+                let after = wait_for_screen_stable(&platform, &ctx, Duration::from_millis(3000), &stop)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("no screenshot of the result: {e}"))?;
+                fs::write(path, &after.jpeg).with_context(|| format!("cannot write {}", path.display()))?;
+                result["screenshot"] = serde_json::json!(path.display().to_string());
+            }
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            done_or_error(&res)?;
         }
         Command::Exec {
             script,
@@ -585,6 +637,7 @@ async fn main() -> Result<()> {
                 let _ = rec.save_junit_xml(&report);
             }
             println!("{}", serde_json::to_string_pretty(&res)?);
+            done_or_error(&res)?;
         }
         Command::Suite {
             file,
@@ -714,6 +767,9 @@ async fn main() -> Result<()> {
             let stop = Arc::new(AtomicBool::new(false));
             let report = runner.run(opts, stop).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                anyhow::bail!("{}", report.summary);
+            }
         }
         Command::Review {
             run_dir,
@@ -964,6 +1020,75 @@ fn click_guard_choice(on: bool, off: bool) -> Option<bool> {
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,
     }
+}
+
+/// An action that was not carried out is an error to whoever called, not only a line in the output.
+fn done_or_error(res: &BatchOutcome) -> Result<()> {
+    if let Some(reason) = &res.failed_reason {
+        anyhow::bail!("FAIL: {reason}");
+    }
+    if let Some(failed) = res.outcomes.iter().find(|o| !o.ok) {
+        anyhow::bail!("`{}` failed: {}", failed.dsl, failed.error.as_deref().unwrap_or("no reason given"));
+    }
+    Ok(())
+}
+
+/// The guide for agents, without the heading a skill file has.
+fn guide() -> &'static str {
+    let skill = include_str!("../../../skills/zeroframe/SKILL.md");
+    skill.splitn(3, "---").nth(2).unwrap_or(skill).trim_start()
+}
+
+fn run_setup(only: &[String], list: bool, remove: bool) -> Result<()> {
+    use setup::Outcome;
+    let exe = std::env::current_exe().context("cannot tell where zeroframe is")?.display().to_string();
+    let agents = setup::agents(&setup::Places::of_user()?);
+    if let Some(unknown) = only.iter().find(|id| agents.iter().all(|a| a.id != id.as_str())) {
+        let known: Vec<&str> = agents.iter().map(|a| a.id).collect();
+        anyhow::bail!("unknown agent `{unknown}` (known: {})", known.join(", "));
+    }
+    let by_hand = || println!("\nAny other agent that supports MCP takes this entry:\n{:#}\nAgents that can only run commands: have them read `zeroframe guide`.", setup::snippet(&exe));
+    if list {
+        for a in &agents {
+            println!("{:<16} {:<16} {}", a.id, a.name, if a.is_installed() { "installed" } else { "not found" });
+        }
+        by_hand();
+        return Ok(());
+    }
+    let (mut handled, mut failed) = (0, 0);
+    for a in &agents {
+        if only.is_empty() && !a.is_installed() || !only.is_empty() && !only.iter().any(|id| id == a.id) {
+            continue;
+        }
+        handled += 1;
+        match (if remove { a.remove() } else { a.add(&exe) }, remove) {
+            (Ok(Outcome::Done), false) => println!("{}: added", a.name),
+            (Ok(Outcome::Done), true) => println!("{}: removed", a.name),
+            (Ok(Outcome::AlreadyDone), false) => println!("{}: was already there", a.name),
+            (Ok(Outcome::AlreadyDone), true) => println!("{}: was not there", a.name),
+            (Ok(Outcome::ByHand(what)), _) => {
+                failed += 1;
+                println!("{}: to be done by hand. {what}", a.name);
+            }
+            (Err(e), _) => {
+                failed += 1;
+                println!("{}: did not work. {e:#}", a.name);
+            }
+        }
+    }
+    if handled == 0 {
+        println!("No agent that setup knows was found on this computer.");
+    }
+    if !remove {
+        if handled > failed {
+            println!("\nRestart those agents, then ask one, for example: \"Use zeroframe to list my windows and show me one.\"");
+        }
+        by_hand();
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} of {handled} agents need your hand, see above");
+    }
+    Ok(())
 }
 
 fn parse_review_mode(s: &str) -> Result<ReviewMode> {

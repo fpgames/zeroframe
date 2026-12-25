@@ -49,7 +49,7 @@ jobs:
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$STAGE/"
           cp README.md README.en.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
-          cp -R examples connectors docs "$STAGE/"
+          cp -R examples connectors docs skills "$STAGE/"
           tar -czf "${{ matrix.asset_name }}.tar.gz" "$STAGE"
           shasum -a 256 "${{ matrix.asset_name }}.tar.gz" > "${{ matrix.asset_name }}.sha256"
       - name: Package Windows zip
@@ -60,7 +60,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/"
           Copy-Item README.md, README.en.md, LICENSE-MIT, LICENSE-APACHE "$stage/"
-          Copy-Item -Recurse examples, connectors, docs "$stage/"
+          Copy-Item -Recurse examples, connectors, docs, skills "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "${{ matrix.asset_name }}.zip" -Force
           $hash = (Get-FileHash "${{ matrix.asset_name }}.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  ${{ matrix.asset_name }}.zip" | Out-File -Encoding ascii "${{ matrix.asset_name }}.sha256"

@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/fpgames/zeroframe?color=22c55e)](https://github.com/fpgames/zeroframe/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-informational.svg)](#5-模型速查边界说明与高频排查)
-[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#32-接入各种-ai-agentmcp-模式免-api-key)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP-22c55e.svg)](#32-接入-ai-助手一行命令免-api-key)
 
 **简体中文** · **[English](README.en.md)** · **[实测对比（vs Computer Use / Skydive）](docs/comparison.md)** · [架构文档](docs/architecture.md) · [贡献指南](CONTRIBUTING.md)
 
@@ -50,65 +50,48 @@
 
 ## 3. 如何使用 & 接入各种 Agent
 
-### 3.1 30 秒安装
+### 3.1 安装（一行命令）
 
-**方式一：直接下载预编译单二进制（推荐，无需 Rust）**
+**Windows**（PowerShell）：
+```powershell
+irm https://raw.githubusercontent.com/fpgames/zeroframe/main/install.ps1 | iex
+```
 
-前往 [GitHub Releases](https://github.com/fpgames/zeroframe/releases/latest) 下载解压即可用：
-- **Windows x64**：`zeroframe-windows-x64.zip` → `zeroframe.exe`
-- **macOS arm64**：`zeroframe-macos-arm64.tar.gz` → `zeroframe`
+**macOS**（Apple 芯片）：
+```bash
+curl -fsSL https://raw.githubusercontent.com/fpgames/zeroframe/main/install.sh | sh
+```
 
-**方式二：从源码编译（Rust 1.88+）**
+再跑一次同样的命令就是升级。脚本会核对下载文件的校验值，对不上就不安装。也可以到 [GitHub Releases](https://github.com/fpgames/zeroframe/releases/latest) 手动下载，或从源码编译（Rust 1.88+）：`cargo build --release -p zeroframe-cli`。
+
+### 3.2 接入 AI 助手（一行命令，免 API Key）
 
 ```bash
-git clone https://github.com/fpgames/zeroframe.git && cd zeroframe
-cargo build --release -p zeroframe-cli
-# 产物：./target/release/zeroframe（Windows 为 .\target\release\zeroframe.exe）
+zeroframe setup
 ```
 
-**安装后先跑一次体检（确认权限和窗口可见）：**
+它会找到这台电脑上装了的助手，把 ZeroFrame 加进去：**Claude Code、Codex、Cursor、VS Code、Windsurf、Claude Desktop、Gemini CLI、Qwen Code、OpenCode**。重启助手后，直接说「用 zeroframe 列出窗口，截一张给我看」就行。
 
-```bash
-zeroframe doctor    # 检查屏幕录制/辅助功能权限、显示器与已就绪模型
-zeroframe windows   # 列出可绑定的窗口（window_id / pid / 程序名 / 标题，含已最小化的窗口）
-zeroframe bench     # 实测本机抓屏与脏区比对耗时
-```
-
----
-
-### 3.2 接入各种 AI Agent（MCP 模式，免 API Key）
-
-`zeroframe mcp` 通过标准 MCP 暴露 12 个工具。宿主 Agent 直接用它自己的大模型看图发指令，**不需要给 ZeroFrame 配任何 API Key**。
-
-#### Claude Code
-```bash
-claude mcp add zeroframe -- /你的绝对路径/zeroframe mcp
-```
-
-#### Codex CLI
-```bash
-codex mcp add zeroframe -- /你的绝对路径/zeroframe mcp
-```
-或在 `~/.codex/config.toml` 中添加：
-```toml
-[mcp_servers.zeroframe]
-command = "/你的绝对路径/zeroframe"
-args = ["mcp"]
-```
-
-#### Cursor / Windsurf / Cline / OpenClaw / 通用 MCP Client
-在客户端的 MCP 配置文件中添加（参考 [examples/mcp-clients.json](examples/mcp-clients.json)）：
+- 只加某几个：`zeroframe setup codex cursor`；先看看会动哪些：`zeroframe setup --list`；撤掉：`zeroframe setup --remove`。
+- 只加自己这一条，别的设置不动；改之前会在旁边留一份原文件（`*.before-zeroframe`）；看不懂的文件不改，只告诉你该加什么。
+- 其他支持 MCP 的助手，把这段填进它的配置：
 ```json
-{
-  "mcpServers": {
-    "zeroframe": {
-      "command": "/你的绝对路径/zeroframe",
-      "args": ["mcp"]
-    }
-  }
-}
+{ "mcpServers": { "zeroframe": { "command": "zeroframe 的完整路径", "args": ["mcp"] } } }
 ```
-> **Windows 路径示例**：`"command": "C:\\tools\\zeroframe\\zeroframe.exe"`。
+
+**助手不支持 MCP，只能跑命令？** 一样能用：让它先运行 `zeroframe guide` 看用法，或把 [skills/zeroframe](skills/zeroframe/SKILL.md) 放进它的 Skill 目录。
+
+### 3.3 不用 AI 助手，直接敲命令
+
+```bash
+zeroframe windows                                                   # 列出窗口，拿 window_id
+zeroframe observe --window-id 15349 --out shot.jpg                  # 截图
+zeroframe act --window-id 15349 --out after.jpg "click 500 620"     # 点一下，再截图看结果
+zeroframe suite cases.md --window "My App" --model codex-cli:default --trace-dir runs   # 跑写好的用例
+zeroframe doctor                                                    # 不好用时先查权限和窗口
+```
+
+标准输出只有 JSON，方便脚本读取。做成了退出码是 0；动作没执行成、用例没通过（包括"未能证实"）都不是 0，原因写在标准错误里。`act -` 可以从标准输入读多行动作。
 
 #### 远程 / 容器 / HTTP Agent（Streamable HTTP + Bearer 鉴权）
 ```bash
@@ -119,7 +102,7 @@ zeroframe mcp --http 127.0.0.1:8766
 
 ---
 
-### 3.3 接入后在 Agent 里怎么调用？
+### 3.4 接入后在 Agent 里怎么调用？
 
 #### 给用户：直接用自然语言下指令
 
@@ -197,7 +180,7 @@ desktop_suite({
 
 ---
 
-### 3.4 直接用 CLI 跑黑盒测试（不依赖外部 Agent）
+### 3.5 跑测试用例和自主试玩
 
 #### A. 跑自然语言 Markdown / 纯文本黑盒用例（推荐）
 
