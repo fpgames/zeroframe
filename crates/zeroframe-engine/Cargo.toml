@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 zeroframe-core.workspace = true
 zeroframe-dsl.workspace = true
@@ -23,7 +24,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies.windows]
 version = "0.62"

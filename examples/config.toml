@@ -8,6 +8,11 @@
 
 model = "auto"
 
+# Independent reviewer that checks keyframes and decides pass / fail / not_confirmed.
+# When omitted, duplex video-stream runs automatically use `model` above for static review.
+# review_model = "codex-cli:default"
+review_mode = "describe"  # describe (default) | close_look | standard
+
 # auto       = (default) background first, degrades to brief foreground bursts only if ignored
 # background = strict background only; never touches your mouse, keyboard focus or active app
 # foreground = foreground HID bursts from step 1 (still restores focus between turns)
@@ -16,6 +21,17 @@ cursor_speed = "fast"     # fast | balanced | deliberate
 max_image_width = 1280
 jpeg_quality = 75
 typing_interval_us = 250  # 0.25 ms per char
+
+# Full-duplex continuous video-stream execution (auto-used by `run`, `suite`, and MCP `desktop_run_task`):
+# Automatically reuses `[providers.<id>].api_key` or the provider's env var (`GEMINI_API_KEY`, etc.),
+# and gracefully falls back to `model` above if unavailable.
+[duplex]
+enabled = "auto"          # "auto" (default) | true | false
+# provider = "gemini-live"  # gemini-live | qwen-realtime | doubao-realtime | openai-realtime | custom-realtime
+# model = "models/gemini-robotics-er-2-streaming-preview"
+# ws_url = "wss://..."      # optional custom WebSocket gateway URL
+stream_fps = 3.0          # dirty-frame push rate (0.5..=10.0)
+barge_in = true           # cancel stale queued follow-up actions on mid-reply scene jumps
 
 # --- Examples: uncomment only the provider you want to configure ---
 

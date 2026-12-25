@@ -13,7 +13,10 @@ use futures_util::Stream;
 use thiserror::Error;
 
 pub use catalog::{AuthMode, ProviderSpec, WireKind, find_spec, list_specs};
-pub use config::{ZeroFrameConfig, ProviderOverride, ResolvedProvider, detect_available_providers};
+pub use config::{
+    DuplexConfig, DuplexMode, ProviderOverride, ResolvedProvider, ZeroFrameConfig,
+    detect_available_providers,
+};
 
 #[derive(Debug, Error)]
 pub enum ProviderError {

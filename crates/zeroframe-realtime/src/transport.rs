@@ -58,21 +58,21 @@ impl WebSocketTransport {
     pub async fn connect(url: &str, headers: &[(String, String)]) -> Result<Self> {
         let mut req = url
             .into_client_request()
-            .map_err(|e| RealtimeError::Transport(format!("invalid ws request `{url}`: {e}")))?;
+            .map_err(|e| RealtimeError::Connect(format!("invalid ws request `{url}`: {e}")))?;
 
         for (name, val) in headers {
             let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
-                RealtimeError::Transport(format!("invalid header name `{name}`: {e}"))
+                RealtimeError::Connect(format!("invalid header name `{name}`: {e}"))
             })?;
             let hval = HeaderValue::from_str(val).map_err(|e| {
-                RealtimeError::Transport(format!("invalid header value for `{name}`: {e}"))
+                RealtimeError::Connect(format!("invalid header value for `{name}`: {e}"))
             })?;
             req.headers_mut().insert(hname, hval);
         }
 
         let (ws, _resp) = connect_async(req)
             .await
-            .map_err(|e| RealtimeError::Transport(format!("websocket connect failed: {e}")))?;
+            .map_err(|e| RealtimeError::Connect(format!("websocket connect failed: {e}")))?;
         Ok(Self { ws })
     }
 

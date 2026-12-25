@@ -153,8 +153,8 @@ desktop_suite({
 | `desktop_wait_change` | `mode` (`change` \| `stable`), `timeout_ms` | Block on 256×160 luma diff until loading finishes or animations settle, returning the fresh frame |
 | `desktop_checkpoint` | `label` | Save a labeled QA screenshot into `trace_dir` |
 | `desktop_inspect` | `x`, `y` (optional) | On-demand macOS AX / Windows UIA tree query (for standard desktop apps only) |
-| `desktop_suite` | `suite_path` or `text_cases`, `window_title`, `model` | Run `.md`/`.txt`/`.yaml` QA suite and emit HTML visual timeline + JUnit XML + TokenUsage |
-| `desktop_run_task` | `task`, `window_title`, `model`, `max_steps` | Launch an autonomous visual test loop in the background; returns `task_id` |
+| `desktop_suite` | `suite_path` or `text_cases`, `window_title`, `model`, `review_model`, `review_mode`, `duplex` | Run `.md`/`.txt`/`.yaml` QA suite (auto-using `[duplex]` video streaming for AI cases when configured) and emit HTML visual timeline + JUnit XML + TokenUsage |
+| `desktop_run_task` | `task`, `window_title`, `model`, `review_model`, `review_mode`, `duplex`, `max_steps` | Delegate an autonomous multi-step/game test to ZeroFrame's local loop (auto-using `[duplex]` video streaming + ClickGuard + independent review); returns `task_id` |
 | `desktop_task_status` | `task_id`, `wait_seconds` | Poll or wait for an autonomous task's status, anomalies, and `TestReport` |
 | `desktop_status` | `{}` | Inspect OS permissions, active binding, and ready models (no capture) |
 | `desktop_stop` | `{}` | Emergency kill-switch to halt active batches or autonomous tasks |
@@ -239,16 +239,16 @@ Once the reviewer finds the app at fault the run ends there, so the tester canno
 
 **Let another model judge** (`review_model: codex-cli:default` in YAML and text cases, `复核模型` in Chinese text cases, `--review-model` on the command line, `review_model` in the config file, or `ZEROFRAME_REVIEW_MODEL`): by default the model that plays also reviews its run. With this set, the fast model still plays and the other one decides from the screenshots whether the run passed. A signed-in Codex subscription is a good judge: a run starts one Codex, keeps it open and closes it at the end. Codex thinks a little longer when it judges (medium) than when it plays (low); `ZEROFRAME_CODEX_EFFORT` sets both.
 
-**Review modes** (`review: close_look` in YAML, `review: close_look` / `复核: 细看` in text cases, `--review close_look` on the command line):
-- `standard` (default): one review.
-- `describe` (the default with a review model of its own): the reviewer first writes what each screenshot shows, then judges. Many screenshots are spread over several larger images so that small text can be read, which uses more image tokens.
+**Review modes** (`review: close_look` in YAML, `review: close_look` / `复核: 细看` in text cases, `--review close_look` on the command line, `review_mode` in `config.toml`, or `ZEROFRAME_REVIEW_MODE`):
+- `describe` (default): the reviewer first writes what each screenshot shows, then judges. Many screenshots are spread over several larger images so that small text can be read, with no extra round-trips.
 - `close_look`: as `describe`, then each check is judged again on the screenshots its judgement cited and those right before and after them, shown larger, without being told the first verdict. Each thing the check asks for is answered on its own, and one that is not shown keeps the check from passing. Outcomes and the last step are also shown the run's last screenshot. A pass counts only when both judgements pass, and a failure becomes unsure when the second one finds the check met. What the first judgement was unsure about stays unsure and is not looked at again. At most one more model call per check.
+- `standard`: single-pass review without writing per-screenshot descriptions first.
 
 Each review's full prompts and replies are saved next to the trace as `stepNNN_verify.txt`, and every picture the reviewer was shown as `stepNNN_verify.jpg`, `_2`, `_3`.
 
 A model request that fails for a passing reason (dropped connection, rate limit, 5xx) is sent again after 1 s and after 3 s, so one dropped connection no longer ends a case; a refused key or a bad request is not retried.
 
-**Review a saved run again, offline**: `zeroframe review <run-dir> --model gemini:gemini-2.5-flash --review close_look [--suite FILE --case NAME] [--repeat 3] [--out DIR]` rebuilds the review from `trace.jsonl` and the saved screenshots (screens, steps, inputs sent), so a run can be judged again with another model or mode without the game; `--prompt-only` prints what was rebuilt without calling a model.
+**Review a saved run again, offline**: `zeroframe review <run-dir> --model gemini:gemini-3.8-flash --review close_look [--suite FILE --case NAME] [--repeat 3] [--out DIR]` rebuilds the review from `trace.jsonl` and the saved screenshots (screens, steps, inputs sent), so a run can be judged again with another model or mode without the game; `--prompt-only` prints what was rebuilt without calling a model.
 
 Outputs in `runs/qa/suite-*/`: **`suite-report.html`** (single-file keyframe timeline + Token KPIs), **`suite-report.json`**, and **`junit.xml`**.
 
@@ -261,13 +261,18 @@ zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/c
 
 > **Choosing the window**: `--window "MyGame"` matches title or app name and stops with a candidate list if several windows match. With multiple clients open, look up the `window_id` with `zeroframe windows` and pass `--window-id 15349` (or `--pid`).
 
-#### C. Single-Goal Autonomous Run & Realtime Channels
+#### C. Single-Goal Autonomous Run & Unified `[duplex]` Video Streaming
+
+`zeroframe run`, `zeroframe suite`, and MCP `desktop_run_task` / `desktop_suite` share the same `[duplex]` configuration in `config.toml`: when a native realtime key (Gemini, Qwen, Doubao, OpenAI) or custom `[duplex].ws_url` is configured, `enabled = "auto"` automatically runs over the **full-duplex video stream (3 FPS dirty-frame pump + barge-in cancellation + ClickGuard)** and verifies keyframes with an independent static vision reviewer (`review_model` or `model`), falling back seamlessly to classic streaming SSE / zero-key CLI bridges otherwise.
 
 ```bash
-# Autonomous run using a zero-API-key subscription CLI (codex-cli:default | claude-cli:sonnet)
-zeroframe run "Complete tutorial and verify audio settings toggle" --window "MyGame" --model codex-cli:default
+# Unified entry: automatically uses [duplex] video streaming or falls back to model / subscription CLI
+zeroframe run "Complete tutorial and verify audio settings toggle" --window "MyGame"
 
-# Native low-latency realtime WebSocket (openai-realtime | gemini-live | doubao-realtime | qwen-realtime)
+# Per-run override: force duplex video streaming (--duplex) or classic streaming (--no-duplex)
+zeroframe run "Pick a hero and enter combat" --window "MyGame" --duplex --review close_look
+
+# Direct low-level realtime command (shares config.toml keys, ClickGuard, and independent reviewer)
 zeroframe realtime "Finish tutorial combat and return to lobby" --provider gemini-live --window "MyGame"
 ```
 

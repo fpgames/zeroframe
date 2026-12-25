@@ -75,10 +75,11 @@ pub enum ReviewMode {
 }
 
 impl ReviewMode {
-    /// The mode when none was asked for. Whoever sets another model to judge wants it right more
-    /// than quick, so it describes what it sees first.
-    pub fn default_for(separate_reviewer: bool) -> Self {
-        if separate_reviewer { Self::Describe } else { Self::Standard }
+    /// The mode when none was explicitly requested. Describing each screenshot before judging
+    /// keeps verdicts honest across both single-model and separate-reviewer runs with zero extra
+    /// round-trips.
+    pub fn default_for(_separate_reviewer: bool) -> Self {
+        Self::Describe
     }
 
     pub fn name(self) -> &'static str {

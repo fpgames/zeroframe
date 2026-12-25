@@ -23,13 +23,14 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::parse_script;
 use zeroframe_engine::{
-    AgentRunner, ExecutionContext, ReviewMode, RunOptions, ScreenWatch, SuiteRunOptions, SuiteRunner,
+    ExecutionContext, ReviewMode, RunOptions, ScreenWatch, SuiteRunOptions, SuiteRunner,
     TestSuiteSpec, capture_user_focus, ensure_target_focused, execute_batch,
     executor::{wait_for_screen_change, wait_for_screen_stable},
     restore_user_focus,
 };
 use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
-use zeroframe_providers::{ZeroFrameConfig, build_provider, detect_available_providers};
+use zeroframe_providers::{ZeroFrameConfig, detect_available_providers};
+use zeroframe_realtime::{DuplexAiExecutor, run_with_config};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
@@ -41,13 +42,13 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// What every agent is told when it connects.
 const INSTRUCTIONS: &str = "ZeroFrame sees and operates one desktop or game window at a time, and tests it like a user would. \
 By default (`auto`) it always starts in the background: the window may be covered, and the user keeps the mouse, the keyboard and the window in front. Only if the bound window demonstrably ignores background input does it automatically degrade to a brief foreground burst (restoring the user's focus and cursor right after each burst, and yielding immediately if the user moves the mouse).\n\
-1. desktop_windows lists the windows; bind one with desktop_set_mode {window_id}. Titles can repeat, window_id never does.\n\
-2. desktop_observe shows it.\n\
-3. desktop_act runs action lines, one per line (click 500 620, type \"text\", press enter, scroll down at 500 500, hold w+shift 1500, wait_stable 3000), with observe_after: true to see the result. \
-Positions are thousandths of the window's width and height.\n\
+Choose the fast path for the task:\n\
+- For 1-2 static clicks or a quick look (zero extra model cost): call desktop_windows -> desktop_set_mode {window_id} -> desktop_observe -> desktop_act {actions, observe_after: true}. \
+Batch certain lines together (click 500 620, type \"text\", press enter, scroll down at 500 500, hold w+shift 1500, wait_change 5000, wait_stable 3000) so the engine waits on frame diffs instead of extra round-trips. Positions are thousandths of the window's width and height.\n\
+- For multi-step flows, real-time games, or written test cases: delegate once to desktop_run_task or desktop_suite instead of stepping frame-by-frame in the main chat. ZeroFrame runs the closed loop locally (automatically using configured `[duplex]` full-duplex video streaming with ClickGuard when available, falling back to `model` otherwise) and verifies keyframes with an independent reviewer (`describe` / `close_look`).\n\
 Judge by the new screenshot, not by \"sent\". Send together only what is certain on the screen you see; look again after anything that opens a menu, a page or a loading screen. \
 Use `background` mode if you never want foreground fallback; switching directly to `foreground` mode borrows the user's mouse and keyboard from step 1, so ask first. Do not minimize the window.\n\
-For written test cases use desktop_suite: every expectation is checked against screenshots, and a case ends as passed, failed (the app is at fault) or not confirmed (a person has to look). Report the three separately.";
+Every test case ends as passed, failed (the app is at fault) or not confirmed (a person has to look). Report the three separately.";
 
 #[derive(Clone)]
 pub struct McpState {
@@ -208,14 +209,17 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_run_task",
-            "description": "Delegate an autonomous black-box game test or desktop task to ZeroFrame's streaming visual loop (uses configured provider or zero-key subscription CLI).",
+            "description": "Delegate an autonomous black-box game test or multi-step desktop task to ZeroFrame's local closed loop. Automatically uses configured `[duplex]` full-duplex video streaming with ClickGuard and independent review when ready, falling back seamlessly to `model` or a zero-key subscription CLI.",
             "inputSchema": {
                 "type": "object",
                 "required": ["task"],
                 "properties": {
                     "task": { "type": "string" },
-                    "model": { "type": "string", "description": "Optional provider:model override (e.g. claude-cli:sonnet, qwen:qwen3-vl-plus, doubao:doubao-seed-2-2-turbo, ollama:qwen3-vl:8b)." },
-                    "review_model": { "type": "string", "description": "Optional other provider:model that decides whether the run passed (e.g. codex-cli:default)." },
+                    "model": { "type": "string", "description": "Optional provider:model override (e.g. gemini:gemini-3.8-flash, codex-cli:default, claude-cli:sonnet, qwen:qwen3.8-flash, ollama:qwen3-vl:8b)." },
+                    "review_model": { "type": "string", "description": "Optional independent provider:model that decides whether the run passed (e.g. codex-cli:default)." },
+                    "review_mode": { "type": "string", "enum": ["describe", "close_look", "standard"], "description": "Optional review depth override (defaults to config review_mode or `describe`)." },
+                    "duplex": { "type": "boolean", "description": "Optional override for full-duplex video streaming: true forces duplex, false disables it, omitted follows config `[duplex].enabled` (default `auto`)." },
+                    "click_guard": { "type": "boolean", "default": true, "description": "Hold back a click when its target changed since the screenshot it was planned on." },
                     "window_id": { "type": "integer" },
                     "window_title": { "type": "string" },
                     "max_steps": { "type": "integer", "default": 20 },
@@ -237,7 +241,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_suite",
-            "description": "Run a multi-case YAML (.yaml), Markdown (.md), or plain-text (.txt / inline `text_cases`) black-box QA test suite on a game/app window and generate standalone HTML visual timeline, JUnit XML, and TokenUsage metrics.",
+            "description": "Run a multi-case YAML (.yaml), Markdown (.md), or plain-text (.txt / inline `text_cases`) black-box QA test suite on a game/app window (auto-using `[duplex]` video streaming for AI cases when configured) and generate standalone HTML visual timeline, JUnit XML, and TokenUsage metrics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -247,6 +251,8 @@ pub fn tool_definitions() -> Value {
                     "window_title": { "type": "string", "description": "Target window title, for cases that do not name one." },
                     "model": { "type": "string", "description": "Optional vision provider:model override for natural-language AI cases." },
                     "review_model": { "type": "string", "description": "Optional other provider:model that decides whether AI cases passed (e.g. codex-cli:default)." },
+                    "review_mode": { "type": "string", "enum": ["describe", "close_look", "standard"], "description": "Optional review depth override for every AI case." },
+                    "duplex": { "type": "boolean", "description": "Optional override for full-duplex video streaming on AI cases (omitted follows config `[duplex].enabled`)." },
                     "trace_dir": { "type": "string", "description": "Optional output directory for trace, suite-report.html, and junit.xml." },
                     "dry_run": { "type": "boolean", "default": false },
                     "fail_fast": { "type": "boolean", "default": false }
@@ -676,19 +682,49 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .and_then(Value::as_str)
                 .ok_or("missing `task`")?
                 .to_string();
-            let model_override = args.get("model").and_then(Value::as_str);
-            let resolved = state
+            let model_override = args.get("model").and_then(Value::as_str).map(str::to_string);
+            let review_model = args
+                .get("review_model")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let duplex_override = args.get("duplex").and_then(Value::as_bool);
+            let click_guard = args
+                .get("click_guard")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let review_mode = match state
                 .config
-                .resolve_provider(model_override)
-                .map_err(|e| e.to_string())?;
-            let provider = build_provider(resolved).map_err(|e| e.to_string())?;
-            let review_model = args.get("review_model").and_then(Value::as_str);
-            let reviewer = state.config.resolve_reviewer(review_model).map_err(|e| e.to_string())?;
-            let review_mode = ReviewMode::default_for(reviewer.is_some());
-            let mut runner = AgentRunner::new(state.platform.clone(), provider);
-            if let Some(resolved) = reviewer {
-                runner = runner.with_reviewer(build_provider(resolved).map_err(|e| e.to_string())?);
+                .resolve_review_mode_str(args.get("review_mode").and_then(Value::as_str))
+            {
+                Some(raw) => ReviewMode::parse(&raw).ok_or_else(|| {
+                    format!("unknown review_mode `{raw}` (expected standard | describe | close_look)")
+                })?,
+                None => ReviewMode::default_for(true),
+            };
+            // Validate credentials/config eagerly before returning `running` so misconfigured
+            // requests fail immediately with a clear error.
+            let duplex_plan = zeroframe_realtime::resolve_duplex(
+                &state.config,
+                model_override.as_deref(),
+                duplex_override,
+            )
+            .map_err(|e| e.to_string())?;
+            if duplex_plan.is_none() {
+                state
+                    .config
+                    .resolve_provider(model_override.as_deref())
+                    .map_err(|e| e.to_string())?;
             }
+            let _ = state
+                .config
+                .resolve_reviewer(review_model.as_deref())
+                .map_err(|e| e.to_string())?;
+            let channel = if duplex_plan.is_some() {
+                "duplex"
+            } else {
+                "standard"
+            };
+
             let target = target_from_args(state, &args).await?;
             let max_steps = args
                 .get("max_steps")
@@ -725,17 +761,30 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 jpeg_quality: state.config.jpeg_quality,
                 max_steps,
                 trace_dir,
+                click_guard,
                 ..Default::default()
             };
+            let platform_clone = state.platform.clone();
+            let cfg_clone = state.config.clone();
             let st_clone = state.inner.clone();
             let stop_clone = state.stop_flag.clone();
             let tid_clone = task_id.clone();
             tokio::spawn(async move {
-                let res = runner.run(opts, stop_clone).await;
+                let res = run_with_config(
+                    platform_clone,
+                    &cfg_clone,
+                    opts,
+                    model_override.as_deref(),
+                    review_model.as_deref(),
+                    duplex_override,
+                    stop_clone,
+                )
+                .await;
                 let mut guard = st_clone.lock().await;
                 if let Some(rec) = guard.tasks.get_mut(&tid_clone) {
                     match res {
-                        Ok(rep) => {
+                        Ok(dispatched) => {
+                            let rep = dispatched.report;
                             rec.status = match (rep.passed, rep.inconclusive) {
                                 (true, _) => "done",
                                 (_, true) => "not_confirmed",
@@ -753,7 +802,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             });
 
             Ok(text_result(
-                json!({ "task_id": task_id, "status": "running" }).to_string(),
+                json!({ "task_id": task_id, "status": "running", "channel": channel }).to_string(),
             ))
         }
         "desktop_task_status" => {
@@ -839,6 +888,13 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             } else {
                 (session_mode != state.config.mode).then_some(session_mode)
             };
+            let review_override = match args.get("review_mode").and_then(Value::as_str) {
+                Some(raw) => Some(ReviewMode::parse(raw).ok_or_else(|| {
+                    format!("unknown review_mode `{raw}` (expected standard | describe | close_look)")
+                })?),
+                None => None,
+            };
+            let duplex_override = args.get("duplex").and_then(Value::as_bool);
             state.stop_flag.store(false, Ordering::Relaxed);
             let runner = SuiteRunner::new(state.platform.clone());
             let report = runner
@@ -857,8 +913,9 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                         provider_override: None,
                         reviewer_override: None,
                         review_model_override: args.get("review_model").and_then(Value::as_str).map(str::to_string),
-                        review_override: None,
+                        review_override,
                         click_guard_override: None,
+                        ai_executor: Some(Arc::new(DuplexAiExecutor::new(duplex_override))),
                     },
                     state.stop_flag.clone(),
                 )

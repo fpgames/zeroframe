@@ -16,7 +16,7 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::{StreamingActionParser, parse_script};
 use zeroframe_engine::{
-    AgentRunner, ExecutionContext, ReplayCase, ReviewInput, ReviewMode, RunOptions, SuiteRunOptions, SuiteRunner,
+    ExecutionContext, ReplayCase, ReviewInput, ReviewMode, RunOptions, SuiteRunOptions, SuiteRunner,
     TestSuiteSpec, rebuild_review, review as review_run,
     BatchOutcome, bind_target, capture_user_focus, ensure_target_focused, execute_batch,
     execute_batch_with_focus, executor::wait_for_screen_stable, keep_focus_enabled,
@@ -25,10 +25,13 @@ use zeroframe_engine::{
 use zeroframe_mcp::{McpState, serve_http, serve_stdio};
 use zeroframe_platform::{DesktopPlatform, mock::MockPlatform, native_platform};
 use zeroframe_providers::{
-    AuthMode, ZeroFrameConfig, build_provider, config::starter_config_toml, detect_available_providers,
+    AuthMode, DuplexMode, ZeroFrameConfig, build_provider, config::starter_config_toml,
+    detect_available_providers,
 };
 use zeroframe_realtime::{
-    RealtimeAgentRunner, RealtimeRunOptions, find_realtime_spec, list_realtime_specs,
+    DuplexAiExecutor, RealtimeAgentRunner, RealtimeRunOptions, find_realtime_spec,
+    list_realtime_specs, resolve_duplex, resolve_duplex_api_key, resolve_duplex_reviewer,
+    run_with_config,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -218,6 +221,12 @@ enum Command {
         /// Only record the click checks, whatever the suite file says
         #[arg(long)]
         no_click_guard: bool,
+        /// Force full-duplex video-stream execution for AI cases (overrides `[duplex].enabled`)
+        #[arg(long, conflicts_with = "no_duplex")]
+        duplex: bool,
+        /// Disable full-duplex video-stream execution for AI cases (always use classic SSE / CLI)
+        #[arg(long)]
+        no_duplex: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -230,7 +239,7 @@ enum Command {
         #[arg(long)]
         y: Option<f64>,
     },
-    /// Run an autonomous vision-driven black-box game test or desktop task
+    /// Run an autonomous vision-driven black-box game test or desktop task (auto-uses `[duplex]` video streaming when configured)
     Run {
         task: String,
         #[command(flatten)]
@@ -246,7 +255,7 @@ enum Command {
         #[arg(long)]
         trace_dir: Option<PathBuf>,
         /// How the reviewer checks the result: standard | describe | close_look
-        /// (default: describe with --review-model, else standard)
+        /// (default: config `review_mode` or `describe`)
         #[arg(long)]
         review: Option<String>,
         /// Hold back a click when its target changed since the screenshot it was planned on
@@ -256,6 +265,12 @@ enum Command {
         /// Never hold a click back, only record the click checks
         #[arg(long)]
         no_click_guard: bool,
+        /// Force full-duplex video-stream execution (overrides `[duplex].enabled`)
+        #[arg(long, conflicts_with = "no_duplex")]
+        duplex: bool,
+        /// Disable full-duplex video-stream execution (always use classic streaming SSE / CLI)
+        #[arg(long)]
+        no_duplex: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -291,11 +306,17 @@ enum Command {
     /// Run a native low-latency realtime multimodal session (OpenAI Realtime, Gemini Live, Doubao Seed-Realtime, Qwen-Omni-Realtime)
     Realtime {
         task: String,
-        /// Realtime provider ID (openai-realtime | gemini-live | doubao-realtime | qwen-realtime | custom-realtime)
-        #[arg(long, default_value = "openai-realtime")]
-        provider: String,
+        /// Realtime provider ID or alias (gemini-live | qwen-realtime | doubao-realtime | openai-realtime | custom-realtime; defaults to `[duplex].provider` or auto-detected key)
+        #[arg(long)]
+        provider: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Another model that decides whether the run passed (defaults to config `review_model` or standard `model`)
+        #[arg(long)]
+        review_model: Option<String>,
+        /// How the reviewer checks the result: standard | describe | close_look
+        #[arg(long)]
+        review: Option<String>,
         /// Optional WebSocket endpoint URL override (e.g. ws://127.0.0.1:8765/v1/realtime)
         #[arg(long)]
         url: Option<String>,
@@ -303,15 +324,21 @@ enum Command {
         window: WindowArgs,
         #[arg(long, default_value_t = 20)]
         max_turns: u32,
-        /// Continuous background frame streaming rate in Hz (0.5..=10.0) in full-duplex mode
-        #[arg(long, default_value_t = 2.0)]
-        stream_fps: f32,
+        /// Continuous background frame streaming rate in Hz (0.5..=10.0; defaults to `[duplex].stream_fps` = 3.0)
+        #[arg(long)]
+        stream_fps: Option<f32>,
         /// Disable full-duplex background frame pumping (revert to strict turn-by-turn frames)
         #[arg(long)]
         no_full_duplex: bool,
         /// Disable mid-reply barge-in cancellation when a major scene change happens
         #[arg(long)]
         no_barge_in: bool,
+        /// Hold back a click when its target changed since the screenshot it was planned on (default)
+        #[arg(long, conflicts_with = "no_click_guard")]
+        click_guard: bool,
+        /// Never hold a click back, only record the click checks
+        #[arg(long)]
+        no_click_guard: bool,
         #[arg(long)]
         trace_dir: Option<PathBuf>,
         #[arg(long)]
@@ -510,6 +537,26 @@ async fn async_main() -> Result<()> {
                     ExecutionMode::Guide => "guide (no input is sent)",
                 }
             );
+            let duplex_line = match resolve_duplex(&cfg, None, None) {
+                Ok(Some(plan)) => format!(
+                    "READY ({}:{}, {:.1} FPS, barge_in={}, mode={:?})",
+                    plan.spec_id, plan.model, plan.stream_fps, plan.barge_in, cfg.duplex.enabled
+                ),
+                Ok(None) if cfg.duplex.enabled == DuplexMode::Off => {
+                    "DISABLED ([duplex].enabled = false)".into()
+                }
+                Ok(None) => "STANDBY (auto-fallback to classic streaming / CLI; configure `[duplex]` or export GEMINI_API_KEY / DASHSCOPE_API_KEY / ARK_API_KEY / OPENAI_API_KEY to accelerate)".into(),
+                Err(e) => format!("MISCONFIGURED ({e})"),
+            };
+            println!("Duplex Video Stream : {duplex_line}");
+            let rev_mode = cfg
+                .resolve_review_mode_str(None)
+                .unwrap_or_else(|| "describe (default)".into());
+            let rev_model = cfg
+                .review_model
+                .as_deref()
+                .unwrap_or("auto (static model for duplex runs, same model otherwise)");
+            println!("Review Policy       : mode={rev_mode}, model={rev_model}");
             println!("Displays            : {}", displays.len());
             println!("Visible Windows     : {}", windows.len());
             for note in &caps.notes {
@@ -788,10 +835,13 @@ async fn async_main() -> Result<()> {
             review,
             click_guard,
             no_click_guard,
+            duplex,
+            no_duplex,
             dry_run,
         } => {
             let review_override = review.as_deref().map(parse_review_mode).transpose()?;
             let click_guard_override = click_guard_choice(click_guard, no_click_guard);
+            let duplex_override = duplex_choice(duplex, no_duplex);
             let (spec, base_dir) = if let Some(inline) = text {
                 (
                     TestSuiteSpec::from_text_cases(&inline, "Inline Text QA Suite")?,
@@ -830,6 +880,7 @@ async fn async_main() -> Result<()> {
                 review_model_override: review_model,
                 review_override,
                 click_guard_override,
+                ai_executor: Some(Arc::new(DuplexAiExecutor::new(duplex_override))),
             };
             let stop = Arc::new(AtomicBool::new(false));
             let report = runner.run(&spec, &base_dir, opts, stop).await?;
@@ -866,21 +917,39 @@ async fn async_main() -> Result<()> {
             review,
             click_guard,
             no_click_guard,
+            duplex,
+            no_duplex,
             dry_run,
         } => {
-            let review_mode = review.as_deref().map(parse_review_mode).transpose()?;
-            let resolved = cfg.resolve_provider(model.as_deref())?;
-            eprintln!(
-                "[ZeroFrame] provider={} ({:?}) model={} coord={:?}",
-                resolved.id, resolved.auth_mode, resolved.model, resolved.coord_space
-            );
-            let provider = build_provider(resolved)?;
-            let reviewer = cfg.resolve_reviewer(review_model.as_deref())?;
-            let review_mode = review_mode.unwrap_or(ReviewMode::default_for(reviewer.is_some()));
-            let mut runner = AgentRunner::new(platform, provider);
-            if let Some(resolved) = reviewer {
-                eprintln!("[ZeroFrame] reviewer={} model={}", resolved.id, resolved.model);
-                runner = runner.with_reviewer(build_provider(resolved)?);
+            let review_mode = match cfg.resolve_review_mode_str(review.as_deref()) {
+                Some(raw) => parse_review_mode(&raw)?,
+                None => ReviewMode::default_for(true),
+            };
+            let duplex_override = duplex_choice(duplex, no_duplex);
+            if let Ok(Some(plan)) = resolve_duplex(&cfg, model.as_deref(), duplex_override) {
+                let rev = resolve_duplex_reviewer(&cfg, model.as_deref(), review_model.as_deref())
+                    .ok()
+                    .flatten()
+                    .map(|r| format!("{}:{}", r.id, r.model))
+                    .unwrap_or_else(|| "in-session".into());
+                eprintln!(
+                    "[ZeroFrame] channel=duplex provider={} model={} fps={:.1} barge_in={} reviewer={} review_mode={}",
+                    plan.spec_id,
+                    plan.model,
+                    plan.stream_fps,
+                    plan.barge_in,
+                    rev,
+                    review_mode.name(),
+                );
+            } else if let Ok(resolved) = cfg.resolve_provider(model.as_deref()) {
+                eprintln!(
+                    "[ZeroFrame] channel=standard provider={} ({:?}) model={} coord={:?} review_mode={}",
+                    resolved.id,
+                    resolved.auth_mode,
+                    resolved.model,
+                    resolved.coord_space,
+                    review_mode.name(),
+                );
             }
             let opts = RunOptions {
                 task,
@@ -895,16 +964,25 @@ async fn async_main() -> Result<()> {
                 max_image_width: cfg.max_image_width,
                 jpeg_quality: cfg.jpeg_quality,
                 max_steps,
-                trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
+                trace_dir: trace_dir.or_else(|| cfg.trace_dir.clone().map(PathBuf::from)),
                 review_mode,
                 click_guard: click_guard_choice(click_guard, no_click_guard).unwrap_or(true),
                 ..Default::default()
             };
             let stop = Arc::new(AtomicBool::new(false));
-            let report = runner.run(opts, stop).await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if !report.passed {
-                anyhow::bail!("{}", report.summary);
+            let dispatched = Box::pin(run_with_config(
+                platform,
+                &cfg,
+                opts,
+                model.as_deref(),
+                review_model.as_deref(),
+                duplex_override,
+                stop,
+            ))
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&dispatched.report)?);
+            if !dispatched.report.passed {
+                anyhow::bail!("{}", dispatched.report.summary);
             }
         }
         Command::Review {
@@ -1022,35 +1100,70 @@ async fn async_main() -> Result<()> {
             task,
             provider,
             model,
+            review_model,
+            review,
             url,
             window,
             max_turns,
             stream_fps,
             no_full_duplex,
             no_barge_in,
+            click_guard,
+            no_click_guard,
             trace_dir,
             dry_run,
         } => {
-            let spec = find_realtime_spec(&provider).ok_or_else(|| {
+            let resolved_provider_name = provider
+                .or_else(|| cfg.duplex.provider.clone().filter(|s| !s.trim().is_empty()))
+                .or_else(|| {
+                    resolve_duplex(&cfg, None, Some(true))
+                        .ok()
+                        .flatten()
+                        .map(|p| p.spec_id)
+                })
+                .unwrap_or_else(|| "openai-realtime".into());
+            let spec = find_realtime_spec(&resolved_provider_name).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "unknown realtime provider `{provider}` (expected openai-realtime | gemini-live | doubao-realtime | qwen-realtime | custom-realtime)"
+                    "unknown realtime provider `{resolved_provider_name}` (expected openai-realtime | gemini-live | doubao-realtime | qwen-realtime | custom-realtime)"
                 )
             })?;
+            let effective_model = model
+                .or_else(|| cfg.duplex.model.clone().filter(|s| !s.trim().is_empty()));
+            let effective_url = url
+                .or_else(|| cfg.duplex.ws_url.clone().filter(|s| !s.trim().is_empty()));
+            let effective_fps = stream_fps.unwrap_or(cfg.duplex.stream_fps).clamp(0.5, 10.0);
+            let effective_barge_in = !no_barge_in && cfg.duplex.barge_in;
+            let review_mode = match cfg.resolve_review_mode_str(review.as_deref()) {
+                Some(raw) => parse_review_mode(&raw)?,
+                None => ReviewMode::default_for(true),
+            };
+            let api_key = resolve_duplex_api_key(&cfg, spec);
+            let reviewer_resolved =
+                resolve_duplex_reviewer(&cfg, None, review_model.as_deref())?;
             eprintln!(
-                "[ZeroFrame Realtime] provider={} model={} url={} full_duplex={} fps={:.1}",
+                "[ZeroFrame Realtime] provider={} model={} url={} full_duplex={} fps={:.1} reviewer={} review_mode={}",
                 spec.id,
-                model.as_deref().unwrap_or(spec.default_model),
-                url.as_deref().unwrap_or(spec.default_ws_url),
+                effective_model.as_deref().unwrap_or(spec.default_model),
+                effective_url.as_deref().unwrap_or(spec.default_ws_url),
                 !no_full_duplex,
-                stream_fps.clamp(0.5, 10.0),
+                effective_fps,
+                reviewer_resolved
+                    .as_ref()
+                    .map(|r| format!("{}:{}", r.id, r.model))
+                    .unwrap_or_else(|| "in-session".into()),
+                review_mode.name(),
             );
-            let runner = RealtimeAgentRunner::new(platform);
+            let mut runner = RealtimeAgentRunner::new(platform);
+            if let Some(rev) = reviewer_resolved {
+                runner = runner.with_reviewer(build_provider(rev)?);
+            }
             let opts = RealtimeRunOptions {
                 provider: spec.kind,
-                ws_url: url,
-                model,
-                api_key: None,
+                ws_url: effective_url,
+                model: effective_model,
+                api_key,
                 task,
+                review_mode,
                 target: window.target(),
                 mode: if dry_run {
                     ExecutionMode::DryRun
@@ -1063,14 +1176,18 @@ async fn async_main() -> Result<()> {
                 jpeg_quality: cfg.jpeg_quality,
                 max_turns,
                 trace_dir: trace_dir.or_else(|| cfg.trace_dir.map(PathBuf::from)),
+                click_guard: click_guard_choice(click_guard, no_click_guard).unwrap_or(true),
                 full_duplex: !no_full_duplex,
-                stream_fps,
-                barge_in_on_scene_change: !no_barge_in,
+                stream_fps: effective_fps,
+                barge_in_on_scene_change: effective_barge_in,
                 ..Default::default()
             };
             let stop = Arc::new(AtomicBool::new(false));
             let report = Box::pin(runner.run_ws(opts, stop)).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                anyhow::bail!("{}", report.summary);
+            }
         }
         Command::Mcp { http, token } => {
             let state = McpState::new(platform, cfg);
@@ -1160,6 +1277,18 @@ fn click_guard_choice(on: bool, off: bool) -> Option<bool> {
         return Some(on);
     }
     match std::env::var("ZEROFRAME_CLICK_GUARD").ok()?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// What `--duplex` / `--no-duplex` say, else `ZEROFRAME_DUPLEX` (`1` or `0`); `None`: follow config.
+fn duplex_choice(on: bool, off: bool) -> Option<bool> {
+    if on || off {
+        return Some(on);
+    }
+    match std::env::var("ZEROFRAME_DUPLEX").ok()?.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Some(true),
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,

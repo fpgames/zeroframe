@@ -25,8 +25,8 @@ pub use reviewer::{ReviewInput, ReviewOutput, review};
 pub use runner::{AgentRunner, RunOptions};
 pub use screen::ScreenWatch;
 pub use suite::{
-    BeforeEachScript, CaseExpectations, SuiteCaseKind, SuiteCaseSpec, SuiteRunOptions, SuiteRunner,
-    TestSuiteSpec,
+    AiCaseExecutor, BeforeEachScript, CaseExpectations, SuiteCaseKind, SuiteCaseSpec,
+    SuiteRunOptions, SuiteRunner, TestSuiteSpec,
 };
 pub use text_cases::{format_blackbox_case_prompt, parse_text_suite};
 pub use typed::TypedText;

@@ -620,3 +620,396 @@ async fn realtime_auto_mode_degrades_on_ignored_background_and_restores_focus() 
         "must degrade to foreground click on turn 3: {evs:?}"
     );
 }
+
+struct MockReviewer {
+    replies: std::sync::Mutex<std::collections::VecDeque<String>>,
+    prepared: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicU32,
+    saw_thorough: std::sync::atomic::AtomicBool,
+    saw_describe_prompt: std::sync::atomic::AtomicBool,
+}
+
+impl MockReviewer {
+    fn new(replies: Vec<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: std::sync::Mutex::new(replies.into_iter().map(str::to_string).collect()),
+            prepared: std::sync::atomic::AtomicBool::new(false),
+            calls: std::sync::atomic::AtomicU32::new(0),
+            saw_thorough: std::sync::atomic::AtomicBool::new(false),
+            saw_describe_prompt: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl zeroframe_providers::VisionProvider for MockReviewer {
+    fn id(&self) -> &str {
+        "mock-reviewer"
+    }
+    fn model(&self) -> &str {
+        "judge-v1"
+    }
+    fn coord_space(&self) -> zeroframe_core::CoordSpace {
+        zeroframe_core::CoordSpace::Norm1000
+    }
+    fn auth_mode(&self) -> zeroframe_providers::AuthMode {
+        zeroframe_providers::AuthMode::Local
+    }
+    async fn prepare(&self) {
+        self.prepared.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    async fn stream(
+        &self,
+        req: zeroframe_providers::VisionRequest,
+    ) -> zeroframe_providers::Result<zeroframe_providers::TextStream> {
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if req.thorough {
+            self.saw_thorough.store(true, Ordering::Relaxed);
+        }
+        if req.user.contains("describe") || req.system.contains("describe") {
+            self.saw_describe_prompt.store(true, Ordering::Relaxed);
+        }
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| "unsure 1 \"no scripted reply\"\n".into());
+        Ok(Box::pin(futures_util::stream::iter(vec![Ok(reply)])))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_reviewer_grades_realtime_run_without_self_judging() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_turns = Arc::new(AtomicU32::new(0));
+    let ws_turns_srv = ws_turns.clone();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "session.updated" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        while let Some(Ok(msg)) = ws.next().await {
+            if !msg.is_text() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+            if v.get("type").and_then(Value::as_str) != Some("response.create") {
+                continue;
+            }
+            let turn = ws_turns_srv.fetch_add(1, Ordering::Relaxed) + 1;
+            let reply = match turn {
+                1 => "click 500 500\n",
+                2 => "done \"opened shop\"\n",
+                _ => "fail \"shop did not open\"\n",
+            };
+            ws.send(Message::Text(
+                json!({ "type": "response.text.delta", "delta": reply })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({ "type": "response.done" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        }
+    });
+
+    let trace_dir = std::env::temp_dir().join(format!(
+        "zf-rt-rev-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let reviewer = MockReviewer::new(vec![
+        "#1: lobby\n#2: still lobby\nfail 1 #2 \"still showing lobby, shop never opened\"\n",
+        "#1: lobby\n#2: still lobby\nfail 1 #2 \"confirmed still lobby\"\n",
+    ]);
+    let runner = RealtimeAgentRunner::new(Arc::new(MockPlatform::new()))
+        .with_reviewer(reviewer.clone());
+
+    let report = runner
+        .run_ws(
+            RealtimeRunOptions {
+                provider: RealtimeProviderKind::OpenAiRealtime,
+                ws_url: Some(format!("ws://{addr}/v1/realtime")),
+                api_key: Some("test-key".into()),
+                task: "Open the shop".into(),
+                expectations: vec!["The shop screen is shown".into()],
+                review_mode: zeroframe_engine::ReviewMode::Describe,
+                target: CaptureTarget::WindowTitle("DemoGame".into()),
+                max_image_width: 320,
+                max_turns: 4,
+                settle_timeout_ms: 80,
+                full_duplex: true,
+                stream_fps: 4.0,
+                barge_in_on_scene_change: false,
+                trace_dir: Some(trace_dir.clone()),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("realtime with independent reviewer");
+
+    assert!(!report.passed, "independent reviewer rejected false done: {report:#?}");
+    assert!(!report.inconclusive, "confirmed app failure must not be inconclusive");
+    assert!(reviewer.prepared.load(Ordering::Relaxed), "reviewer must warm up");
+    assert!(reviewer.saw_thorough.load(Ordering::Relaxed), "reviewer must receive thorough=true");
+    // Turn 2 (`done`) was rejected and handed back; turn 3 (`fail`) was confirmed on the second review.
+    assert_eq!(reviewer.calls.load(Ordering::Relaxed), 2, "independent reviewer must grade both claims");
+    assert_eq!(ws_turns.load(Ordering::Relaxed), 3, "realtime socket must only run agent turns, never in-session reviews");
+    if let Some(dir) = report.trace_dir.as_deref() {
+        let verify2 = std::path::Path::new(dir).join("step002_verify.txt");
+        let verify3 = std::path::Path::new(dir).join("step003_verify.txt");
+        assert!(verify2.exists(), "expected {} to be written", verify2.display());
+        assert!(verify3.exists(), "expected {} to be written", verify3.display());
+    }
+    let _ = std::fs::remove_dir_all(&trace_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn click_guard_holds_stale_click_in_realtime_runner() {
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let platform = Arc::new(MockPlatform::new());
+    let scene_bumper = platform.clone();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "session.updated" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut turn = 0u32;
+        while let Some(Ok(msg)) = ws.next().await {
+            if !msg.is_text() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+            if v.get("type").and_then(Value::as_str) != Some("response.create") {
+                continue;
+            }
+            turn += 1;
+            if turn == 1 {
+                // Scene mutates drastically AFTER the turn screenshot was taken and BEFORE the
+                // click arrives: ClickGuard must hold back the stale click!
+                scene_bumper.bump_scene(235);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                ws.send(Message::Text(
+                    json!({ "type": "response.text.delta", "delta": "click 500 500\n" })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({ "type": "response.done" }).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            } else if turn == 2 {
+                // Now the model sees the new frame and clicks safely.
+                ws.send(Message::Text(
+                    json!({ "type": "response.text.delta", "delta": "click 500 500\n" })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({ "type": "response.done" }).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            } else if turn == 3 {
+                ws.send(Message::Text(
+                    json!({ "type": "response.text.delta", "delta": "done \"clicked after re-observe\"\n" })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({ "type": "response.done" }).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let reviewer = MockReviewer::new(vec![
+        "#1: old\n#2: new\n#3: clicked\npass 1 #3 \"button clicked on new screen\"\n",
+    ]);
+    let runner = RealtimeAgentRunner::new(platform.clone()).with_reviewer(reviewer);
+    let report = runner
+        .run_ws(
+            RealtimeRunOptions {
+                provider: RealtimeProviderKind::OpenAiRealtime,
+                ws_url: Some(format!("ws://{addr}/v1/realtime")),
+                api_key: Some("test-key".into()),
+                task: "Click the updated button".into(),
+                target: CaptureTarget::WindowTitle("DemoGame".into()),
+                max_image_width: 320,
+                max_turns: 4,
+                settle_timeout_ms: 80,
+                click_guard: true,
+                full_duplex: false,
+                barge_in_on_scene_change: false,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("click_guard realtime run");
+
+    assert!(report.passed, "report: {report:#?}");
+    let click_count = platform
+        .recorded_events()
+        .iter()
+        .filter(|e| e.contains("Click {") || e.starts_with("bg click") || e.starts_with("click "))
+        .count();
+    assert_eq!(
+        click_count, 1,
+        "stale turn-1 click must be held by ClickGuard so only turn-2 click runs: {:?}",
+        platform.recorded_events()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplex_ai_executor_runs_suite_case_over_ws_and_falls_back_on_connect_error() {
+    use zeroframe_engine::{AiCaseExecutor, RunOptions, SuiteRunOptions, SuiteRunner, TestSuiteSpec};
+    use zeroframe_providers::{DuplexConfig, DuplexMode, ZeroFrameConfig};
+    use zeroframe_realtime::DuplexAiExecutor;
+
+    // 1. Live loopback WS server handles an AI suite case end-to-end via DuplexAiExecutor.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "session.updated" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut turn = 0u32;
+        while let Some(Ok(msg)) = ws.next().await {
+            if !msg.is_text() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+            if v.get("type").and_then(Value::as_str) != Some("response.create") {
+                continue;
+            }
+            turn += 1;
+            let reply = match turn {
+                1 => "click 500 500\n",
+                2 => "done \"suite case done\"\n",
+                _ => "pass 1 #2 \"verified in suite\"\n",
+            };
+            ws.send(Message::Text(
+                json!({ "type": "response.text.delta", "delta": reply })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({ "type": "response.done" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        }
+    });
+
+    let yaml = r#"
+name: "duplex-suite"
+window: "DemoGame"
+cases:
+  - name: "start match"
+    kind: ai
+    task: "Start a match"
+    max_steps: 4
+"#;
+    let spec = TestSuiteSpec::from_yaml_str(yaml).unwrap();
+    let cfg = ZeroFrameConfig {
+        // Unconfigured standard model -> reviewer falls back to in-session review cleanly.
+        model: "unconfigured-provider:none".into(),
+        duplex: DuplexConfig {
+            enabled: DuplexMode::Auto,
+            provider: Some("custom-realtime".into()),
+            ws_url: Some(format!("ws://{addr}/v1/realtime")),
+            stream_fps: 4.0,
+            barge_in: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let report = SuiteRunner::new(Arc::new(MockPlatform::new()))
+        .run(
+            &spec,
+            std::path::Path::new("."),
+            SuiteRunOptions {
+                config: cfg,
+                ai_executor: Some(Arc::new(DuplexAiExecutor::new(None))),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("suite via duplex");
+    assert!(report.passed, "duplex suite report: {report:#?}");
+
+    // 2. Unreachable port in `auto` mode returns Ok(None) so SuiteRunner falls back cleanly.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let dead_cfg = ZeroFrameConfig {
+        duplex: DuplexConfig {
+            enabled: DuplexMode::Auto,
+            provider: Some("custom-realtime".into()),
+            ws_url: Some(format!("ws://{dead_addr}/v1/realtime")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let fallback = DuplexAiExecutor::new(None)
+        .run_ai_case(
+            Arc::new(MockPlatform::new()),
+            RunOptions {
+                task: "test".into(),
+                target: CaptureTarget::WindowTitle("DemoGame".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+            &dead_cfg,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("auto mode must return Ok(None) on connect failure");
+    assert!(fallback.is_none(), "expected graceful fallback to AgentRunner");
+}

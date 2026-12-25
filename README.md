@@ -155,8 +155,8 @@ desktop_suite({
 | `desktop_wait_change` | `mode` (`change` \| `stable`), `timeout_ms` | 用 256×160 亮度网格等加载结束或动画稳定，返回最新画面 |
 | `desktop_checkpoint` | `label` | 保存带标签的 QA 关键帧截图到 `trace_dir` |
 | `desktop_inspect` | `x`, `y`（可选） | 按需查询 macOS AX / Windows UIA 控件树（仅测普通桌面 App 时使用） |
-| `desktop_suite` | `suite_path` 或 `text_cases`, `window_title`, `model` | 跑多用例 `.md`/`.txt`/`.yaml` 黑盒套件，生成 HTML 时间线 + JUnit XML + Token 统计 |
-| `desktop_run_task` | `task`, `window_title`, `model`, `max_steps` | 启动后台自主试玩任务，立即返回 `task_id` |
+| `desktop_suite` | `suite_path` 或 `text_cases`, `window_title`, `model`, `review_model`, `review_mode`, `duplex` | 跑多用例 `.md`/`.txt`/`.yaml` 黑盒套件（AI 用例按 `[duplex]` 自动启用双工视频流），生成 HTML 时间线 + JUnit XML + Token 统计 |
+| `desktop_run_task` | `task`, `window_title`, `model`, `review_model`, `review_mode`, `duplex`, `max_steps` | 一次委托完整多步/游戏试玩给本地闭环（自动走 `[duplex]` 双工视频流 + ClickGuard + 独立复核，无双工时无缝兜底），立即返回 `task_id` |
 | `desktop_task_status` | `task_id`, `wait_seconds` | 查询或阻塞等待自主任务结果、异常与报告 |
 | `desktop_status` | `{}` | 查看权限、绑定目标、就绪模型（不抓屏） |
 | `desktop_stop` | `{}` | 紧急停止开关，立即中止当前动作批或后台任务 |
@@ -259,10 +259,10 @@ YAML 里对应 `preconditions:` 和 `check_steps: true`（可写在套件或单�
 
 **换一个模型来判结果**（`复核模型: codex-cli:default` / YAML `review_model` / 命令行 `--review-model` / 配置文件 `review_model` / 环境变量 `ZEROFRAME_REVIEW_MODEL`）：默认由操作游戏的模型自己复核。指定后，操作还用原来的快模型，过没过由另一个模型看截图决定。推荐用已登录的 Codex 订阅来判：一次运行只启动一个 Codex，中途保持打开，跑完自动退出。判结果时 Codex 默认多想一会儿（medium），操作时少想（low）；`ZEROFRAME_CODEX_EFFORT` 可以统一改。
 
-**复核方式**（`复核: 细看` / YAML `review: close_look` / 命令行 `--review close_look`）：
-- `standard`（默认）：一次复核。
-- `describe`（指定了复核模型时默认用这个）：复核员先逐张写出每张截图是什么页面、能读到什么字，再下结论。截图多时分成几张大图给它看，小字也能认；图片用量会相应增加。
+**复核方式**（`复核: 细看` / YAML `review: close_look` / 命令行 `--review close_look` / 配置文件 `review_mode` / 环境变量 `ZEROFRAME_REVIEW_MODE`）：
+- `describe`（默认）：复核员先逐张写出每张截图是什么页面、能读到什么字，再下结论。截图多时分成几张大图给它看，小字也能认；不增加额外轮次。
 - `close_look`：在 `describe` 基础上，把判断引用的截图连同前后各一张单独放大，让模型重新判一次这条要求，并且不告诉它第一次的结论。要求里有几件事就逐件回答，有一件没证明就不算通过。预期结果和最后一步还会带上整轮的最后一张图。两次都通过才算通过；第一次判失败、第二次却认为已满足的，改为"不确定"；第一次就说"不确定"的不再重判。每条最多多一次模型调用。
+- `standard`：精简一次复核（不要求先逐张描述）。
 
 每次复核的完整提示词和回复都存在 trace 目录的 `stepNNN_verify.txt`，给复核看的每张图存为 `stepNNN_verify.jpg`、`_2`、`_3`。
 
@@ -283,14 +283,19 @@ zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/c
 
 > **选窗口**：`--window "MyGame"` 按标题/程序名匹配，重名时会报错并列出候选；多开时用 `zeroframe windows` 查到 `window_id` 后改用 `--window-id 15349`（或 `--pid`）。
 
-#### C. 单句自主试玩 / Realtime 实时多模态通道
+#### C. 单句自主试玩 & `[duplex]` 全双工视频流统一入口
+
+`zeroframe run`、`zeroframe suite` 和 MCP `desktop_run_task` / `desktop_suite` 共享同一套 `[duplex]` 配置：只要配了支持视频流的 Key（Gemini / 豆包 / 通义千问 / OpenAI）或自定义 `[duplex].ws_url`，默认 `enabled = "auto"` 会**自动走全双工视频流（3 FPS 脏区推帧 + Barge-in 刹停 + ClickGuard 防误点）**，并自动用静态视觉 `model` / `review_model` 做独立复核；未配置或网关不支持 WebSocket 时无缝回退到普通流式模型 / 免 Key 订阅 CLI。
 
 ```bash
-# 自主试玩（支持免 Key 个人订阅 CLI，如 codex-cli:default / claude-cli:sonnet）
-zeroframe run "完成新手引导并打开设置页检查音量开关" --window "MyGame" --model codex-cli:default
+# 统一入口：自动按 config.toml 选用全双工视频流或普通/免 Key 订阅模型
+zeroframe run "完成新手引导并打开设置页检查音量开关" --window "MyGame"
 
-# 原生低延迟 Realtime WebSocket 通道（qwen-realtime | doubao-realtime | gemini-live | openai-realtime）
-zeroframe realtime "完成新手战斗并返回主界面" --provider qwen-realtime --window "MyGame"
+# 单次覆盖：强制走全双工视频流（--duplex）或强制走普通流式（--no-duplex）
+zeroframe run "选英雄并进入战斗" --window "MyGame" --duplex --review close_look
+
+# 也可直接调用底层 realtime 子命令（自动复用 config.toml 密钥、ClickGuard 与独立复核）
+zeroframe realtime "完成新手战斗并返回主界面" --provider gemini-live --window "MyGame"
 ```
 
 ---

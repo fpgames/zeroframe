@@ -1,9 +1,14 @@
+pub mod dispatch;
 pub mod protocol;
 pub mod session;
 pub mod transport;
 
 use thiserror::Error;
 
+pub use dispatch::{
+    DispatchedRun, DuplexAiExecutor, ResolvedDuplex, resolve_duplex, resolve_duplex_api_key,
+    resolve_duplex_reviewer, run_with_config, to_realtime_options,
+};
 pub use protocol::{
     RealtimeProviderKind, RealtimeProviderSpec, RealtimeServerEvent, build_ws_endpoint,
     decode_server_message, encode_frame_and_turn, encode_frame_only, encode_response_cancel,
@@ -20,6 +25,8 @@ pub use transport::{
 pub enum RealtimeError {
     #[error("missing API credentials for `{provider}` (set env var `{env_key}`)")]
     MissingCredentials { provider: String, env_key: String },
+    #[error("realtime connection failed before session started: {0}")]
+    Connect(String),
     #[error("realtime transport error: {0}")]
     Transport(String),
     #[error("realtime protocol error: {0}")]

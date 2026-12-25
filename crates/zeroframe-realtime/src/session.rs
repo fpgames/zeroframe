@@ -27,6 +27,7 @@ use zeroframe_core::{
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_engine::claim::{Claim, Next, Refused};
+use zeroframe_engine::click_guard::{ClickCheck, ClickGuard};
 use zeroframe_engine::prompt::{
     build_verify_system_prompt, build_verify_user_prompt, parse_cause, parse_verdicts,
 };
@@ -34,11 +35,13 @@ use zeroframe_engine::review::{ReviewMode, checklist, input_log_line, review_log
 use zeroframe_engine::screen::Reacted;
 use zeroframe_engine::taken::TakenInput;
 use zeroframe_engine::{
-    ActionOutcome, ExecutionContext, ForegroundBurst, KeyframeLog, ScreenWatch, TypedText,
-    bind_target, build_system_prompt, build_user_prompt, execute_action,
+    ActionOutcome, ExecutionContext, ForegroundBurst, KeyframeLog, ReviewInput, ScreenWatch,
+    TypedText, bind_target, build_system_prompt, build_user_prompt, execute_action,
     executor::{background_input_ignored, wait_for_screen_stable},
+    review as review_run,
 };
 use zeroframe_platform::DesktopPlatform;
+use zeroframe_providers::VisionProvider;
 
 use crate::protocol::{
     RealtimeProviderKind, RealtimeServerEvent, build_ws_endpoint, decode_server_message,
@@ -61,6 +64,10 @@ pub struct RealtimeRunOptions {
     pub preconditions: Vec<String>,
     /// Steps the reviewer checks were done as written and in this order.
     pub checked_steps: Vec<String>,
+    /// What the reviewer is told the run was about. `None`: the task.
+    pub review_task: Option<String>,
+    /// How the reviewer looks at the run (`standard` / `describe` / `close_look`).
+    pub review_mode: ReviewMode,
     pub target: CaptureTarget,
     pub mode: ExecutionMode,
     pub coord_space: CoordSpace,
@@ -74,9 +81,11 @@ pub struct RealtimeRunOptions {
     pub freeze_threshold_steps: u32,
     pub game_testing: bool,
     pub trace_dir: Option<PathBuf>,
+    /// Hold back a click whose target changed since the screenshot it was planned on (default: `true`).
+    pub click_guard: bool,
     /// Enable full-duplex continuous frame streaming over split WebSockets (default: true).
     pub full_duplex: bool,
-    /// Background frame pump polling rate in Hz (clamped to `0.5..=10.0`, default: `2.0`).
+    /// Background frame pump polling rate in Hz (clamped to `0.5..=10.0`, default: `3.0`).
     pub stream_fps: f32,
     /// Minimum animation-filtered changed screen share (`0.0..=1.0`) required to push a
     /// background stream frame, avoiding wasted visual tokens on static screens (default: `0.015`).
@@ -101,6 +110,8 @@ impl Default for RealtimeRunOptions {
             expectations: Vec::new(),
             preconditions: Vec::new(),
             checked_steps: Vec::new(),
+            review_task: None,
+            review_mode: ReviewMode::Describe,
             target: CaptureTarget::PrimaryDisplay,
             mode: ExecutionMode::default(),
             coord_space: CoordSpace::Norm1000,
@@ -114,8 +125,9 @@ impl Default for RealtimeRunOptions {
             freeze_threshold_steps: 4,
             game_testing: true,
             trace_dir: None,
+            click_guard: true,
             full_duplex: true,
-            stream_fps: 2.0,
+            stream_fps: 3.0,
             stream_change_threshold: 0.015,
             stream_keepalive_ms: 0,
             barge_in_on_scene_change: true,
@@ -353,11 +365,23 @@ fn spawn_frame_pump(
 
 pub struct RealtimeAgentRunner {
     platform: Arc<dyn DesktopPlatform>,
+    reviewer: Option<Arc<dyn VisionProvider>>,
 }
 
 impl RealtimeAgentRunner {
     pub fn new(platform: Arc<dyn DesktopPlatform>) -> Self {
-        Self { platform }
+        Self {
+            platform,
+            reviewer: None,
+        }
+    }
+
+    /// Use an independent vision provider (with full `ReviewMode`: `standard` / `describe` /
+    /// `close_look`) to inspect the run's keyframes and judge expectations instead of asking the
+    /// realtime video-stream session to grade itself.
+    pub fn with_reviewer(mut self, reviewer: Arc<dyn VisionProvider>) -> Self {
+        self.reviewer = Some(reviewer);
+        self
     }
 
     /// Connect to a live realtime multimodal WebSocket endpoint and run the closed-loop session.
@@ -367,13 +391,7 @@ impl RealtimeAgentRunner {
         opts: RealtimeRunOptions,
         stop: Arc<AtomicBool>,
     ) -> Result<TestReport> {
-        let spec_id = match opts.provider {
-            RealtimeProviderKind::OpenAiRealtime => "openai-realtime",
-            RealtimeProviderKind::GeminiLive => "gemini-live",
-            RealtimeProviderKind::DoubaoRealtime => "doubao-realtime",
-            RealtimeProviderKind::QwenOmniRealtime => "qwen-realtime",
-            RealtimeProviderKind::CustomRealtime => "custom-realtime",
-        };
+        let spec_id = opts.provider.spec_id();
         let spec = find_realtime_spec(spec_id).expect("builtin realtime spec");
         let model = opts
             .model
@@ -464,7 +482,9 @@ impl RealtimeAgentRunner {
         // frame pumps never race ahead of server-side session initialization.
         let system_prompt = build_system_prompt(opts.coord_space, opts.game_testing);
         let setup_msg = encode_session_setup(opts.provider, model, &system_prompt);
-        io.send_text(setup_msg).await?;
+        io.send_text(setup_msg)
+            .await
+            .map_err(|e| RealtimeError::Connect(format!("session setup send failed: {e}")))?;
         let setup_deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let rem = setup_deadline.saturating_duration_since(Instant::now());
@@ -474,23 +494,40 @@ impl RealtimeAgentRunner {
             match tokio::time::timeout(rem, io.recv_text()).await {
                 Ok(Ok(Some(raw))) => match decode_server_message(opts.provider, &raw) {
                     RealtimeServerEvent::SessionReady => break,
-                    RealtimeServerEvent::Error(err) => return Err(RealtimeError::Protocol(err)),
+                    RealtimeServerEvent::Error(err) => {
+                        return Err(RealtimeError::Connect(format!(
+                            "realtime server rejected session setup: {err}"
+                        )));
+                    }
                     _ => {}
                 },
                 Ok(Ok(None)) => {
-                    return Err(RealtimeError::Transport(
+                    return Err(RealtimeError::Connect(
                         "realtime server closed connection during session setup".into(),
                     ));
                 }
-                Ok(Err(e)) => return Err(e),
+                Ok(Err(e)) => {
+                    return Err(RealtimeError::Connect(format!(
+                        "realtime setup failed: {e}"
+                    )));
+                }
                 Err(_) => break,
             }
         }
+
+        // Warm up the independent reviewer in the background while the realtime session runs.
+        let ready = self.reviewer.as_ref().map(|r| {
+            let r = Arc::clone(r);
+            tokio::spawn(async move { r.prepare().await })
+        });
 
         let mut history: Vec<String> = Vec::new();
         let mut checkpoints: Vec<String> = Vec::new();
         let mut anomalies: Vec<String> = Vec::new();
         let mut total_actions = 0u32;
+        let mut total_inputs = 0u32;
+        let mut failed_inputs = 0u32;
+        let mut wait_timeouts = 0u32;
         let mut token_usage = TokenUsage::default();
         let mut bound_pid: Option<u32> = None;
         let mut unchanged_streak = 0u32;
@@ -509,6 +546,7 @@ impl RealtimeAgentRunner {
         let mut taken = TakenInput::default();
         let mut keyframes = KeyframeLog::default();
         let mut typed_text = TypedText::default();
+        let mut clicks = ClickGuard::new(opts.click_guard);
         let mut screen_reactions = 0u32;
         let checks = checklist(
             &opts.task,
@@ -741,6 +779,7 @@ impl RealtimeAgentRunner {
             let turn_epoch = hub.scene_change_epoch();
             hub.in_flight_reply.store(true, Ordering::Release);
             let mut burst = ForegroundBurst::from_env();
+            clicks.observed();
 
             loop {
                 if stop.load(Ordering::Relaxed) {
@@ -892,6 +931,44 @@ impl RealtimeAgentRunner {
                         ignore_rest = true;
                         break;
                     }
+                    // Clicks are checked against the live screen before they are sent, just like
+                    // `AgentRunner`, so stale clicks are held back instead of hitting the wrong target.
+                    let mut planned = None;
+                    let mut moved_ctx = None;
+                    if action.is_input() {
+                        match clicks
+                            .check(&self.platform, &ctx, &frame, &action, step)
+                            .await
+                        {
+                            ClickCheck::NotAClick => {}
+                            ClickCheck::Send(p) => {
+                                if let Some(m) = p.mapping {
+                                    let mut c = ctx.clone();
+                                    c.mapping = m;
+                                    moved_ctx = Some(c);
+                                }
+                                planned = Some(p);
+                            }
+                            ClickCheck::Hold(p) => {
+                                history.push(format!(
+                                    "{} -> NOT SENT: {}. Look at the new screenshot before deciding again.",
+                                    action.to_dsl(),
+                                    p.reason()
+                                ));
+                                clicks.held(p, trace.as_mut());
+                                ignore_rest = true;
+                                if opts.full_duplex && !barge_in_sent {
+                                    barge_in_sent = true;
+                                    barge_drain_deadline =
+                                        Some(Instant::now() + Duration::from_millis(250));
+                                    if let Some(cancel_msg) = encode_response_cancel(opts.provider) {
+                                        let _ = io.send_text(cancel_msg).await;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
                     step_actions += 1;
                     total_actions += 1;
                     typed_text
@@ -913,7 +990,7 @@ impl RealtimeAgentRunner {
                             Ok(()) => {
                                 let out = execute_action(
                                     &self.platform,
-                                    &ctx,
+                                    moved_ctx.as_ref().unwrap_or(&ctx),
                                     &action,
                                     &mut credit,
                                     &stop,
@@ -939,7 +1016,7 @@ impl RealtimeAgentRunner {
                         burst.arm_cursor_watch(&self.platform, active_mode);
                         execute_action(
                             &self.platform,
-                            &ctx,
+                            moved_ctx.as_ref().unwrap_or(&ctx),
                             &action,
                             &mut credit,
                             &stop,
@@ -951,6 +1028,11 @@ impl RealtimeAgentRunner {
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
                     typed_text.after_action(&action, &outcome);
                     if action.is_input() {
+                        clicks.sent(planned, &outcome, trace.as_mut());
+                        total_inputs += 1;
+                        if !outcome.ok {
+                            failed_inputs += 1;
+                        }
                         // Any background frame captured before this input is stale for the next turn.
                         hub.invalidate_pending_frame();
                         taken.sent(&action);
@@ -959,6 +1041,15 @@ impl RealtimeAgentRunner {
                             // What the screen did by itself before this step's first input.
                             keyframes.learned(watch.ambient().as_ref());
                         }
+                    } else if matches!(
+                        action,
+                        Action::WaitChange { .. } | Action::WaitStable { .. }
+                    ) && outcome
+                        .note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("timeout"))
+                    {
+                        wait_timeouts += 1;
                     }
                     history.push(outcome.history_line());
                     input_log.extend(input_log_line(step, &action, &outcome));
@@ -1049,64 +1140,129 @@ impl RealtimeAgentRunner {
                     .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
                     .await
                     .map_err(|e| RealtimeError::Platform(e.to_string()))?;
-                let shots = keyframes.review_image(&fresh, watch.ambient().as_ref());
+                let effective_review_mode = if self.reviewer.is_some() {
+                    opts.review_mode
+                } else {
+                    ReviewMode::Standard
+                };
+                let shots = keyframes.review_image_up_to(
+                    &fresh,
+                    watch.ambient().as_ref(),
+                    effective_review_mode.max_shots(),
+                );
+                let mut shot_path = None;
+                if let Some(rec) = trace.as_ref() {
+                    for (i, page) in shots.pages(effective_review_mode).iter().enumerate() {
+                        let page_no = if i == 0 {
+                            String::new()
+                        } else {
+                            format!("_{}", i + 1)
+                        };
+                        let saved = rec
+                            .save_screenshot(&format!("step{step:03}_verify{page_no}"), &page.0)
+                            .ok();
+                        shot_path = shot_path.or(saved.map(|p| p.display().to_string()));
+                    }
+                }
                 if let Some(ref mut rec) = trace {
-                    let shot = rec
-                        .save_screenshot(&format!("step_{step}_verify"), &shots.jpeg)
-                        .ok()
-                        .map(|p| p.display().to_string());
                     let _ = rec.record(&TraceEvent::Checkpoint {
                         step,
                         label: "verify".into(),
-                        screenshot_path: shot,
+                        screenshot_path: shot_path,
                     });
                 }
-                let mut facts = vec![format!("Actions run: {total_actions}")];
+                let mut facts = vec![format!(
+                    "Inputs sent: {total_inputs} ({failed_inputs} failed)"
+                )];
                 if let Some(r) = last_reacted {
                     facts.push(format!("Screen reacted to the latest inputs: {}", r.words()));
                 }
+                if wait_timeouts > 0 {
+                    facts.push(format!("wait_change/wait_stable timeouts: {wait_timeouts}"));
+                }
+                for a in anomalies.iter().rev().take(3) {
+                    facts.push(format!("Anomaly: {a}"));
+                }
                 let inputs = &review_log(&input_log);
-                // The session's instructions are the agent's; this turn carries the reviewer's own.
-                let prompt = format!(
-                    "{}\n\n{}",
-                    build_verify_system_prompt(),
-                    build_verify_user_prompt(
-                        &opts.task,
-                        &checks,
-                        &shots,
-                        inputs,
-                        &facts,
-                        opts.coord_space,
-                        ReviewMode::Standard,
+                let review_task = opts.review_task.as_deref().unwrap_or(&opts.task);
+
+                let (verified_checks, cause, transcript) = if let Some(ref reviewer) = self.reviewer
+                {
+                    let outcome = review_run(
+                        reviewer.as_ref(),
+                        &ReviewInput {
+                            task: review_task,
+                            checks: &checks,
+                            shots: &shots,
+                            inputs,
+                            facts: &facts,
+                            coords: opts.coord_space,
+                            mode: effective_review_mode,
+                        },
+                        &mut token_usage,
                     )
-                );
-                let reply = self
-                    .realtime_reply(io, opts.provider, &shots.jpeg, &prompt, opts.turn_timeout_ms)
                     .await;
-                token_usage.record_turn(
-                    "",
-                    &prompt,
-                    shots.width,
-                    shots.height,
-                    shots.jpeg.len(),
-                    reply.as_deref().unwrap_or(""),
-                );
-                let cause = reply.as_ref().ok().and_then(|text| parse_cause(text));
-                let checks = match reply {
-                    Ok(text) => parse_verdicts(&text, &checks, &shots),
-                    Err(e) => checks
-                        .iter()
-                        .map(|c| {
-                            ExpectationCheck::unsure(
-                                &c.text,
-                                format!("the reviewer request failed: {e}"),
-                            )
-                            .with_kind(c.kind.name())
-                        })
-                        .collect(),
+                    (outcome.checks, outcome.cause, outcome.transcript)
+                } else {
+                    // No independent reviewer configured: fall back to the active realtime socket.
+                    // The session's instructions are the agent's; this turn carries the reviewer's own.
+                    let prompt = format!(
+                        "{}\n\n{}",
+                        build_verify_system_prompt(),
+                        build_verify_user_prompt(
+                            review_task,
+                            &checks,
+                            &shots,
+                            inputs,
+                            &facts,
+                            opts.coord_space,
+                            ReviewMode::Standard,
+                        )
+                    );
+                    let reply = self
+                        .realtime_reply(
+                            io,
+                            opts.provider,
+                            &shots.jpeg,
+                            &prompt,
+                            opts.turn_timeout_ms,
+                        )
+                        .await;
+                    let reply_text = match &reply {
+                        Ok(t) => t.clone(),
+                        Err(e) => format!("ERROR: {e}"),
+                    };
+                    token_usage.record_turn(
+                        "",
+                        &prompt,
+                        shots.width,
+                        shots.height,
+                        shots.jpeg.len(),
+                        reply.as_deref().unwrap_or(""),
+                    );
+                    let cause = reply.as_ref().ok().and_then(|text| parse_cause(text));
+                    let parsed = match reply {
+                        Ok(text) => parse_verdicts(&text, &checks, &shots),
+                        Err(e) => checks
+                            .iter()
+                            .map(|c| {
+                                ExpectationCheck::unsure(
+                                    &c.text,
+                                    format!("the reviewer request failed: {e}"),
+                                )
+                                .with_kind(c.kind.name())
+                            })
+                            .collect(),
+                    };
+                    let transcript = format!("=== PROMPT ===\n{prompt}\n\n=== REPLY ===\n{reply_text}\n");
+                    (parsed, cause, transcript)
                 };
+
+                if let Some(rec) = trace.as_ref() {
+                    let _ = rec.save_text(&format!("step{step:03}_verify"), &transcript);
+                }
                 if let Some(ref mut rec) = trace {
-                    for c in &checks {
+                    for c in &verified_checks {
                         let cited = if c.frames.is_empty() {
                             String::new()
                         } else {
@@ -1121,8 +1277,20 @@ impl RealtimeAgentRunner {
                         });
                     }
                 }
-                verification = checks;
-                match refused.weigh(&claim, &verification, cause.as_ref(), step == opts.max_turns) {
+                verification = verified_checks;
+                let next = refused.weigh(&claim, &verification, cause.as_ref(), step == opts.max_turns);
+                if let Some(ref mut rec) = trace {
+                    let _ = rec.record(&TraceEvent::Action {
+                        step,
+                        dsl: claim.to_dsl(),
+                        exec_ms: 0,
+                        wait_saved_ms: 0,
+                        ok: true,
+                        error: None,
+                        note: Some(next.told().to_string()),
+                    });
+                }
+                match next {
                     Next::Pass(said) => {
                         passed = true;
                         summary = said;
@@ -1144,6 +1312,13 @@ impl RealtimeAgentRunner {
                         inconclusive = open;
                         if !open {
                             anomalies.push(summary.clone());
+                            if let Some(ref mut rec) = trace {
+                                let _ = rec.record(&TraceEvent::Anomaly {
+                                    step,
+                                    kind: AnomalyKind::AssertionFailed,
+                                    detail: summary.clone(),
+                                });
+                            }
                         }
                         break;
                     }
@@ -1189,6 +1364,14 @@ impl RealtimeAgentRunner {
             // A screen that no longer reacts is the app's, until shown otherwise.
             inconclusive = unchanged_streak < opts.freeze_threshold_steps;
         }
+        if inconclusive
+            && let Some(pid) = bound_pid
+            && !self.platform.is_pid_alive(pid)
+        {
+            inconclusive = false;
+            summary = format!("Target process pid={pid} exited unexpectedly (possible game crash)");
+            anomalies.push(summary.clone());
+        }
 
         let total_ms = started.elapsed().as_millis() as u64;
         let report = TestReport {
@@ -1220,6 +1403,9 @@ impl RealtimeAgentRunner {
             let _ = rec.save_report(&report);
             let _ = rec.save_html_report(&report);
             let _ = rec.save_junit_xml(&report);
+        }
+        if let Some(handle) = ready {
+            let _ = handle.await;
         }
 
         Ok(report)

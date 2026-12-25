@@ -34,7 +34,7 @@ pub struct RealtimeProviderSpec {
 pub const REALTIME_SPECS: &[RealtimeProviderSpec] = &[
     RealtimeProviderSpec {
         id: "openai-realtime",
-        aliases: &["openai-rt", "gpt-realtime"],
+        aliases: &["openai", "openai-rt", "gpt-realtime"],
         kind: RealtimeProviderKind::OpenAiRealtime,
         display_name: "OpenAI Realtime (WebSocket / WebRTC)",
         region: "global",
@@ -45,7 +45,7 @@ pub const REALTIME_SPECS: &[RealtimeProviderSpec] = &[
     },
     RealtimeProviderSpec {
         id: "gemini-live",
-        aliases: &["gemini-realtime", "google-live"],
+        aliases: &["gemini", "gemini-realtime", "google-live"],
         kind: RealtimeProviderKind::GeminiLive,
         display_name: "Google Gemini Live (BidiGenerateContent)",
         region: "global",
@@ -56,7 +56,7 @@ pub const REALTIME_SPECS: &[RealtimeProviderSpec] = &[
     },
     RealtimeProviderSpec {
         id: "doubao-realtime",
-        aliases: &["seed-realtime", "ark-realtime", "volc-realtime"],
+        aliases: &["doubao", "seed-realtime", "ark-realtime", "volc-realtime"],
         kind: RealtimeProviderKind::DoubaoRealtime,
         display_name: "Volcengine Doubao Seed-Realtime (豆包实时多模态)",
         region: "cn",
@@ -67,7 +67,7 @@ pub const REALTIME_SPECS: &[RealtimeProviderSpec] = &[
     },
     RealtimeProviderSpec {
         id: "qwen-realtime",
-        aliases: &["qwen-omni-realtime", "dashscope-realtime", "bailian-realtime"],
+        aliases: &["qwen", "qwen-omni-realtime", "dashscope-realtime", "bailian-realtime"],
         kind: RealtimeProviderKind::QwenOmniRealtime,
         display_name: "Alibaba Bailian Qwen-Omni-Realtime (通义千问实时多模态)",
         region: "cn",
@@ -78,7 +78,7 @@ pub const REALTIME_SPECS: &[RealtimeProviderSpec] = &[
     },
     RealtimeProviderSpec {
         id: "custom-realtime",
-        aliases: &["custom-ws", "ws"],
+        aliases: &["custom", "custom-ws", "ws"],
         kind: RealtimeProviderKind::CustomRealtime,
         display_name: "Custom OpenAI-Realtime-Compatible WebSocket",
         region: "custom",
@@ -88,6 +88,30 @@ pub const REALTIME_SPECS: &[RealtimeProviderSpec] = &[
         env_key: "ZEROFRAME_API_KEY",
     },
 ];
+
+impl RealtimeProviderKind {
+    /// Matching canonical `[providers.<id>]` section name in `config.toml`, used to reuse API
+    /// keys without duplicating credentials under `[duplex]`.
+    pub fn config_provider_id(self) -> &'static str {
+        match self {
+            Self::OpenAiRealtime => "openai",
+            Self::GeminiLive => "gemini",
+            Self::DoubaoRealtime => "doubao",
+            Self::QwenOmniRealtime => "qwen",
+            Self::CustomRealtime => "custom",
+        }
+    }
+
+    pub fn spec_id(self) -> &'static str {
+        match self {
+            Self::OpenAiRealtime => "openai-realtime",
+            Self::GeminiLive => "gemini-live",
+            Self::DoubaoRealtime => "doubao-realtime",
+            Self::QwenOmniRealtime => "qwen-realtime",
+            Self::CustomRealtime => "custom-realtime",
+        }
+    }
+}
 
 pub fn list_realtime_specs() -> &'static [RealtimeProviderSpec] {
     REALTIME_SPECS

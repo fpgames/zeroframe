@@ -339,3 +339,86 @@ async fn auto_mode_probes_background_then_remembers_degraded_window_and_restores
         .count();
     assert_eq!(bg_count_after_second, 1);
 }
+
+#[tokio::test]
+async fn mcp_run_task_exposes_duplex_and_review_mode_and_validates_config() {
+    use zeroframe_providers::{DuplexConfig, DuplexMode};
+
+    let platform = Arc::new(MockPlatform::new());
+    let cfg = ZeroFrameConfig {
+        model: "unconfigured-provider:none".into(),
+        duplex: DuplexConfig {
+            enabled: DuplexMode::Auto,
+            provider: Some("custom-realtime".into()),
+            ws_url: Some("ws://127.0.0.1:9/v1/realtime".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let state = McpState::new(platform, cfg);
+
+    // Schema exposes duplex, review_mode and click_guard.
+    let list = handle_rpc(
+        &state,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}),
+    )
+    .await
+    .unwrap();
+    let run_tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "desktop_run_task")
+        .expect("desktop_run_task tool");
+    let props = run_tool["inputSchema"]["properties"].as_object().unwrap();
+    assert!(props.contains_key("duplex"));
+    assert!(props.contains_key("review_mode"));
+    assert!(props.contains_key("click_guard"));
+
+    // Invalid review_mode fails eagerly.
+    let bad = handle_rpc(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_run_task",
+                "arguments": {
+                    "task": "Open shop",
+                    "window_title": "DemoGame",
+                    "review_mode": "invalid_mode"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad["result"]["isError"], true, "{bad}");
+
+    // With custom-realtime configured, desktop_run_task selects the duplex channel.
+    let started = handle_rpc(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_run_task",
+                "arguments": {
+                    "task": "Open shop",
+                    "window_title": "DemoGame",
+                    "review_mode": "close_look",
+                    "duplex": true
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(started["result"]["isError"], true, "{started}");
+    let body: Value =
+        serde_json::from_str(started["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["status"], "running");
+    assert_eq!(body["channel"], "duplex");
+}

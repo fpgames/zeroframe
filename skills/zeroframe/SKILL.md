@@ -18,6 +18,11 @@ There are two ways to use it, with the same abilities. If you have tools named `
 
 Repeat 4 until done. Titles can repeat; `window_id` never does.
 
+## Choose the fastest path
+
+- **Quick look or 1–2 static clicks (0 extra model cost)**: use `observe` + `act` directly, batching certain lines together with `wait_change` / `wait_stable` so the engine waits on frame diffs locally instead of burning extra conversation round-trips.
+- **Multi-step workflows, real-time games, or written test cases**: delegate once to `zeroframe run` / `zeroframe suite` (tools: `desktop_run_task` / `desktop_suite`) instead of stepping frame-by-frame in the main chat. ZeroFrame runs the closed loop locally — automatically using configured `[duplex]` full-duplex video streaming with `ClickGuard` when available, falling back seamlessly to `model` (API, signed-in subscription CLI, or local Ollama) — and verifies keyframes with an independent reviewer (`describe` by default, or `close_look`). Pass `--duplex` / `--no-duplex` (or `duplex: true/false` in MCP) to override per call.
+
 ## Actions
 
 One per line, several in one call. Positions are thousandths of the window's width and height: `500 500` is its centre.

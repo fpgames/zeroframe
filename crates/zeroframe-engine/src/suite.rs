@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroframe_core::{
@@ -316,6 +317,23 @@ impl TestSuiteSpec {
     }
 }
 
+/// Optional custom executor for AI suite cases (for example full-duplex `RealtimeAgentRunner`
+/// with automatic fallback to `AgentRunner`). Keeps `zeroframe-engine` decoupled from
+/// `zeroframe-realtime` while letting `zeroframe suite` and MCP `desktop_suite` share the
+/// exact same duplex auto-dispatch pipeline.
+#[async_trait]
+pub trait AiCaseExecutor: Send + Sync {
+    async fn run_ai_case(
+        &self,
+        platform: Arc<dyn DesktopPlatform>,
+        run_opts: RunOptions,
+        model_spec: Option<&str>,
+        review_model_spec: Option<&str>,
+        config: &ZeroFrameConfig,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Option<TestReport>>;
+}
+
 pub struct SuiteRunOptions {
     pub window_override: Option<String>,
     pub model_override: Option<String>,
@@ -335,6 +353,9 @@ pub struct SuiteRunOptions {
     pub review_override: Option<ReviewMode>,
     /// Click guard for every AI case, over what the suite says.
     pub click_guard_override: Option<bool>,
+    /// Optional AI case executor (e.g. duplex video-stream dispatcher). When it returns `Ok(None)`,
+    /// `SuiteRunner` runs the case with its built-in `AgentRunner`.
+    pub ai_executor: Option<Arc<dyn AiCaseExecutor>>,
 }
 
 impl Default for SuiteRunOptions {
@@ -353,6 +374,7 @@ impl Default for SuiteRunOptions {
             review_model_override: None,
             review_override: None,
             click_guard_override: None,
+            ai_executor: None,
         }
     }
 }
@@ -1230,36 +1252,30 @@ impl SuiteRunner {
             }
         }
 
-        let provider: Arc<dyn VisionProvider> = if let Some(ref p) = opts.provider_override {
-            Arc::clone(p)
-        } else {
-            let model_spec = case
-                .model
-                .as_deref()
-                .or(opts.model_override.as_deref())
-                .or(spec.model.as_deref());
-            let resolved = opts.config.resolve_provider(model_spec)?;
-            self.provider(resolved)?
-        };
-
+        let model_spec = case
+            .model
+            .as_deref()
+            .or(opts.model_override.as_deref())
+            .or(spec.model.as_deref());
         let review_model = opts.review_model_override.as_deref().or(spec.review_model.as_deref());
-        let reviewer = match &opts.reviewer_override {
-            Some(p) => Some(Arc::clone(p)),
-            // A scripted tester reviews its own runs.
-            None if opts.provider_override.is_some() => None,
-            None => opts.config.resolve_reviewer(review_model)?.map(|r| self.provider(r)).transpose()?,
-        };
-        let default_mode = ReviewMode::default_for(reviewer.is_some());
-        let reviewer = reviewer.unwrap_or_else(|| provider.clone());
-        let runner = AgentRunner::new(Arc::clone(&self.platform), provider).with_reviewer(reviewer);
+        let cfg_review_mode = opts
+            .config
+            .resolve_review_mode_str(None)
+            .and_then(|s| ReviewMode::parse(&s));
         let check_steps = case.check_steps.unwrap_or(spec.check_steps);
+        let default_mode = ReviewMode::default_for(review_model.is_some() || opts.reviewer_override.is_some());
         let run_opts = RunOptions {
             task,
             expectations: case.expected.clone(),
             preconditions: case.preconditions.clone(),
             checked_steps: if check_steps { case.steps.clone() } else { Vec::new() },
             review_task: Some(case.review_context(check_steps)),
-            review_mode: opts.review_override.or(case.review).or(spec.review).unwrap_or(default_mode),
+            review_mode: opts
+                .review_override
+                .or(case.review)
+                .or(spec.review)
+                .or(cfg_review_mode)
+                .unwrap_or(default_mode),
             target: target.clone(),
             mode,
             cursor_speed: spec.cursor_speed.unwrap_or(CursorSpeed::Fast),
@@ -1270,11 +1286,56 @@ impl SuiteRunner {
             freeze_threshold_steps: spec.freeze_threshold_steps,
             game_testing: true,
             trace_dir: output_dir.map(Path::to_path_buf),
-            click_guard: opts.click_guard_override.or(case.click_guard).or(spec.click_guard).unwrap_or(true),
+            click_guard: opts
+                .click_guard_override
+                .or(case.click_guard)
+                .or(spec.click_guard)
+                .unwrap_or(true),
             ..Default::default()
         };
 
-        let mut report = runner.run(run_opts, Arc::clone(stop)).await?;
+        let delegated = if opts.provider_override.is_none()
+            && opts.reviewer_override.is_none()
+            && let Some(ref executor) = opts.ai_executor
+        {
+            executor
+                .run_ai_case(
+                    Arc::clone(&self.platform),
+                    run_opts.clone(),
+                    model_spec,
+                    review_model,
+                    &opts.config,
+                    Arc::clone(stop),
+                )
+                .await?
+        } else {
+            None
+        };
+
+        let mut report = if let Some(rep) = delegated {
+            rep
+        } else {
+            let provider: Arc<dyn VisionProvider> = if let Some(ref p) = opts.provider_override {
+                Arc::clone(p)
+            } else {
+                let resolved = opts.config.resolve_provider(model_spec)?;
+                self.provider(resolved)?
+            };
+
+            let reviewer = match &opts.reviewer_override {
+                Some(p) => Some(Arc::clone(p)),
+                // A scripted tester reviews its own runs.
+                None if opts.provider_override.is_some() => None,
+                None => opts
+                    .config
+                    .resolve_reviewer(review_model)?
+                    .map(|r| self.provider(r))
+                    .transpose()?,
+            };
+            let reviewer = reviewer.unwrap_or_else(|| provider.clone());
+            let runner = AgentRunner::new(Arc::clone(&self.platform), provider).with_reviewer(reviewer);
+            runner.run(run_opts, Arc::clone(stop)).await?
+        };
 
         // Check suite-level declarative expectations on top of AgentRunner outcome.
         // Inputs that visibly changed the screen, not merely inputs sent.
