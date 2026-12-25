@@ -19,7 +19,8 @@ use zeroframe_engine::{
     AgentRunner, ExecutionContext, ReplayCase, ReviewInput, ReviewMode, RunOptions, SuiteRunOptions, SuiteRunner,
     TestSuiteSpec, rebuild_review, review as review_run,
     BatchOutcome, bind_target, capture_user_focus, ensure_target_focused, execute_batch,
-    executor::wait_for_screen_stable, restore_user_focus,
+    execute_batch_with_focus, executor::wait_for_screen_stable, keep_focus_enabled,
+    restore_user_focus,
 };
 use zeroframe_mcp::{McpState, serve_http, serve_stdio};
 use zeroframe_platform::{DesktopPlatform, mock::MockPlatform, native_platform};
@@ -47,11 +48,15 @@ struct Cli {
     #[arg(long, global = true)]
     mock: bool,
 
-    /// Operate the target window without touching the real mouse, keyboard focus or foreground app (default)
+    /// Always start in background mode and degrade to brief foreground bursts only if the window ignores background input (default)
+    #[arg(long, global = true, conflicts_with_all = ["background", "foreground"])]
+    auto: bool,
+
+    /// Strictly operate in background only; never touch the real mouse, keyboard focus or foreground app
     #[arg(long, global = true, conflicts_with = "foreground")]
     background: bool,
 
-    /// Take over the real mouse and keyboard; only for games that ignore background input
+    /// Use foreground HID input bursts from step 1 (still restores focus between turns and yields to human mouse movement)
     #[arg(long, global = true)]
     foreground: bool,
 
@@ -392,9 +397,10 @@ async fn async_main() -> Result<()> {
     };
 
     let mut cfg = ZeroFrameConfig::load(cli.config.as_deref());
-    let mode_flag = match (cli.background, cli.foreground) {
-        (true, _) => Some(ExecutionMode::Background),
-        (_, true) => Some(ExecutionMode::Foreground),
+    let mode_flag = match (cli.auto, cli.background, cli.foreground) {
+        (true, _, _) => Some(ExecutionMode::Auto),
+        (_, true, _) => Some(ExecutionMode::Background),
+        (_, _, true) => Some(ExecutionMode::Foreground),
         _ => None,
     };
     if let Some(mode) = mode_flag {
@@ -497,8 +503,9 @@ async fn async_main() -> Result<()> {
             println!(
                 "Input Mode          : {}",
                 match cfg.mode {
-                    ExecutionMode::Background => "background (your mouse, keyboard and active app are left alone)",
-                    ExecutionMode::Foreground => "foreground (takes over the mouse and keyboard while running)",
+                    ExecutionMode::Auto => "auto (background first — mouse, keyboard and active app untouched; degrades to brief foreground bursts only if a window ignores background input)",
+                    ExecutionMode::Background => "background (strict background only — never touches mouse, keyboard or active app)",
+                    ExecutionMode::Foreground => "foreground (foreground bursts — restores user focus between turns and yields on mouse movement)",
                     ExecutionMode::DryRun => "dry_run (no input is sent)",
                     ExecutionMode::Guide => "guide (no input is sent)",
                 }
@@ -638,7 +645,17 @@ async fn async_main() -> Result<()> {
             };
             let mut credit = WaitBudget::zero();
             let stop = AtomicBool::new(false);
-            let res = execute_batch(&platform, &ctx, &parsed, &mut credit, &stop, 1, None).await;
+            let res = execute_batch_with_focus(
+                &platform,
+                &ctx,
+                &parsed,
+                &mut credit,
+                &stop,
+                1,
+                None,
+                keep_focus || keep_focus_enabled(),
+            )
+            .await;
             let mut result = serde_json::to_value(&res)?;
             if let Some(path) = &out {
                 let after = wait_for_screen_stable(&platform, &ctx, Duration::from_millis(3000), &stop)
@@ -675,6 +692,7 @@ async fn async_main() -> Result<()> {
             let frame = platform
                 .capture(&target, cfg.max_image_width, cfg.jpeg_quality)
                 .await?;
+            let prev_focus = capture_user_focus(&platform, frame.window.as_ref(), mode);
             ensure_target_focused(&platform, frame.window.as_ref(), mode).await;
             let ctx = ExecutionContext {
                 mode,
@@ -718,6 +736,7 @@ async fn async_main() -> Result<()> {
             let res =
                 execute_batch(&platform, &ctx, &parsed, &mut credit, &stop, 1, trace.as_mut())
                     .await;
+            restore_user_focus(&platform, prev_focus, frame.window.as_ref().map(|w| w.pid)).await;
             if let Some(ref mut rec) = trace {
                 let passed =
                     res.failed_reason.is_none() && res.outcomes.iter().all(|o| o.ok) && !res.stopped;

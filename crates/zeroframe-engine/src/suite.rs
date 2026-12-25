@@ -28,8 +28,9 @@ use zeroframe_platform::DesktopPlatform;
 use zeroframe_providers::{ResolvedProvider, VisionProvider, ZeroFrameConfig, build_provider};
 
 use crate::executor::{
-    BACKGROUND_NO_EFFECT_HINT, ExecutionContext, background_input_ignored, bind_target, ensure_target_focused, execute_action,
-    learn_animation,
+    ActionOutcome, BACKGROUND_NO_EFFECT_HINT, ExecutionContext, ForegroundBurst,
+    background_input_ignored, bind_target, capture_user_focus, ensure_target_focused,
+    execute_action, execute_batch, learn_animation, restore_user_focus,
 };
 use crate::review::ReviewMode;
 use crate::runner::{AgentRunner, RunOptions};
@@ -37,7 +38,7 @@ use crate::screen::ScreenWatch;
 use crate::taken::TakenInput;
 
 fn is_live_mode(mode: ExecutionMode) -> bool {
-    matches!(mode, ExecutionMode::Background | ExecutionMode::Foreground)
+    mode.is_live()
 }
 
 fn default_true() -> bool {
@@ -667,7 +668,6 @@ impl SuiteRunner {
             .platform
             .capture(target, spec.max_image_width, spec.jpeg_quality)
             .await?;
-        ensure_target_focused(&self.platform, baseline.window.as_ref(), mode).await;
         let bound_pid = baseline.window.as_ref().map(|w| w.pid);
         let mut last_luma = baseline.luma.clone();
 
@@ -687,8 +687,10 @@ impl SuiteRunner {
             });
         }
 
-        let ctx = ExecutionContext {
-            mode,
+        let mut active_mode = mode.initial_effective();
+        let mut burst = ForegroundBurst::from_env();
+        let mut ctx = ExecutionContext {
+            mode: active_mode,
             coord_space: case
                 .coord
                 .or(spec.coord)
@@ -731,16 +733,46 @@ impl SuiteRunner {
                 }
                 break;
             }
-            let outcome = execute_action(
-                &self.platform,
-                &ctx,
-                action,
-                &mut credit,
-                stop,
-                step,
-                trace.as_mut(),
-            )
-            .await;
+            let outcome = if action.is_input() {
+                match burst.before_input(&self.platform, &ctx.target, active_mode).await {
+                    Ok(()) => {
+                        let out = execute_action(
+                            &self.platform,
+                            &ctx,
+                            action,
+                            &mut credit,
+                            stop,
+                            step,
+                            trace.as_mut(),
+                        )
+                        .await;
+                        burst.after_input(&self.platform);
+                        out
+                    }
+                    Err(reason) => ActionOutcome {
+                        dsl: action.to_dsl(),
+                        ok: false,
+                        exec_ms: 0,
+                        wait_saved_ms: 0,
+                        note: None,
+                        error: Some(reason),
+                        blocked: true,
+                        keyframe: None,
+                    },
+                }
+            } else {
+                burst.arm_cursor_watch(&self.platform, active_mode);
+                execute_action(
+                    &self.platform,
+                    &ctx,
+                    action,
+                    &mut credit,
+                    stop,
+                    step,
+                    trace.as_mut(),
+                )
+                .await
+            };
             if let Action::Checkpoint { label } = action
                 && outcome.ok
             {
@@ -779,16 +811,46 @@ impl SuiteRunner {
                 }
 
                 total_actions += 1;
-                let outcome = execute_action(
-                    &self.platform,
-                    &ctx,
-                    action,
-                    &mut credit,
-                    stop,
-                    step,
-                    trace.as_mut(),
-                )
-                .await;
+                let outcome = if action.is_input() {
+                    match burst.before_input(&self.platform, &ctx.target, active_mode).await {
+                        Ok(()) => {
+                            let out = execute_action(
+                                &self.platform,
+                                &ctx,
+                                action,
+                                &mut credit,
+                                stop,
+                                step,
+                                trace.as_mut(),
+                            )
+                            .await;
+                            burst.after_input(&self.platform);
+                            out
+                        }
+                        Err(reason) => ActionOutcome {
+                            dsl: action.to_dsl(),
+                            ok: false,
+                            exec_ms: 0,
+                            wait_saved_ms: 0,
+                            note: None,
+                            error: Some(reason),
+                            blocked: true,
+                            keyframe: None,
+                        },
+                    }
+                } else {
+                    burst.arm_cursor_watch(&self.platform, active_mode);
+                    execute_action(
+                        &self.platform,
+                        &ctx,
+                        action,
+                        &mut credit,
+                        stop,
+                        step,
+                        trace.as_mut(),
+                    )
+                    .await
+                };
 
                 match action {
                     Action::Checkpoint { label } if outcome.ok => checkpoints.push(label.clone()),
@@ -844,14 +906,113 @@ impl SuiteRunner {
                         ctx.watch.observed(&frame.luma);
                         if meaningful_change {
                             saw_change = true;
-                            taken.sent(&action);
+                            taken.sent(action);
                             taken.looked(true);
                             screen_reactions += 1;
                             unchanged_streak = 0;
                         } else {
                             unchanged_streak += 1;
-                            taken.sent(&action);
+                            taken.sent(action);
                             taken.looked(false);
+
+                            // Auto mode: background input had no visible effect on a deterministic
+                            // DSL step — immediately degrade and retry this action in foreground burst.
+                            if mode.allows_foreground_fallback()
+                                && active_mode == ExecutionMode::Background
+                                && taken.never_taken()
+                            {
+                                active_mode = ExecutionMode::Foreground;
+                                ctx.mode = ExecutionMode::Foreground;
+                                unchanged_streak = 0;
+                                let note = "Background input had no visible effect; automatically degraded to brief foreground burst mode";
+                                tracing::info!("{note}");
+                                if let Some(ref mut rec) = trace {
+                                    let _ = rec.record(&TraceEvent::Action {
+                                        step,
+                                        dsl: "mode foreground_fallback".into(),
+                                        exec_ms: 0,
+                                        wait_saved_ms: 0,
+                                        ok: true,
+                                        error: None,
+                                        note: Some(note.into()),
+                                    });
+                                }
+                                let retry = match burst
+                                    .before_input(&self.platform, &ctx.target, active_mode)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        let out = execute_action(
+                                            &self.platform,
+                                            &ctx,
+                                            action,
+                                            &mut credit,
+                                            stop,
+                                            step,
+                                            trace.as_mut(),
+                                        )
+                                        .await;
+                                        burst.after_input(&self.platform);
+                                        out
+                                    }
+                                    Err(reason) => ActionOutcome {
+                                        dsl: action.to_dsl(),
+                                        ok: false,
+                                        exec_ms: 0,
+                                        wait_saved_ms: 0,
+                                        note: None,
+                                        error: Some(reason),
+                                        blocked: true,
+                                        keyframe: None,
+                                    },
+                                };
+                                if !retry.ok {
+                                    let err = retry
+                                        .error
+                                        .unwrap_or_else(|| format!("action `{}` failed", retry.dsl));
+                                    if retry.blocked
+                                        && let Some(ref mut rec) = trace
+                                    {
+                                        let _ = rec.record(&TraceEvent::Anomaly {
+                                            step,
+                                            kind: AnomalyKind::InputBlocked,
+                                            detail: err.clone(),
+                                        });
+                                    }
+                                    explicit_fail = Some(err.clone());
+                                    anomalies.push(err);
+                                    break;
+                                }
+                                if let Ok(retry_frame) = self
+                                    .platform
+                                    .capture(target, spec.max_image_width, spec.jpeg_quality)
+                                    .await
+                                {
+                                    let retry_delta = last_luma.diff(
+                                        &retry_frame.luma,
+                                        retry_frame.width,
+                                        retry_frame.height,
+                                        6,
+                                        3,
+                                    );
+                                    last_luma = retry_frame.luma.clone();
+                                    ctx.watch.saw(&retry_frame.luma);
+                                    let retry_changed = match ctx.watch.reacted(&retry_frame.luma) {
+                                        Some(reacted) => reacted,
+                                        None => retry_delta.is_some_and(|d| d.changed_cells > 32),
+                                    };
+                                    ctx.watch.observed(&retry_frame.luma);
+                                    if retry_changed {
+                                        saw_change = true;
+                                        taken.sent(action);
+                                        taken.looked(true);
+                                        screen_reactions += 1;
+                                        unchanged_streak = 0;
+                                    } else {
+                                        unchanged_streak = 1;
+                                    }
+                                }
+                            }
                         }
                         if let Some(ref mut rec) = trace {
                             let shot = if delta.is_some() || unchanged_streak == 1 {
@@ -875,7 +1036,7 @@ impl SuiteRunner {
                         if spec.freeze_threshold_steps > 0
                             && unchanged_streak >= spec.freeze_threshold_steps
                         {
-                            if mode == ExecutionMode::Background && taken.never_taken() {
+                            if active_mode == ExecutionMode::Background && taken.never_taken() {
                                 let msg = background_input_ignored(unchanged_streak);
                                 anomalies.push(msg.clone());
                                 if let Some(ref mut rec) = trace {
@@ -892,7 +1053,7 @@ impl SuiteRunner {
                             let mut msg = format!(
                                 "Possible game freeze: {unchanged_streak} consecutive interactive steps produced zero visual change"
                             );
-                            if mode == ExecutionMode::Background {
+                            if active_mode == ExecutionMode::Background {
                                 msg = format!("{msg}. {BACKGROUND_NO_EFFECT_HINT}");
                             }
                             anomalies.push(msg.clone());
@@ -930,6 +1091,8 @@ impl SuiteRunner {
                 }
             }
         }
+
+        burst.finish(&self.platform).await;
 
         let total_ms = started.elapsed().as_millis() as u64;
         let mut passed = explicit_fail.is_none() && ignored.is_none();
@@ -1035,35 +1198,35 @@ impl SuiteRunner {
                 mapping: frame.mapping,
                 watch: ScreenWatch::default(),
             };
+            let prev_focus = capture_user_focus(&self.platform, frame.window.as_ref(), mode);
             ensure_target_focused(&self.platform, frame.window.as_ref(), mode).await;
             let mut credit = WaitBudget::zero();
-            for act in before_actions {
-                let outcome = execute_action(&self.platform, &ctx, act, &mut credit, stop, 0, None).await;
-                if !outcome.ok {
-                    // The case would start from the wrong state; do not run it at all.
-                    let why = format!(
-                        "before_each `{}` failed: {}",
-                        outcome.dsl,
-                        outcome.error.as_deref().unwrap_or("unknown error")
-                    );
-                    return Ok(TestReport {
-                        run_id: slug.to_string(),
-                        task: case.name.clone(),
-                        passed: false,
-                        inconclusive: false,
-                        total_steps: 0,
-                        total_actions: 0,
-                        total_ms: started.elapsed().as_millis() as u64,
-                        checkpoints: Vec::new(),
-                        anomalies: vec![why.clone()],
-                        summary: format!("FAIL: {why}; the case was not started"),
-                        trace_dir: None,
-                        token_usage: TokenUsage::default(),
-                        verification: Vec::new(),
-                        unverified_claims: Vec::new(),
-                        screen_reactions: 0,
-                    });
-                }
+            let batch = execute_batch(&self.platform, &ctx, before_actions, &mut credit, stop, 0, None).await;
+            restore_user_focus(&self.platform, prev_focus, frame.window.as_ref().map(|w| w.pid)).await;
+            if let Some(outcome) = batch.outcomes.iter().find(|o| !o.ok) {
+                // The case would start from the wrong state; do not run it at all.
+                let why = format!(
+                    "before_each `{}` failed: {}",
+                    outcome.dsl,
+                    outcome.error.as_deref().unwrap_or("unknown error")
+                );
+                return Ok(TestReport {
+                    run_id: slug.to_string(),
+                    task: case.name.clone(),
+                    passed: false,
+                    inconclusive: false,
+                    total_steps: 0,
+                    total_actions: 0,
+                    total_ms: started.elapsed().as_millis() as u64,
+                    checkpoints: Vec::new(),
+                    anomalies: vec![why.clone()],
+                    summary: format!("FAIL: {why}; the case was not started"),
+                    trace_dir: None,
+                    token_usage: TokenUsage::default(),
+                    verification: Vec::new(),
+                    unverified_claims: Vec::new(),
+                    screen_reactions: 0,
+                });
             }
         }
 

@@ -52,6 +52,9 @@ struct MockState {
     pointer: Option<Point>,
     /// Every input action fails with `PlatformError::PermissionDenied`, like an elevated Windows game.
     permission_denied: Option<String>,
+    /// Ignore background input (no visual reaction), while still reacting to foreground input
+    /// (simulates RawInput / DirectInput games like Unity retail builds without a connector).
+    ignore_background: bool,
 }
 
 impl MockState {
@@ -129,6 +132,7 @@ impl MockPlatform {
                 button: None,
                 pointer: None,
                 permission_denied: None,
+                ignore_background: false,
             }),
         }
     }
@@ -165,6 +169,12 @@ impl MockPlatform {
 
     pub fn set_frozen(&self, frozen: bool) {
         self.state.lock().unwrap().frozen = frozen;
+    }
+
+    /// Simulate a RawInput / DirectInput game that silently ignores background window messages
+    /// while still reacting normally to foreground HID input.
+    pub fn set_ignore_background(&self, ignore: bool) {
+        self.state.lock().unwrap().ignore_background = ignore;
     }
 
     pub fn bump_scene(&self, luma: u8) {
@@ -328,11 +338,13 @@ impl DesktopPlatform for MockPlatform {
         if let Some(reason) = st.permission_denied.clone() {
             return Err(PlatformError::PermissionDenied(reason));
         }
-        if let BackgroundInput::Click { at, .. } = input {
-            // A share of the window's width and height.
-            st.clicked(Point::new(win.bounds.x + at.x * win.bounds.width, win.bounds.y + at.y * win.bounds.height));
-        } else if !st.frozen && !matches!(input, BackgroundInput::Move { .. }) {
-            st.screen_luma = st.screen_luma.wrapping_add(23);
+        if !st.ignore_background {
+            if let BackgroundInput::Click { at, .. } = input {
+                // A share of the window's width and height.
+                st.clicked(Point::new(win.bounds.x + at.x * win.bounds.width, win.bounds.y + at.y * win.bounds.height));
+            } else if !st.frozen && !matches!(input, BackgroundInput::Move { .. }) {
+                st.screen_luma = st.screen_luma.wrapping_add(23);
+            }
         }
         st.events.push(format!("bg win={} {input:?}", win.window_id));
         Ok(())

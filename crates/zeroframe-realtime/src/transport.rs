@@ -121,6 +121,12 @@ impl RealtimeReceiver for WebSocketReceiver {
                     let _ = self.sink.lock().await.send(Message::Pong(payload)).await;
                 }
                 Ok(Message::Pong(_)) => {}
+                Ok(Message::Close(Some(frame))) if !frame.reason.is_empty() => {
+                    return Err(RealtimeError::Protocol(format!(
+                        "server closed websocket ({}): {}",
+                        frame.code, frame.reason
+                    )));
+                }
                 Ok(Message::Close(_)) => return Ok(None),
                 Ok(Message::Frame(_)) => {}
                 Err(e) => {
@@ -156,6 +162,12 @@ impl RealtimeTransport for WebSocketTransport {
                     let _ = self.ws.send(Message::Pong(payload)).await;
                 }
                 Ok(Message::Pong(_)) => {}
+                Ok(Message::Close(Some(frame))) if !frame.reason.is_empty() => {
+                    return Err(RealtimeError::Protocol(format!(
+                        "server closed websocket ({}): {}",
+                        frame.code, frame.reason
+                    )));
+                }
                 Ok(Message::Close(_)) => return Ok(None),
                 Ok(Message::Frame(_)) => {}
                 Err(e) => {

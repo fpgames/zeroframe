@@ -13,9 +13,10 @@ pub mod text_cases;
 pub mod typed;
 
 pub use executor::{
-    ActionOutcome, BatchOutcome, ExecutionContext, INPUT_BLOCKED, UNVERIFIED_CLAIM, bind_target,
-    capture_user_focus, ensure_target_focused, execute_action, execute_batch, learn_animation,
-    restore_user_focus, wait_for_screen_change, wait_for_screen_stable,
+    ActionOutcome, BatchOutcome, ExecutionContext, ForegroundBurst, INPUT_BLOCKED, UNVERIFIED_CLAIM,
+    bind_target, capture_user_focus, ensure_target_focused, execute_action, execute_batch,
+    execute_batch_with_focus, keep_focus_enabled, learn_animation, restore_user_focus,
+    wait_for_screen_change, wait_for_screen_stable,
 };
 pub use prompt::{build_system_prompt, build_user_prompt};
 pub use review::{CheckItem, CheckKind, KeyframeLog, ReviewImage, ReviewMode, checklist};

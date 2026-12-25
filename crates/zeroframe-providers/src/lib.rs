@@ -55,6 +55,11 @@ pub struct VisionRequest {
     pub temperature: f32,
     /// Accuracy matters more than speed (a review): a provider that can think longer should.
     pub thorough: bool,
+    /// Optional run-scoped session identifier. Stateful providers (such as `codex-cli`'s
+    /// persistent `codex app-server`) reuse one thread across turns of the same session to hit
+    /// prompt-prefix caching and support mid-turn `turn/steer`, while independent calls such as
+    /// reviews leave this `None` for strict isolation.
+    pub session_id: Option<String>,
 }
 
 #[async_trait]
@@ -70,6 +75,27 @@ pub trait VisionProvider: Send + Sync {
 
     /// Stream model text deltas incrementally so actions can execute line-by-line during generation.
     async fn stream(&self, req: VisionRequest) -> Result<TextStream>;
+
+    /// Whether this provider maintains a live stateful session that supports mid-turn steering
+    /// (`turn/steer`) and fast turn interruption (`turn/interrupt`) on major scene changes.
+    fn supports_live_session(&self) -> bool {
+        false
+    }
+
+    /// Push a fresh screenshot and steering note into an already-running turn (e.g. `codex
+    /// app-server`'s `turn/steer`) when the screen jumps significantly while the model is thinking.
+    /// Returns `Ok(true)` if accepted into the live turn, `Ok(false)` if unsupported or idle.
+    async fn steer_session(
+        &self,
+        _session_id: &str,
+        _images: &[Vec<u8>],
+        _note: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Release any persistent session/thread held for `session_id` once a run ends.
+    async fn end_session(&self, _session_id: &str) {}
 }
 
 /// Build a concrete `VisionProvider` from a `ResolvedProvider`.
@@ -138,7 +164,15 @@ mod retry_tests {
     }
 
     fn req() -> VisionRequest {
-        VisionRequest { system: String::new(), user: String::new(), images: Vec::new(), max_tokens: 1, temperature: 0.0, thorough: false }
+        VisionRequest {
+            system: String::new(),
+            user: String::new(),
+            images: Vec::new(),
+            max_tokens: 1,
+            temperature: 0.0,
+            thorough: false,
+            session_id: None,
+        }
     }
 
     #[tokio::test]

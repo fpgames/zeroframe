@@ -40,13 +40,13 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// What every agent is told when it connects.
 const INSTRUCTIONS: &str = "ZeroFrame sees and operates one desktop or game window at a time, and tests it like a user would. \
-By default it works in the background: the window may be covered, and the user keeps the mouse, the keyboard and the window in front.\n\
+By default (`auto`) it always starts in the background: the window may be covered, and the user keeps the mouse, the keyboard and the window in front. Only if the bound window demonstrably ignores background input does it automatically degrade to a brief foreground burst (restoring the user's focus and cursor right after each burst, and yielding immediately if the user moves the mouse).\n\
 1. desktop_windows lists the windows; bind one with desktop_set_mode {window_id}. Titles can repeat, window_id never does.\n\
 2. desktop_observe shows it.\n\
 3. desktop_act runs action lines, one per line (click 500 620, type \"text\", press enter, scroll down at 500 500, hold w+shift 1500, wait_stable 3000), with observe_after: true to see the result. \
 Positions are thousandths of the window's width and height.\n\
 Judge by the new screenshot, not by \"sent\". Send together only what is certain on the screen you see; look again after anything that opens a menu, a page or a loading screen. \
-If screen_changed stays false, the app may ignore background input: foreground mode takes over the user's mouse and keyboard, so ask first. Do not minimize the window.\n\
+Use `background` mode if you never want foreground fallback; switching directly to `foreground` mode borrows the user's mouse and keyboard from step 1, so ask first. Do not minimize the window.\n\
 For written test cases use desktop_suite: every expectation is checked against screenshots, and a case ends as passed, failed (the app is at fault) or not confirmed (a person has to look). Report the three separately.";
 
 #[derive(Clone)]
@@ -69,6 +69,9 @@ pub struct SessionState {
     /// Screen before the latest input and its own animation, for the target it was seen on, so a
     /// `desktop_wait_change` after `desktop_act` compares against the screen from before the input.
     watch: Option<(CaptureTarget, ScreenWatch)>,
+    /// Targets that already demonstrably ignored background input in `Auto` mode during this
+    /// session, so follow-up calls go straight to brief focus-restoring foreground bursts.
+    fallback_targets: Vec<CaptureTarget>,
 }
 
 impl SessionState {
@@ -109,6 +112,7 @@ impl McpState {
                 trace_dir,
                 tasks: HashMap::new(),
                 watch: None,
+                fallback_targets: Vec::new(),
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -143,7 +147,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_act",
-            "description": "Execute one or multiple plain-text DSL action lines in a single batch. In background mode (default) input goes straight to the bound window: the user's mouse, keyboard focus and foreground app are untouched, and the result reports `screen_changed`. Supports desktop & game primitives: click, double, right, move, drag, aim/move_rel (3D camera), scroll, type, press, key_down, key_up, hold <key> <ms>, wait, wait_change, wait_stable, checkpoint.",
+            "description": "Execute one or multiple plain-text DSL action lines in a single batch. In `auto` mode (default) input always goes to the bound window in the background first so the user's mouse, keyboard focus and foreground app stay untouched; only if the window demonstrably ignores background input does it degrade to a brief foreground burst (immediately restoring user focus and cursor). Reports `screen_changed` and `degraded_to_foreground`. Supports desktop & game primitives: click, double, right, move, drag, aim/move_rel (3D camera), scroll, type, press, key_down, key_up, hold <key> <ms>, wait, wait_change, wait_stable, checkpoint.",
             "inputSchema": {
                 "type": "object",
                 "required": ["actions"],
@@ -191,11 +195,11 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_set_mode",
-            "description": "Bind one window for all later calls and/or switch execution mode. `background` (default) operates the window without taking the mouse or focus, so the user can keep working. `foreground` takes over the real mouse and keyboard; use it only if the game ignores background input, and tell the user first.",
+            "description": "Bind one window for all later calls and/or switch execution mode. `auto` (default) always starts in background without taking the mouse or focus, degrading to brief focus-restoring foreground bursts only if the window ignores background input. `background` is strict background-only. `foreground` uses foreground bursts from step 1; ask the user first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["foreground", "background", "dry_run", "guide"] },
+                    "mode": { "type": "string", "enum": ["auto", "background", "foreground", "dry_run", "guide"] },
                     "window_id": { "type": "integer", "description": "Exact window from desktop_windows. Stays bound even if other windows with the same title open later." },
                     "window_title": { "type": "string", "description": "Alternative to window_id. Fails with a candidate list if several windows match. Empty string unbinds." },
                     "trace_dir": { "type": "string", "description": "Optional folder for JSONL test traces and checkpoint screenshots." }
@@ -411,11 +415,23 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
 
             let window = resolve_target_window(state.platform.as_ref(), &target)
                 .map_err(|e| e.to_string())?;
-            let (mode, mut cached_mapping, watch) = {
+            let (session_mode, known_fallback, mut cached_mapping, watch) = {
                 let mut st = state.inner.lock().await;
                 let matched = st.last_target.as_ref() == Some(&target);
                 let watch = st.watch_for(&target);
-                (st.mode, if matched { st.last_mapping } else { None }, watch)
+                let known_fallback =
+                    st.mode == ExecutionMode::Auto && st.fallback_targets.contains(&target);
+                (
+                    st.mode,
+                    known_fallback,
+                    if matched { st.last_mapping } else { None },
+                    watch,
+                )
+            };
+            let mode = if known_fallback {
+                ExecutionMode::Foreground
+            } else {
+                session_mode
             };
             // The window may have moved since the last screenshot.
             if let (Some(m), Some(w)) = (cached_mapping.as_mut(), window.as_ref()) {
@@ -450,7 +466,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             };
 
             let mut credit = WaitBudget::zero();
-            let batch = execute_batch(
+            let mut batch = execute_batch(
                 &state.platform,
                 &ctx,
                 &actions,
@@ -460,6 +476,15 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 None,
             )
             .await;
+            if known_fallback {
+                batch.degraded_to_foreground = true;
+                batch.effective_mode = Some(ExecutionMode::Foreground);
+            } else if session_mode == ExecutionMode::Auto && batch.degraded_to_foreground {
+                let mut st = state.inner.lock().await;
+                if !st.fallback_targets.contains(&target) {
+                    st.fallback_targets.push(target.clone());
+                }
+            }
 
             let observe_after = args
                 .get("observe_after")
@@ -601,6 +626,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             let mode = match args.get("mode").and_then(Value::as_str) {
                 Some("dry_run") => Some(ExecutionMode::DryRun),
                 Some("guide") => Some(ExecutionMode::Guide),
+                Some("auto") => Some(ExecutionMode::Auto),
                 Some("background") => Some(ExecutionMode::Background),
                 Some("foreground") => Some(ExecutionMode::Foreground),
                 Some(other) => return Err(format!("unknown mode `{other}`")),
@@ -624,6 +650,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             let mut st = state.inner.lock().await;
             if let Some(m) = mode {
                 st.mode = m;
+                st.fallback_targets.clear();
             }
             if let Some((key, target)) = bound {
                 if !key.is_empty() {

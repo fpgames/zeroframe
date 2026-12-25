@@ -374,15 +374,64 @@ impl VisionProvider for CodexCliProvider {
         let _ = self.server().await;
     }
 
+    fn supports_live_session(&self) -> bool {
+        true
+    }
+
     async fn stream(&self, req: VisionRequest) -> Result<TextStream> {
-        let prompt = format!(
-            "{}\n\nDo not run commands or read files. Reply only in the format asked for.\n\n{}",
-            req.system, req.user
-        );
         let effort = effort(req.thorough);
         match self.server().await? {
-            Some(server) => server.ask(self.model_arg(), prompt, &req.images, effort).await,
-            None => self.exec(prompt, &req.images, effort).await,
+            Some(server) => {
+                server
+                    .ask_session(
+                        req.session_id.as_deref(),
+                        self.model_arg(),
+                        &req.system,
+                        &req.user,
+                        &req.images,
+                        effort,
+                    )
+                    .await
+            }
+            None => {
+                let prompt = format!(
+                    "{}\n\nDo not run commands or read files. Reply only in the format asked for.\n\n{}",
+                    req.system, req.user
+                );
+                self.exec(prompt, &req.images, effort).await
+            }
+        }
+    }
+
+    async fn steer_session(
+        &self,
+        session_id: &str,
+        images: &[Vec<u8>],
+        note: &str,
+    ) -> Result<bool> {
+        let running = {
+            let guard = self.server.lock().await;
+            match &*guard {
+                Server::Running(s) if s.is_open() => Some(s.clone()),
+                _ => None,
+            }
+        };
+        match running {
+            Some(server) => server.steer(session_id, images, note).await,
+            None => Ok(false),
+        }
+    }
+
+    async fn end_session(&self, session_id: &str) {
+        let running = {
+            let guard = self.server.lock().await;
+            match &*guard {
+                Server::Running(s) if s.is_open() => Some(s.clone()),
+                _ => None,
+            }
+        };
+        if let Some(server) = running {
+            server.end_session(session_id).await;
         }
     }
 }

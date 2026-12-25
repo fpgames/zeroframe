@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use zeroframe_mcp::{McpState, handle_rpc, serve_http};
+use zeroframe_platform::DesktopPlatform;
 use zeroframe_platform::mock::MockPlatform;
 use zeroframe_providers::ZeroFrameConfig;
 
@@ -295,4 +296,46 @@ async fn mcp_streamable_http_enforces_bearer_auth() {
     assert_eq!(payload["result"]["tools"].as_array().unwrap().len(), 12);
 
     server.abort();
+}
+
+#[tokio::test]
+async fn auto_mode_probes_background_then_remembers_degraded_window_and_restores_focus() {
+    let platform = Arc::new(MockPlatform::new());
+    let user_win = MockPlatform::window(2002, 8888, "UserChat");
+    let mut raw_game = MockPlatform::window(9, 90, "RawInputGame");
+    raw_game.is_focused = false;
+    platform.set_windows(vec![raw_game, user_win]);
+    platform.set_front_pid(Some(8888));
+    platform.set_ignore_background(true);
+
+    let state = McpState::new(platform.clone(), ZeroFrameConfig::default());
+    call(&state, "desktop_set_mode", json!({ "window_id": 9 })).await;
+
+    // First call: probes background first, sees no reaction, degrades to brief foreground burst,
+    // and restores UserChat focus immediately.
+    let first = call(&state, "desktop_act", json!({ "actions": "click 500 500" })).await;
+    assert!(first.get("isError").is_none(), "{first}");
+    let first_json: Value = serde_json::from_str(first["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(first_json["degraded_to_foreground"], true);
+    assert_eq!(first_json["screen_changed"], true);
+    assert_eq!(platform.foreground_pid(), Some(8888));
+    let bg_count_after_first = platform
+        .recorded_events()
+        .iter()
+        .filter(|e| e.starts_with("bg "))
+        .count();
+    assert_eq!(bg_count_after_first, 1);
+
+    // Second call on the same window: skips dead background probe, still restores user focus.
+    let second = call(&state, "desktop_act", json!({ "actions": "click 500 500" })).await;
+    assert!(second.get("isError").is_none(), "{second}");
+    let second_json: Value = serde_json::from_str(second["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(second_json["degraded_to_foreground"], true);
+    assert_eq!(platform.foreground_pid(), Some(8888));
+    let bg_count_after_second = platform
+        .recorded_events()
+        .iter()
+        .filter(|e| e.starts_with("bg "))
+        .count();
+    assert_eq!(bg_count_after_second, 1);
 }

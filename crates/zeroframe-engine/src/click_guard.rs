@@ -219,7 +219,7 @@ impl ClickGuard {
         step: u32,
     ) -> ClickCheck {
         let Action::Click { x, y, .. } = action else { return ClickCheck::NotAClick };
-        if !matches!(ctx.mode, ExecutionMode::Background | ExecutionMode::Foreground) {
+        if !ctx.mode.is_live() {
             return ClickCheck::NotAClick;
         }
         let decided_ms = unix_ms();

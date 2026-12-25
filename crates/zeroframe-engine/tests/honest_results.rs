@@ -901,7 +901,10 @@ fn were_sent(clicks: &[serde_json::Value]) -> Vec<bool> {
 }
 
 fn delivered_clicks(mock: &MockPlatform) -> usize {
-    mock.recorded_events().iter().filter(|e| e.contains("Click {")).count()
+    mock.recorded_events()
+        .iter()
+        .filter(|e| e.contains("Click {") || e.starts_with("click "))
+        .count()
 }
 
 /// Run `provider`'s script with the click guard on or off: the `click` events it recorded.
@@ -1280,7 +1283,14 @@ async fn an_app_that_ignores_background_input_is_not_called_frozen() {
     mock.set_frozen(true);
     let provider = Scripted::new(vec!["click 500 500\n"], vec![]);
     let report = AgentRunner::new(mock, provider.clone())
-        .run(RunOptions { freeze_threshold_steps: 3, ..opts("press start") }, Arc::new(AtomicBool::new(false)))
+        .run(
+            RunOptions {
+                mode: ExecutionMode::Background,
+                freeze_threshold_steps: 3,
+                ..opts("press start")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
         .await
         .unwrap();
     assert!(!report.passed && report.inconclusive, "{report:#?}");
@@ -1548,4 +1558,320 @@ async fn foreground_human_pointer_movement_yields_mid_batch() {
         "must not click after user moved the mouse: {:?}",
         mock.recorded_events()
     );
+}
+
+#[tokio::test]
+async fn auto_mode_stays_pure_background_when_window_reacts() {
+    let mock = Arc::new(MockPlatform::new());
+    let user_win = MockPlatform::window(2002, 8888, "UserChat");
+    let mut game_win = MockPlatform::window(1001, 4242, "DemoGame");
+    game_win.is_focused = false;
+    mock.set_windows(vec![game_win, user_win]);
+    mock.set_front_pid(Some(8888));
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+
+    // 1. Batch execution in default Auto mode: never focuses or steals foreground.
+    let ctx = context(&platform, ExecutionMode::Auto).await;
+    let batch = execute_batch(
+        &platform,
+        &ctx,
+        &script("click 500 500"),
+        &mut WaitBudget::zero(),
+        &AtomicBool::new(false),
+        1,
+        None,
+    )
+    .await;
+    assert_eq!(batch.screen_changed, Some(true), "{batch:#?}");
+    assert!(!batch.degraded_to_foreground, "{batch:#?}");
+    assert_eq!(batch.effective_mode, Some(ExecutionMode::Background));
+    assert_eq!(platform.foreground_pid(), Some(8888));
+    assert!(
+        mock.recorded_events().iter().all(|e| e.starts_with("bg ")),
+        "must stay 100% background: {:?}",
+        mock.recorded_events()
+    );
+
+    // 2. Full AgentRunner in default Auto mode: stays pure background and passes.
+    let provider = Scripted::new(
+        vec!["click 500 500\n", "done \"started\"\n"],
+        vec!["pass 1 #2 \"started\"\n"],
+    );
+    let report = AgentRunner::new(mock.clone(), provider)
+        .run(opts("start the game"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    assert_eq!(platform.foreground_pid(), Some(8888));
+    assert!(
+        mock.recorded_events().iter().all(|e| e.starts_with("bg ")),
+        "runner must never focus or send foreground input when background works: {:?}",
+        mock.recorded_events()
+    );
+}
+
+#[tokio::test]
+async fn auto_mode_degrades_to_brief_foreground_burst_only_when_background_ignored() {
+    let mock = Arc::new(MockPlatform::new());
+    let user_win = MockPlatform::window(2002, 8888, "UserChat");
+    let mut game_win = MockPlatform::window(1001, 4242, "DemoGame");
+    game_win.is_focused = false;
+    mock.set_windows(vec![game_win, user_win]);
+    mock.set_front_pid(Some(8888));
+    mock.set_ignore_background(true);
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+
+    // 1. Batch execution: tries background first, sees no reaction, degrades to foreground burst,
+    //    and hands focus straight back to UserChat (8888).
+    let ctx = context(&platform, ExecutionMode::Auto).await;
+    let batch = execute_batch(
+        &platform,
+        &ctx,
+        &script("click 500 500"),
+        &mut WaitBudget::zero(),
+        &AtomicBool::new(false),
+        1,
+        None,
+    )
+    .await;
+    assert!(batch.degraded_to_foreground, "{batch:#?}");
+    assert_eq!(batch.effective_mode, Some(ExecutionMode::Foreground));
+    assert_eq!(batch.screen_changed, Some(true), "{batch:#?}");
+    assert_eq!(
+        platform.foreground_pid(),
+        Some(8888),
+        "user focus must be restored immediately after fallback burst"
+    );
+    let evs = mock.recorded_events();
+    assert!(evs.iter().any(|e| e.starts_with("bg ")), "must probe background first: {evs:?}");
+    assert!(evs.iter().any(|e| e.starts_with("click ")), "must degrade to foreground click: {evs:?}");
+
+    // 2. Full AgentRunner in default Auto mode against a RawInput game:
+    //    probes background for 2 turns, degrades automatically on turn 3, passes, and restores focus.
+    let mock2 = Arc::new(MockPlatform::new());
+    let user_win2 = MockPlatform::window(2002, 8888, "UserChat");
+    let mut game_win2 = MockPlatform::window(1001, 4242, "DemoGame");
+    game_win2.is_focused = false;
+    mock2.set_windows(vec![game_win2, user_win2]);
+    mock2.set_front_pid(Some(8888));
+    mock2.set_ignore_background(true);
+    let provider = Scripted::new(
+        vec![
+            "click 500 500\n",
+            "click 500 500\n",
+            "click 500 500\n",
+            "done \"entered battle\"\n",
+        ],
+        vec!["pass 1 #2 \"battle started\"\n"],
+    );
+    let report = AgentRunner::new(mock2.clone(), provider)
+        .run(opts("enter battle"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    assert_eq!(
+        mock2.foreground_pid(),
+        Some(8888),
+        "runner must restore user focus between turns and at run end"
+    );
+    let evs2 = mock2.recorded_events();
+    assert_eq!(
+        evs2.iter().filter(|e| e.starts_with("bg ")).count(),
+        2,
+        "must try background for 2 turns before degrading: {evs2:?}"
+    );
+    assert!(
+        evs2.iter().any(|e| e.starts_with("click ")),
+        "must deliver foreground click after degrading: {evs2:?}"
+    );
+}
+
+#[tokio::test]
+async fn agent_runner_yields_when_human_moves_mouse_mid_burst() {
+    let mock = Arc::new(MockPlatform::new());
+    let user_win = MockPlatform::window(2002, 8888, "UserChat");
+    let mut game_win = MockPlatform::window(1001, 4242, "DemoGame");
+    game_win.is_focused = false;
+    mock.set_windows(vec![game_win, user_win]);
+    mock.set_front_pid(Some(8888));
+
+    let mover: Arc<dyn DesktopPlatform> = mock.clone();
+    let provider = Scripted::thinking(
+        vec!["wait 80\nclick 500 500\n"],
+        0,
+        Some(Box::new(move |_| {
+            let mover = mover.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                let _ = mover
+                    .move_mouse(
+                        zeroframe_core::Point::new(1000.0, 650.0),
+                        zeroframe_core::CursorSpeed::Fast,
+                    )
+                    .await;
+            });
+        })),
+    );
+    let report = AgentRunner::new(mock.clone(), provider)
+        .run(
+            RunOptions {
+                mode: ExecutionMode::Foreground,
+                ..opts("click start")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert!(!report.passed && report.inconclusive, "{report:#?}");
+    assert!(
+        report.summary.contains("human input active"),
+        "expected human-yield stop: {}",
+        report.summary
+    );
+    assert!(
+        !mock.recorded_events().iter().any(|e| e.starts_with("click ")),
+        "must not click after human moved mouse: {:?}",
+        mock.recorded_events()
+    );
+    assert_eq!(mock.foreground_pid(), Some(8888));
+}
+
+#[tokio::test]
+async fn live_session_reuses_session_id_steers_on_scene_jump_and_barges_in_mid_reply() {
+    use futures_util::stream;
+    use tokio::sync::mpsc;
+
+    struct LiveMockProvider {
+        requests: Mutex<Vec<VisionRequest>>,
+        steers: Mutex<Vec<(String, usize)>>,
+        ended: Mutex<Vec<String>>,
+        barge_mode: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl VisionProvider for LiveMockProvider {
+        fn id(&self) -> &str {
+            "codex-cli"
+        }
+        fn model(&self) -> &str {
+            "gpt-5.6-terra"
+        }
+        fn coord_space(&self) -> CoordSpace {
+            CoordSpace::Norm1000
+        }
+        fn auth_mode(&self) -> AuthMode {
+            AuthMode::SubscriptionCli
+        }
+        fn supports_live_session(&self) -> bool {
+            true
+        }
+        async fn stream(&self, req: VisionRequest) -> zeroframe_providers::Result<TextStream> {
+            let is_rev = is_review(&req);
+            let turn_idx = {
+                let mut log = self.requests.lock().unwrap();
+                log.push(req);
+                log.iter().filter(|r| !is_review(r)).count()
+            };
+            if is_rev {
+                return Ok(Box::pin(stream::iter(vec![Ok(
+                    "pass 1 #2 \"verified\"\n".to_string(),
+                )])));
+            }
+            let (tx, rx) = mpsc::channel::<zeroframe_providers::Result<String>>(8);
+            let barge_mode = self.barge_mode;
+            tokio::spawn(async move {
+                if barge_mode {
+                    if turn_idx == 1 {
+                        let _ = tx.send(Ok("click 500 500\n".to_string())).await;
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        let _ = tx.send(Ok("click 100 100\n".to_string())).await;
+                    } else {
+                        let _ = tx.send(Ok("done \"barged in cleanly\"\n".to_string())).await;
+                    }
+                } else if turn_idx == 1 {
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    let _ = tx.send(Ok("click 500 500\n".to_string())).await;
+                } else {
+                    let _ = tx.send(Ok("done \"steered and done\"\n".to_string())).await;
+                }
+            });
+            let out = stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            Ok(Box::pin(out))
+        }
+        async fn steer_session(
+            &self,
+            session_id: &str,
+            images: &[Vec<u8>],
+            _note: &str,
+        ) -> zeroframe_providers::Result<bool> {
+            self.steers
+                .lock()
+                .unwrap()
+                .push((session_id.to_string(), images.len()));
+            Ok(true)
+        }
+        async fn end_session(&self, session_id: &str) {
+            self.ended.lock().unwrap().push(session_id.to_string());
+        }
+    }
+
+    // 1. Mid-think scene jump triggers `steer_session`, agent turns share `session_id`,
+    //    reviewer gets `session_id: None`, and `end_session` runs at completion.
+    let mock = Arc::new(MockPlatform::new());
+    let bumper = mock.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        bumper.bump_scene(235);
+    });
+    let prov = Arc::new(LiveMockProvider {
+        requests: Mutex::default(),
+        steers: Mutex::default(),
+        ended: Mutex::default(),
+        barge_mode: false,
+    });
+    let report = AgentRunner::new(mock, prov.clone())
+        .run(opts("handle popup and finish"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(report.passed, "{report:#?}");
+    let reqs = prov.requests.lock().unwrap().clone();
+    let agent_sids: Vec<_> = reqs
+        .iter()
+        .filter(|r| !is_review(r))
+        .map(|r| r.session_id.clone())
+        .collect();
+    assert!(agent_sids.len() >= 2);
+    assert!(agent_sids.iter().all(|s| s.as_deref() == Some(report.run_id.as_str())), "{agent_sids:?}");
+    let rev_sids: Vec<_> = reqs
+        .iter()
+        .filter(|r| is_review(r))
+        .map(|r| r.session_id.clone())
+        .collect();
+    assert_eq!(rev_sids, vec![None], "reviewer must stay strictly isolated from tester session");
+    let steers = prov.steers.lock().unwrap().clone();
+    assert_eq!(steers, vec![(report.run_id.clone(), 1)], "expected mid-think steer_session with fresh JPEG");
+    assert_eq!(*prov.ended.lock().unwrap(), vec![report.run_id.clone()]);
+
+    // 2. Mid-reply scene jump after first input interrupts stale follow-up action (`click 100 100`).
+    let mock2 = Arc::new(MockPlatform::new());
+    let prov2 = Arc::new(LiveMockProvider {
+        requests: Mutex::default(),
+        steers: Mutex::default(),
+        ended: Mutex::default(),
+        barge_mode: true,
+    });
+    let report2 = AgentRunner::new(mock2.clone(), prov2.clone())
+        .run(opts("click once and enter new scene"), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(report2.passed, "{report2:#?}");
+    assert_eq!(
+        delivered_clicks(&mock2),
+        1,
+        "stale second click must be dropped by mid-reply barge-in: {:?}",
+        mock2.recorded_events()
+    );
+    assert_eq!(*prov2.ended.lock().unwrap(), vec![report2.run_id.clone()]);
 }

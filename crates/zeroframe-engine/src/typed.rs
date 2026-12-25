@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use zeroframe_core::{CapturedFrame, ExecutionMode, LumaGrid, TestTraceRecorder, TraceEvent};
+use zeroframe_core::{CapturedFrame, LumaGrid, TestTraceRecorder, TraceEvent};
 use zeroframe_dsl::Action;
 use zeroframe_platform::DesktopPlatform;
 
@@ -42,7 +42,7 @@ impl TypedText {
         keyframes: &mut KeyframeLog,
         trace: Option<&mut TestTraceRecorder>,
     ) {
-        if !action.is_input() || !matches!(ctx.mode, ExecutionMode::Background | ExecutionMode::Foreground) {
+        if !action.is_input() || !ctx.mode.is_live() {
             return;
         }
         // Text typed in an earlier step is on that next step's own screenshot.
@@ -114,7 +114,7 @@ async fn capture(platform: &Arc<dyn DesktopPlatform>, ctx: &ExecutionContext) ->
 mod tests {
     use super::*;
     use std::time::Instant;
-    use zeroframe_core::{CaptureTarget, CoordSpace, CursorSpeed};
+    use zeroframe_core::{CaptureTarget, CoordSpace, CursorSpeed, ExecutionMode};
     use zeroframe_platform::mock::MockPlatform;
 
     /// A window that draws nothing by itself, and its screen before typing.

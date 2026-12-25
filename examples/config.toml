@@ -8,9 +8,10 @@
 
 model = "auto"
 
-# background = operate the game window without taking your mouse, keyboard focus or active app
-# foreground = take over the real mouse & keyboard (only for games that ignore background input)
-mode = "background"       # background | foreground | dry_run | guide
+# auto       = (default) background first, degrades to brief foreground bursts only if ignored
+# background = strict background only; never touches your mouse, keyboard focus or active app
+# foreground = foreground HID bursts from step 1 (still restores focus between turns)
+mode = "auto"             # auto | background | foreground | dry_run | guide
 cursor_speed = "fast"     # fast | balanced | deliberate
 max_image_width = 1280
 jpeg_quality = 75
@@ -20,23 +21,27 @@ typing_interval_us = 250  # 0.25 ms per char
 
 # [providers.qwen]
 # api_key = "sk-..."          # or export DASHSCOPE_API_KEY
-# model = "qwen3-vl-plus"
+# model = "qwen3.8-flash"
 
 # [providers.doubao]
 # api_key = "..."             # or export ARK_API_KEY
-# model = "doubao-seed-2-2-turbo"
+# model = "doubao-seed-2-2-turbo-261215"
 
 # [providers.zhipu]
 # api_key = "..."             # or export ZHIPU_API_KEY
-# model = "glm-4.5v"
+# model = "glm-5v-turbo"
 
 # [providers.openai]
 # api_key = "sk-..."          # or export OPENAI_API_KEY
-# model = "gpt-4.1-mini"
+# model = "gpt-6.1-terra"
 
 # [providers.anthropic]
 # api_key = "sk-ant-..."      # or export ANTHROPIC_API_KEY
-# model = "claude-sonnet-4-6"
+# model = "claude-sonnet-5-6"
+
+# [providers.gemini]
+# api_key = "..."             # or export GEMINI_API_KEY
+# model = "gemini-3.8-flash"
 
 # [providers.custom]
 # base_url = "http://127.0.0.1:8000/v1"

@@ -5,7 +5,7 @@ description: See and operate one desktop or game window, and test it like a user
 
 # Operate and test a window with ZeroFrame
 
-ZeroFrame works on **one window at a time**. By default it stays in the background: the window may be covered, and the user keeps the mouse, the keyboard and the window in front.
+ZeroFrame works on **one window at a time**. By default (`auto` mode) it always starts in the background: the window may be covered, and the user keeps the mouse, the keyboard and the window in front. Only if the window demonstrably ignores background input does it automatically degrade to a brief foreground burst — restoring the user's previous window and cursor right after each burst, and yielding immediately if the user moves the mouse.
 
 There are two ways to use it, with the same abilities. If you have tools named `desktop_*`, use those. Otherwise run the `zeroframe` command in a shell; every command prints JSON.
 
@@ -38,7 +38,7 @@ wait 500                 wait_change 5000    wait_stable 3000
 - **Look before you act, and judge by the new picture.** "sent" only means that the input went out.
 - Send together only what is certain on the screen you see. After something that opens a menu, a page or a loading screen, look again.
 - `screen_changed: false` means nothing visible happened; `null` means it cannot be told because the picture moves by itself. Do not repeat blindly: look.
-- Some software, many games among it, ignores background input. Then `--foreground` (`desktop_set_mode {mode: "foreground"}`) is needed, which **takes over the user's mouse and keyboard: ask first**. A game the user builds can take an input connector instead (`docs/input-connector.md`).
+- Some software, many RawInput/DirectInput games among it, ignores background input. Default `auto` mode tries background first and degrades to brief focus-restoring foreground bursts only when needed (reporting `degraded_to_foreground: true`). Use `--background` (`desktop_set_mode {mode: "background"}`) to forbid fallback completely; use `--foreground` (`desktop_set_mode {mode: "foreground"}`) to skip the background probe from step 1 (**ask the user first**). A game the user builds can take an input connector instead (`docs/input-connector.md`) to stay 100% in the background.
 - Do not minimize the window. If several windows match a title, ask or use `window_id`; never guess.
 - In real-time scenes let one action finish before the next, and take a picture while its effect is on screen.
 - Say what you saw, also when it did not work. If the screen cannot show something, say so.

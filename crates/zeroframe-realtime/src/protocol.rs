@@ -40,7 +40,7 @@ pub const REALTIME_SPECS: &[RealtimeProviderSpec] = &[
         region: "global",
         default_ws_url: "wss://api.openai.com/v1/realtime",
         default_webrtc_session_url: Some("https://api.openai.com/v1/realtime/sessions"),
-        default_model: "gpt-4o-realtime-preview",
+        default_model: "gpt-realtime-2.1",
         env_key: "OPENAI_API_KEY",
     },
     RealtimeProviderSpec {
@@ -51,7 +51,7 @@ pub const REALTIME_SPECS: &[RealtimeProviderSpec] = &[
         region: "global",
         default_ws_url: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
         default_webrtc_session_url: None,
-        default_model: "models/gemini-2.5-flash",
+        default_model: "models/gemini-robotics-er-2-streaming-preview",
         env_key: "GEMINI_API_KEY",
     },
     RealtimeProviderSpec {
@@ -73,7 +73,7 @@ pub const REALTIME_SPECS: &[RealtimeProviderSpec] = &[
         region: "cn",
         default_ws_url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
         default_webrtc_session_url: None,
-        default_model: "qwen-omni-turbo-realtime",
+        default_model: "qwen3.8-omni-flash-realtime",
         env_key: "DASHSCOPE_API_KEY",
     },
     RealtimeProviderSpec {
@@ -210,10 +210,10 @@ pub fn encode_frame_and_turn(
             let mut msgs = vec![
                 json!({
                     "realtimeInput": {
-                        "mediaChunks": [{
+                        "video": {
                             "mimeType": "image/jpeg",
                             "data": b64
-                        }]
+                        }
                     }
                 })
                 .to_string(),
@@ -388,6 +388,13 @@ pub fn decode_server_message(kind: RealtimeProviderKind, raw: &str) -> RealtimeS
                     if !text.is_empty() {
                         return RealtimeServerEvent::TextDelta(text);
                     }
+                }
+                if let Some(t) = sc
+                    .pointer("/outputTranscription/text")
+                    .and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    return RealtimeServerEvent::TextDelta(t.to_string());
                 }
                 if sc
                     .get("turnComplete")

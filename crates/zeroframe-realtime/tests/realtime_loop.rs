@@ -524,3 +524,99 @@ async fn full_duplex_barge_in_cancels_stale_actions_on_major_scene_change() {
         .collect();
     assert_eq!(clicks.len(), 1, "stale second click must be dropped: {clicks:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_auto_mode_degrades_on_ignored_background_and_restores_focus() {
+    use zeroframe_platform::DesktopPlatform;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let platform = Arc::new(MockPlatform::new());
+    let user_win = MockPlatform::window(2002, 8888, "UserChat");
+    let mut game_win = MockPlatform::window(1001, 4242, "DemoGame");
+    game_win.is_focused = false;
+    platform.set_windows(vec![game_win, user_win]);
+    platform.set_front_pid(Some(8888));
+    platform.set_ignore_background(true);
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "session.updated" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut turn = 0u32;
+        while let Some(Ok(msg)) = ws.next().await {
+            if !msg.is_text() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+            if v.get("type").and_then(Value::as_str) != Some("response.create") {
+                continue;
+            }
+            turn += 1;
+            let reply = match turn {
+                1..=3 => "click 500 500\n",
+                4 => "done \"entered battle after fallback\"\n",
+                _ => "pass 1 #2 \"screen changed after foreground fallback\"\n",
+            };
+            ws.send(Message::Text(
+                json!({ "type": "response.text.delta", "delta": reply })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({ "type": "response.done" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        }
+    });
+
+    let runner = RealtimeAgentRunner::new(platform.clone());
+    let report = runner
+        .run_ws(
+            RealtimeRunOptions {
+                provider: RealtimeProviderKind::OpenAiRealtime,
+                ws_url: Some(format!("ws://{addr}/v1/realtime")),
+                api_key: Some("test-key".into()),
+                task: "Click start button".into(),
+                target: CaptureTarget::WindowTitle("DemoGame".into()),
+                max_image_width: 320,
+                max_turns: 6,
+                settle_timeout_ms: 100,
+                full_duplex: true,
+                stream_fps: 5.0,
+                barge_in_on_scene_change: false,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("realtime auto fallback run");
+
+    assert!(report.passed, "report: {report:#?}");
+    assert_eq!(
+        platform.foreground_pid(),
+        Some(8888),
+        "user focus must be restored between turns and at run end"
+    );
+    let evs = platform.recorded_events();
+    assert_eq!(
+        evs.iter().filter(|e| e.starts_with("bg ")).count(),
+        2,
+        "must try background for 2 turns first: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|e| e.starts_with("click ")),
+        "must degrade to foreground click on turn 3: {evs:?}"
+    );
+}

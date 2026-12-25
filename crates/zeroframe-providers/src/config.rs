@@ -14,8 +14,8 @@ use crate::{ProviderError, Result};
 #[serde(default)]
 pub struct ZeroFrameConfig {
     /// Active model spec in `provider:model` form, or `"auto"` for zero-config auto-detection.
-    /// Examples: `"auto"`, `"claude-cli:sonnet"`, `"codex-cli:default"`, `"qwen:qwen3-vl-plus"`,
-    /// `"doubao:doubao-seed-2-2-turbo"`, `"ollama:qwen3-vl:8b"`, `"openai:gpt-4.1-mini"`.
+    /// Examples: `"auto"`, `"claude-cli:sonnet"`, `"codex-cli:default"`, `"qwen:qwen3.8-flash"`,
+    /// `"doubao:doubao-seed-2-2-turbo-261215"`, `"gemini:gemini-3.8-flash"`, `"openai:gpt-6.1-terra"`.
     pub model: String,
     /// Model that reviews AI runs, same form as `model`. Not set: the model that ran them.
     pub review_model: Option<String>,
@@ -429,11 +429,11 @@ pub fn starter_config_toml(recommended_model: &str) -> String {
 #   "ollama:qwen3-vl:8b"          -> local Ollama vision model (no API key)
 #   "qwen:qwen3-vl-plus"          -> Alibaba Bailian (DASHSCOPE_API_KEY)
 #   "doubao:doubao-seed-2-2-turbo"-> Volcengine Ark (ARK_API_KEY)
-#   "zhipu:glm-4.5v"              -> Zhipu BigModel (ZHIPU_API_KEY)
-#   "openai:gpt-4.1-mini"         -> OpenAI (OPENAI_API_KEY)
-#   "anthropic:claude-sonnet-4-6" -> Anthropic (ANTHROPIC_API_KEY)
-#   "gemini:gemini-2.5-flash"     -> Google Gemini (GEMINI_API_KEY)
-#   "openrouter:google/gemini-2.5-flash" -> OpenRouter (OPENROUTER_API_KEY)
+#   "zhipu:glm-5v-turbo"          -> Zhipu BigModel (ZHIPU_API_KEY)
+#   "openai:gpt-6.1-terra"        -> OpenAI (OPENAI_API_KEY)
+#   "anthropic:claude-sonnet-5-6" -> Anthropic (ANTHROPIC_API_KEY)
+#   "gemini:gemini-3.8-flash"     -> Google Gemini (GEMINI_API_KEY)
+#   "openrouter:google/gemini-3.8-flash" -> OpenRouter (OPENROUTER_API_KEY)
 model = "{recommended_model}"
 
 # Another model that only decides whether a run passed (default: the same model). One that reads
@@ -441,9 +441,10 @@ model = "{recommended_model}"
 # review_model = "codex-cli:default"
 
 # Execution defaults tuned for ultra-low latency & black-box game testing:
-# background = operate the game window without taking your mouse, keyboard focus or active app
-# foreground = take over the real mouse & keyboard (only for games that ignore background input)
-mode = "background"       # background | foreground | dry_run | guide
+# auto       = (default) always start in background (never touches mouse/keyboard/focus); degrade to brief foreground bursts only if the window ignores background input
+# background = strict background only; never touches your mouse, keyboard focus or active app
+# foreground = foreground HID bursts from step 1 (still restores focus between turns and yields on mouse movement)
+mode = "auto"             # auto | background | foreground | dry_run | guide
 cursor_speed = "fast"     # fast | balanced | deliberate
 max_image_width = 1280
 jpeg_quality = 75

@@ -268,7 +268,7 @@ YAML 里对应 `preconditions:` 和 `check_steps: true`（可写在套件或单�
 
 模型接口短暂出错（断线、限流、5xx）时，同一请求会在 1 秒、3 秒后各重发一次，不会因为一次断线就中止整个用例；密钥错误、请求格式错误等不会自行恢复的错误不重发。
 
-**离线重判已有的实跑**：`zeroframe review <run目录> --model gemini:gemini-2.5-flash --review close_look [--suite 用例文件 --case 用例名] [--repeat 3] [--out 输出目录]`。它从 `trace.jsonl` 和保存的截图还原当时的复核（截图、步骤、发出的输入），不用游戏就能换模型或复核方式重判；加 `--prompt-only` 只打印还原出的内容，不调模型。
+**离线重判已有的实跑**：`zeroframe review <run目录> --model gemini:gemini-3.8-flash --review close_look [--suite 用例文件 --case 用例名] [--repeat 3] [--out 输出目录]`。它从 `trace.jsonl` 和保存的截图还原当时的复核（截图、步骤、发出的输入），不用游戏就能换模型或复核方式重判；加 `--prompt-only` 只打印还原出的内容，不调模型。
 
 跑完在 `runs/qa/suite-*/` 下直接打开：
 - **`suite-report.html`**：单文件可视化时间线（内嵌关键帧截图 + Token 消耗面板）
@@ -329,14 +329,14 @@ zeroframe realtime "完成新手战斗并返回主界面" --provider qwen-realti
 |---|---|---|---|
 | **阿里百炼（推荐·最快）** | `DASHSCOPE_API_KEY`（支持普通 `sk-` 与 Token Plan `sk-sp-` 自动路由） | `qwen:qwen3.8-flash` / `qwen:qwen3-vl-plus` | 实测 3 用例 `11.6–13.9 s`，自动关闭思考链 |
 | **火山方舟豆包（推荐·最准）** | `ARK_API_KEY` | `doubao:doubao-seed-2-2-turbo-261215` | 实测 `0.2 px` 点击精度，自动关闭思考链 |
-| **Google Gemini** | `GEMINI_API_KEY` | `gemini:gemini-2.5-flash` | 实测 `0.2 px` 精度，原生 `0..1000` 空间 |
+| **Google Gemini** | `GEMINI_API_KEY` | `gemini:gemini-3.8-flash` | 实测 `0.2 px` 精度，原生 `0..1000` 空间 |
 | **Codex / Claude 个人订阅** | 本机已登录 `codex` 或 `claude` CLI | `codex-cli:default` / `claude-cli:sonnet` | **¥0 API 费**，直接复用现有订阅 |
 | **本地 Ollama** | 启动 Ollama 并拉取视觉模型 | `ollama:qwen3-vl:8b` | 完全离线、数据不出内网 |
 | **任意 OpenAI 兼容网关** | `ZEROFRAME_CUSTOM_BASE_URL` + `ZEROFRAME_CUSTOM_API_KEY` | `custom:你的模型名` | 接 vLLM / 企业网关 / 自建代理 |
 
 ### 5.2 后台运行、不抢焦点与重名窗口
 
-- **会抢我的鼠标键盘吗？** 默认不会。ZeroFrame 默认是**后台模式**：点击、按键、输入直接发给绑定的那一个窗口，鼠标光标不动、键盘焦点和当前窗口不变，你可以一边工作一边跑测试。
+- **会抢我的鼠标键盘吗？** 默认不会。ZeroFrame 默认是 **`auto` 模式（后台优先，按需降级）**：所有点击、按键、输入先走纯后台直达绑定窗口，鼠标光标不动、键盘焦点和当前窗口不变；只有当视觉测量明确确认目标窗口忽略后台输入时，才自动降级为短突发前台模式——仅在注入动作的 ~200 ms 内短暂借用焦点，立刻归还你原来的窗口与鼠标位置，并在你移动鼠标超过 64 px 或切走窗口时立即让权。如需绝对禁止降级，可加 `--background`。
 - **游戏窗口在后台能测吗？**
   - **被其他窗口挡住**：能，照常截图和操作。
   - **已最小化**：能。绑定时会在后台把它恢复出来，并放在你正在用的窗口后面，不会盖住你。

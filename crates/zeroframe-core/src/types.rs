@@ -10,13 +10,45 @@ pub enum ExecutionMode {
     DryRun,
     /// Observe & annotate only; refuses input injection.
     Guide,
-    /// Default. Deliver input straight to the bound window: the real cursor, keyboard focus and
-    /// frontmost app are left alone, so the user can keep working while a test runs.
+    /// Default. Always starts in pure background mode (never touches the real cursor, keyboard
+    /// focus or foreground app) and automatically degrades to brief foreground bursts only when
+    /// the bound window demonstrably ignores background input.
     #[default]
+    Auto,
+    /// Strict background-only mode. Deliver input straight to the bound window: the real cursor,
+    /// keyboard focus and frontmost app are never touched; ends as inconclusive if the window
+    /// ignores background input.
     Background,
-    /// Take over the real mouse & keyboard (system-wide HID input). Opt-in, for games that only
-    /// read hardware-level input (RawInput / DirectInput / polled key state).
+    /// Always use foreground HID input (borrows focus only during input bursts, restores user
+    /// focus and cursor immediately afterwards, and yields if the user moves the mouse).
     Foreground,
+}
+
+impl ExecutionMode {
+    /// Whether this mode sends real OS input (as opposed to `DryRun` or `Guide`).
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Auto | Self::Background | Self::Foreground)
+    }
+
+    /// Whether this mode starts in background mode (requires a bound window; never grabs focus upfront).
+    pub fn starts_in_background(self) -> bool {
+        matches!(self, Self::Auto | Self::Background)
+    }
+
+    /// Whether this mode may automatically degrade from background to brief foreground bursts
+    /// once the bound window demonstrably ignores background input.
+    pub fn allows_foreground_fallback(self) -> bool {
+        self == Self::Auto
+    }
+
+    /// The concrete mode used before any fallback occurs (`Auto` starts as `Background`).
+    pub fn initial_effective(self) -> Self {
+        if self == Self::Auto {
+            Self::Background
+        } else {
+            self
+        }
+    }
 }
 
 /// One input gesture delivered to a specific window by `DesktopPlatform::background_input`.

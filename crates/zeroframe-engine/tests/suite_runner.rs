@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use futures_util::stream;
 use zeroframe_core::{CoordSpace, ExecutionMode};
 use zeroframe_engine::{SuiteRunOptions, SuiteRunner, TestSuiteSpec};
+use zeroframe_platform::DesktopPlatform;
 use zeroframe_platform::mock::MockPlatform;
 use zeroframe_providers::{AuthMode, TextStream, VisionProvider, VisionRequest};
 
@@ -172,14 +173,38 @@ cases:
             .any(|a| a.contains("freeze"))
     );
 
-    // In background mode it may as well be an app that takes only real input.
+    // In strict background mode it may as well be an app that takes only real input.
     let ignored = runner
-        .run(&spec, Path::new("."), SuiteRunOptions::default(), Arc::new(AtomicBool::new(false)))
+        .run(
+            &spec,
+            Path::new("."),
+            SuiteRunOptions {
+                mode_override: Some(ExecutionMode::Background),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
         .await
         .unwrap();
     assert!(!ignored.passed);
     assert_eq!(ignored.inconclusive_cases(), 1, "{ignored:#?}");
     assert!(ignored.cases[0].report.summary.contains("--foreground"));
+
+    // In default Auto mode, a RawInput game that ignores background degrades cleanly and passes,
+    // restoring the user's foreground window afterwards.
+    let raw_plat = Arc::new(MockPlatform::new());
+    let user_win = MockPlatform::window(2002, 8888, "UserChat");
+    let mut game_win = MockPlatform::window(1001, 4242, "DemoGame");
+    game_win.is_focused = false;
+    raw_plat.set_windows(vec![game_win, user_win]);
+    raw_plat.set_front_pid(Some(8888));
+    raw_plat.set_ignore_background(true);
+    let raw_report = SuiteRunner::new(raw_plat.clone())
+        .run(&spec, Path::new("."), SuiteRunOptions::default(), Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    assert!(raw_report.passed, "{raw_report:#?}");
+    assert_eq!(raw_plat.foreground_pid(), Some(8888));
 
     // Now test process crash auto-fail.
     let yaml_crash = r#"

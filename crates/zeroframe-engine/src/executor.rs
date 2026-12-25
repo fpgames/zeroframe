@@ -79,11 +79,19 @@ pub struct BatchOutcome {
     pub terminal: Option<String>,
     pub failed_reason: Option<String>,
     pub checkpoints: Vec<String>,
-    /// Background mode only: whether the window visibly reacted to the input in this batch.
+    /// Whether the window visibly reacted to the input in this batch (background mode and
+    /// auto-fallback foreground bursts).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen_changed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// True if `Auto` mode tried background input first, saw no visible reaction, and degraded
+    /// to a brief foreground burst for this batch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded_to_foreground: bool,
+    /// The concrete execution mode that actually delivered this batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_mode: Option<ExecutionMode>,
 }
 
 /// Shown when background input was delivered but the window did not visibly react.
@@ -112,19 +120,19 @@ pub async fn bind_target(
     target: &CaptureTarget,
     mode: ExecutionMode,
 ) -> anyhow::Result<CaptureTarget> {
-    if mode == ExecutionMode::Background && !target.is_window() {
+    if mode.starts_in_background() && !target.is_window() {
         anyhow::bail!(NO_BACKGROUND_WINDOW);
     }
     Ok(pin_target(platform.as_ref(), target).await?)
 }
 
-const NO_BACKGROUND_WINDOW: &str = "background mode operates one window, but none is selected. \
+const NO_BACKGROUND_WINDOW: &str = "background-first mode operates one window, but none is selected. \
 Pass a window (`--window <title>` / `--window-id <id>`, or `window_id` over MCP; list them with \
 `zeroframe windows` / `desktop_windows`). To control the whole desktop with the real mouse, use \
 foreground mode.";
 
 /// Ensure a resolved target window is brought to the foreground before HID input injection.
-/// No-op in DryRun/Guide/Background modes or when the target window is already focused (0 ms overhead).
+/// No-op in DryRun/Guide/Background/Auto modes or when the target window is already focused (0 ms overhead).
 pub async fn ensure_target_focused(
     platform: &Arc<dyn DesktopPlatform>,
     window: Option<&TargetWindow>,
@@ -143,7 +151,7 @@ pub async fn ensure_target_focused(
     }
 }
 
-fn keep_focus_enabled() -> bool {
+pub fn keep_focus_enabled() -> bool {
     std::env::var("ZEROFRAME_KEEP_FOCUS")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
@@ -162,6 +170,158 @@ fn human_yield_enabled() -> bool {
 }
 
 const HUMAN_POINTER_YIELD_PX: f64 = 64.0;
+
+/// Manages a short, non-intrusive foreground input burst on a target window.
+///
+/// - No-op when `active_mode != ExecutionMode::Foreground` (0 ms overhead, never touches focus or
+///   cursor in background mode).
+/// - Snapshots the user's current foreground window right before the first input action (never
+///   while the LLM is thinking or waiting).
+/// - Focuses the target window only for the brief input burst, propagating `PermissionDenied`
+///   without stealing focus.
+/// - Yields immediately (`Err(...)`) if the user physically moves the mouse (`> 64 px`,
+///   `ZEROFRAME_HUMAN_YIELD=0` opt-out) or switches away from the target window mid-burst.
+/// - Restores the user's previous foreground window in `finish()` unless `keep_focus` is enabled
+///   or the user switched windows themselves.
+#[derive(Debug, Default)]
+pub struct ForegroundBurst {
+    active: bool,
+    keep_focus: bool,
+    prev_focus: Option<(u64, u32)>,
+    target_pid: Option<u32>,
+    track_human_yield: bool,
+    expected_cursor: Option<Point>,
+    inputs_sent: u32,
+}
+
+impl ForegroundBurst {
+    pub fn new(keep_focus: bool) -> Self {
+        Self {
+            keep_focus,
+            ..Self::default()
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(keep_focus_enabled())
+    }
+
+    /// Arm physical cursor movement detection before a non-input action (such as `wait`) inside a
+    /// turn or batch, without focusing any window.
+    pub fn arm_cursor_watch(
+        &mut self,
+        platform: &Arc<dyn DesktopPlatform>,
+        active_mode: ExecutionMode,
+    ) {
+        if active_mode != ExecutionMode::Foreground || self.expected_cursor.is_some() {
+            return;
+        }
+        self.track_human_yield = human_yield_enabled();
+        if self.track_human_yield {
+            self.expected_cursor = platform.cursor_position().ok();
+        }
+    }
+
+    /// Check whether the user physically moved the mouse (`> 64 px`) since our last snapshot.
+    pub fn check_human_yield(
+        &self,
+        platform: &Arc<dyn DesktopPlatform>,
+    ) -> Result<(), String> {
+        if self.track_human_yield
+            && let (Some(prev), Ok(now)) = (self.expected_cursor, platform.cursor_position())
+        {
+            let moved = ((now.x - prev.x).powi(2) + (now.y - prev.y).powi(2)).sqrt();
+            if moved > HUMAN_POINTER_YIELD_PX {
+                return Err(format!(
+                    "{INPUT_BLOCKED}: user moved the mouse ({moved:.0} px) — yielding control (human input active)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Call immediately before executing an input action.
+    pub async fn before_input(
+        &mut self,
+        platform: &Arc<dyn DesktopPlatform>,
+        target: &CaptureTarget,
+        active_mode: ExecutionMode,
+    ) -> Result<(), String> {
+        if active_mode != ExecutionMode::Foreground {
+            return Ok(());
+        }
+        // Check if the user moved the mouse since we armed/completed the previous action.
+        self.check_human_yield(platform)?;
+
+        // If we already borrowed focus earlier in this burst and the user manually switched away
+        // to another app, yield cleanly instead of wrestling focus back from them.
+        if self.active
+            && self.inputs_sent > 0
+            && let Some(tp) = self.target_pid
+            && platform.foreground_pid() != Some(tp)
+        {
+            return Err(format!(
+                "{INPUT_BLOCKED}: user switched away from the target window — yielding control (human input active)"
+            ));
+        }
+
+        if !self.active {
+            let win = resolve_target_window(platform.as_ref(), target).ok().flatten();
+            if !self.keep_focus {
+                self.prev_focus = capture_user_focus(platform, win.as_ref(), ExecutionMode::Foreground);
+            }
+            self.target_pid = win.as_ref().map(|w| w.pid);
+            if let Some(ref w) = win
+                && platform.foreground_pid() != Some(w.pid)
+            {
+                match platform.focus_window(w.window_id, w.pid).await {
+                    Ok(()) => {
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                        self.active = true;
+                    }
+                    Err(e @ PlatformError::PermissionDenied(_)) => {
+                        return Err(e.to_string());
+                    }
+                    Err(_) => {
+                        // Let `guard_foreground` produce the standard blocked error message.
+                        return Ok(());
+                    }
+                }
+            } else {
+                self.active = true;
+            }
+            self.track_human_yield = human_yield_enabled();
+            if self.track_human_yield {
+                self.expected_cursor = platform.cursor_position().ok();
+            }
+        }
+        Ok(())
+    }
+
+    /// Call immediately after executing an input action to refresh the expected cursor location.
+    pub fn after_input(&mut self, platform: &Arc<dyn DesktopPlatform>) {
+        if !self.active {
+            return;
+        }
+        self.inputs_sent += 1;
+        if self.track_human_yield {
+            self.expected_cursor = platform.cursor_position().ok();
+        }
+    }
+
+    /// End the foreground burst and hand focus back to the user's previous window (unless
+    /// `keep_focus` is set or the user switched windows themselves).
+    pub async fn finish(&mut self, platform: &Arc<dyn DesktopPlatform>) {
+        if self.active {
+            restore_user_focus(platform, self.prev_focus.take(), self.target_pid).await;
+        }
+        self.active = false;
+        self.prev_focus = None;
+        self.target_pid = None;
+        self.expected_cursor = None;
+        self.inputs_sent = 0;
+    }
+}
 
 /// Snapshot the user's current foreground window before a foreground batch so focus can be
 /// returned once the batch (and post-action screenshot) finishes.
@@ -207,7 +367,118 @@ pub async fn execute_batch(
     credit: &mut WaitBudget,
     stop: &AtomicBool,
     step: u32,
+    trace: Option<&mut TestTraceRecorder>,
+) -> BatchOutcome {
+    execute_batch_with_focus(
+        platform,
+        ctx,
+        actions,
+        credit,
+        stop,
+        step,
+        trace,
+        keep_focus_enabled(),
+    )
+    .await
+}
+
+/// Like [`execute_batch`], with explicit control over whether a foreground fallback burst keeps
+/// focus on the target window afterwards (default `false` restores the user's previous window).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_batch_with_focus(
+    platform: &Arc<dyn DesktopPlatform>,
+    ctx: &ExecutionContext,
+    actions: &[Action],
+    credit: &mut WaitBudget,
+    stop: &AtomicBool,
+    step: u32,
     mut trace: Option<&mut TestTraceRecorder>,
+    keep_focus: bool,
+) -> BatchOutcome {
+    if ctx.mode == ExecutionMode::Auto {
+        let bg_ctx = ExecutionContext {
+            mode: ExecutionMode::Background,
+            ..ctx.clone()
+        };
+        let mut bg = execute_single_batch(
+            platform,
+            &bg_ctx,
+            actions,
+            credit,
+            stop,
+            step,
+            trace.as_deref_mut(),
+            None,
+            false,
+        )
+        .await;
+        bg.effective_mode = Some(ExecutionMode::Background);
+        let should_degrade = bg.screen_changed == Some(false)
+            && !bg.stopped
+            && bg.terminal.is_none()
+            && bg.outcomes.iter().all(|o| o.ok);
+        if !should_degrade {
+            return bg;
+        }
+
+        // Background input demonstrably had no visible effect: degrade to a brief foreground burst
+        // that restores the user's previous foreground window & cursor right after this batch.
+        tracing::info!(
+            "background batch produced no visible reaction; automatically degrading to gentle foreground burst"
+        );
+        let fg_ctx = ExecutionContext {
+            mode: ExecutionMode::Foreground,
+            ..ctx.clone()
+        };
+        let mut burst = ForegroundBurst::new(keep_focus);
+        let mut fg = execute_single_batch(
+            platform,
+            &fg_ctx,
+            actions,
+            credit,
+            stop,
+            step,
+            trace.as_deref_mut(),
+            Some(&mut burst),
+            true,
+        )
+        .await;
+        burst.finish(platform).await;
+        fg.degraded_to_foreground = true;
+        fg.effective_mode = Some(ExecutionMode::Foreground);
+        if fg.screen_changed == Some(true) {
+            fg.hint = None;
+        }
+        return fg;
+    }
+
+    let mut res = execute_single_batch(
+        platform,
+        ctx,
+        actions,
+        credit,
+        stop,
+        step,
+        trace,
+        None,
+        false,
+    )
+    .await;
+    res.effective_mode = Some(ctx.mode);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_batch(
+    platform: &Arc<dyn DesktopPlatform>,
+    ctx: &ExecutionContext,
+    actions: &[Action],
+    credit: &mut WaitBudget,
+    stop: &AtomicBool,
+    step: u32,
+    mut trace: Option<&mut TestTraceRecorder>,
+    mut burst: Option<&mut ForegroundBurst>,
+    check_reaction_in_foreground: bool,
 ) -> BatchOutcome {
     let started = Instant::now();
     let mut outcomes = Vec::with_capacity(actions.len());
@@ -235,7 +506,8 @@ pub async fn execute_batch(
         }
     }
 
-    let track_human_yield = ctx.mode == ExecutionMode::Foreground && human_yield_enabled();
+    let track_human_yield =
+        burst.is_none() && ctx.mode == ExecutionMode::Foreground && human_yield_enabled();
     let mut expected_cursor = if track_human_yield {
         platform.cursor_position().ok()
     } else {
@@ -247,7 +519,27 @@ pub async fn execute_batch(
             stopped = true;
             break;
         }
-        if track_human_yield
+        if let Some(ref mut b) = burst {
+            if action.is_input() {
+                if let Err(reason) = b.before_input(platform, &ctx.target, ctx.mode).await {
+                    outcomes.push(ActionOutcome {
+                        dsl: action.to_dsl(),
+                        ok: false,
+                        exec_ms: 0,
+                        wait_saved_ms: 0,
+                        note: None,
+                        error: Some(reason.clone()),
+                        blocked: true,
+                        keyframe: None,
+                    });
+                    failed_reason = Some(reason);
+                    stopped = true;
+                    break;
+                }
+            } else {
+                b.arm_cursor_watch(platform, ctx.mode);
+            }
+        } else if track_human_yield
             && idx > 0
             && action.is_input()
             && let (Some(prev), Ok(now)) = (expected_cursor, platform.cursor_position())
@@ -283,8 +575,12 @@ pub async fn execute_batch(
             trace.as_deref_mut(),
         )
         .await;
-        if track_human_yield && action.is_input() {
-            expected_cursor = platform.cursor_position().ok();
+        if action.is_input() {
+            if let Some(ref mut b) = burst {
+                b.after_input(platform);
+            } else if track_human_yield {
+                expected_cursor = platform.cursor_position().ok();
+            }
         }
 
         if let Action::Checkpoint { label } = action {
@@ -307,7 +603,7 @@ pub async fn execute_batch(
     }
 
     let mut hint = None;
-    let screen_changed = if ctx.mode == ExecutionMode::Background
+    let screen_changed = if (ctx.mode == ExecutionMode::Background || check_reaction_in_foreground)
         && sends_input
         && outcomes.iter().all(|o| o.ok)
     {
@@ -339,6 +635,9 @@ pub async fn execute_batch(
         None
     };
 
+    let no_effect_hint = (ctx.mode == ExecutionMode::Background && screen_changed == Some(false))
+        .then(|| BACKGROUND_NO_EFFECT_HINT.to_string());
+
     BatchOutcome {
         outcomes,
         total_ms: started.elapsed().as_millis() as u64,
@@ -347,7 +646,9 @@ pub async fn execute_batch(
         failed_reason,
         checkpoints,
         screen_changed,
-        hint: hint.or_else(|| (screen_changed == Some(false)).then(|| BACKGROUND_NO_EFFECT_HINT.to_string())),
+        hint: hint.or(no_effect_hint),
+        degraded_to_foreground: false,
+        effective_mode: None,
     }
 }
 
@@ -379,7 +680,7 @@ async fn grab_luma(
 }
 
 fn is_live(mode: ExecutionMode) -> bool {
-    matches!(mode, ExecutionMode::Background | ExecutionMode::Foreground)
+    mode.is_live()
 }
 
 /// If nothing is known yet about how this screen animates by itself (the model answered before
@@ -706,7 +1007,7 @@ pub async fn execute_action(
             note = Some(format!("skipped ({:?} mode)", ctx.mode));
             Ok(())
         }
-        _ if ctx.mode == ExecutionMode::Background => match background_input_for(ctx, action) {
+        _ if ctx.mode.starts_in_background() => match background_input_for(ctx, action) {
             Some(input) => send_background(platform, ctx, input, &mut blocked).await,
             None => Ok(()),
         },

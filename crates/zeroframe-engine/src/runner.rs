@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use zeroframe_core::{
     AnomalyKind, CaptureTarget, CapturedFrame, CursorSpeed, ExecutionMode, ExpectationCheck,
-    TestReport, TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget,
+    TestReport, TestTraceRecorder, TokenUsage, TraceEvent, WaitBudget, changed_share,
 };
 use zeroframe_dsl::{Action, StreamingActionParser};
 use zeroframe_platform::DesktopPlatform;
@@ -14,8 +14,8 @@ use futures_util::StreamExt;
 use uuid::Uuid;
 
 use crate::executor::{
-    ActionOutcome, BACKGROUND_NO_EFFECT_HINT, ExecutionContext, background_input_ignored, bind_target, ensure_target_focused,
-    execute_action, wait_for_screen_stable,
+    ActionOutcome, BACKGROUND_NO_EFFECT_HINT, ExecutionContext, ForegroundBurst,
+    background_input_ignored, bind_target, execute_action, wait_for_screen_stable,
 };
 use crate::prompt::{build_system_prompt, build_user_prompt};
 use crate::claim::{Claim, Next, Refused};
@@ -26,9 +26,12 @@ use crate::typed::TypedText;
 use crate::reviewer::{ReviewInput, ReviewOutput, review};
 use crate::screen::{Reacted, ScreenWatch};
 
-/// How often the screen is sampled while the model thinks, to learn its own animation.
+/// How often the screen is sampled while the model thinks, to learn its own animation and detect
+/// major scene transitions for live session steering / barge-in.
 const THINK_SAMPLE_MS: u64 = 150;
 const MAX_THINK_SAMPLES: u32 = 12;
+/// Fraction of non-ambient cells that must change to trigger live `turn/steer` or mid-reply barge-in.
+const SCENE_JUMP_SHARE: f32 = 0.30;
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -183,6 +186,7 @@ impl AgentRunner {
         let mut typed_text = TypedText::default();
         let mut screen_reactions = 0u32;
         let mut clicks = ClickGuard::new(opts.click_guard);
+        let mut active_mode = opts.mode.initial_effective();
 
         for step in 1..=opts.max_steps {
             last_step = step;
@@ -212,18 +216,23 @@ impl AgentRunner {
 
             // Capture or reuse settled frame from previous turn.
             let cap_start = Instant::now();
-            let frame = match cached_frame.take() {
+            let mut frame = match cached_frame.take() {
                 Some(f) => f,
-                None => {
-                    let f = self
-                        .platform
-                        .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
-                        .await?;
-                    watch.saw(&f.luma);
-                    f
-                }
+                None => match self
+                    .platform
+                    .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
+                    .await
+                {
+                    Ok(f) => {
+                        watch.saw(&f.luma);
+                        f
+                    }
+                    Err(e) => {
+                        self.provider.end_session(&run_id).await;
+                        return Err(e.into());
+                    }
+                },
             };
-            ensure_target_focused(&self.platform, frame.window.as_ref(), opts.mode).await;
             let capture_ms = cap_start.elapsed().as_millis() as u64;
 
             if bound_pid.is_none()
@@ -253,8 +262,37 @@ impl AgentRunner {
             match reacted {
                 Some(false) => {
                     unchanged_streak += 1;
-                    if unchanged_streak >= opts.freeze_threshold_steps
-                        && opts.mode == ExecutionMode::Background
+                    let fallback_threshold = if opts.freeze_threshold_steps > 0 {
+                        opts.freeze_threshold_steps.saturating_sub(1).clamp(1, 2)
+                    } else {
+                        2
+                    };
+                    if opts.mode.allows_foreground_fallback()
+                        && active_mode == ExecutionMode::Background
+                        && taken.never_taken()
+                        && unchanged_streak >= fallback_threshold
+                    {
+                        active_mode = ExecutionMode::Foreground;
+                        unchanged_streak = 0;
+                        let note = format!(
+                            "Background input had no visible effect after {fallback_threshold} step(s); automatically degraded to brief foreground burst mode (focus & cursor restored after each turn)"
+                        );
+                        tracing::info!("{note}");
+                        history.push(format!("[mode] {note}"));
+                        if let Some(ref mut rec) = trace {
+                            let _ = rec.record(&TraceEvent::Action {
+                                step,
+                                dsl: "mode foreground_fallback".into(),
+                                exec_ms: 0,
+                                wait_saved_ms: 0,
+                                ok: true,
+                                error: None,
+                                note: Some(note),
+                            });
+                        }
+                    } else if opts.freeze_threshold_steps > 0
+                        && unchanged_streak >= opts.freeze_threshold_steps
+                        && active_mode == ExecutionMode::Background
                         && taken.never_taken()
                     {
                         summary = background_input_ignored(unchanged_streak);
@@ -268,12 +306,13 @@ impl AgentRunner {
                             });
                         }
                         break;
-                    }
-                    if unchanged_streak >= opts.freeze_threshold_steps {
+                    } else if opts.freeze_threshold_steps > 0
+                        && unchanged_streak >= opts.freeze_threshold_steps
+                    {
                         let mut msg = format!(
                             "Input had no visible effect across {unchanged_streak} consecutive steps (screen's own animation ignored; possible game freeze or blocked input)"
                         );
-                        if opts.mode == ExecutionMode::Background {
+                        if active_mode == ExecutionMode::Background {
                             msg = format!("{msg}. {BACKGROUND_NO_EFFECT_HINT}");
                         }
                         anomalies.push(msg.clone());
@@ -309,8 +348,8 @@ impl AgentRunner {
                 });
             }
 
-            let ctx = ExecutionContext {
-                mode: opts.mode,
+            let mut ctx = ExecutionContext {
+                mode: active_mode,
                 coord_space,
                 cursor_speed: opts.cursor_speed,
                 typing_interval_us: opts.typing_interval_us,
@@ -329,6 +368,7 @@ impl AgentRunner {
                 max_tokens: 400,
                 temperature: 0.1,
                 thorough: false,
+                session_id: Some(run_id.clone()),
             };
 
             let req_started = Instant::now();
@@ -365,6 +405,10 @@ impl AgentRunner {
             sampler.tick().await;
             let mut samples = 0u32;
             let mut stream_done = false;
+            let live_session = self.provider.supports_live_session();
+            let mut steered_this_turn = false;
+            let mut barged_in = false;
+            let mut burst = ForegroundBurst::from_env();
 
             while !end_reply {
                 let actions;
@@ -375,19 +419,62 @@ impl AgentRunner {
                     actions = parser.finish();
                     end_reply = true;
                 } else {
+                    let want_sample = (samples < MAX_THINK_SAMPLES && watch.is_learning())
+                        || (live_session && (step_inputs > 0 || !steered_this_turn));
                     let chunk = tokio::select! {
                         biased;
                         chunk = stream.next() => chunk,
-                        _ = sampler.tick(), if samples < MAX_THINK_SAMPLES && watch.is_learning() => {
-                            // While the model thinks and nothing has been sent, watch the screen
-                            // animate by itself.
-                            samples += 1;
+                        _ = sampler.tick(), if want_sample => {
+                            // While the model thinks or streams, learn ambient animation and
+                            // react to major scene jumps via `turn/steer` or mid-reply barge-in.
                             if let Ok(f) = self
                                 .platform
                                 .capture(&opts.target, opts.max_image_width, opts.jpeg_quality)
                                 .await
                             {
-                                watch.saw(&f.luma);
+                                if step_inputs == 0 {
+                                    if live_session && !steered_this_turn {
+                                        let share = changed_share(&frame.luma, &f.luma, watch.ambient().as_ref());
+                                        if share >= SCENE_JUMP_SHARE
+                                            && self
+                                                .provider
+                                                .steer_session(
+                                                    &run_id,
+                                                    std::slice::from_ref(&f.jpeg),
+                                                    "The screen changed significantly while you were thinking. Ignore stale elements from the earlier screenshot and act on this updated screenshot instead.",
+                                                )
+                                                .await
+                                                .unwrap_or(false)
+                                        {
+                                            steered_this_turn = true;
+                                            watch.discard_learning(false);
+                                            watch.begin(&f.luma);
+                                            ctx.mapping = f.mapping;
+                                            frame = f;
+                                            keyframes.observed(step, &frame, watch.ambient().as_ref());
+                                            history.push(
+                                                "[steer] screen changed while thinking; pushed updated screenshot into active turn"
+                                                    .into(),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    if samples < MAX_THINK_SAMPLES && watch.is_learning() {
+                                        samples += 1;
+                                        watch.saw(&f.luma);
+                                    }
+                                } else if live_session {
+                                    let share = changed_share(&frame.luma, &f.luma, watch.ambient().as_ref());
+                                    if share >= SCENE_JUMP_SHARE {
+                                        barged_in = true;
+                                        cached_frame = Some(f);
+                                        history.push(
+                                            "[barge-in] scene changed mid-reply; interrupted stale follow-up actions"
+                                                .into(),
+                                        );
+                                        break;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -464,16 +551,46 @@ impl AgentRunner {
                     typed_text
                         .before_action(&self.platform, &ctx, &action, step, &stop, &mut keyframes, trace.as_mut())
                         .await;
-                    let mut outcome = execute_action(
-                        &self.platform,
-                        moved_ctx.as_ref().unwrap_or(&ctx),
-                        &action,
-                        &mut credit,
-                        &stop,
-                        step,
-                        trace.as_mut(),
-                    )
-                    .await;
+                    let mut outcome = if action.is_input() {
+                        match burst.before_input(&self.platform, &ctx.target, active_mode).await {
+                            Ok(()) => {
+                                let out = execute_action(
+                                    &self.platform,
+                                    moved_ctx.as_ref().unwrap_or(&ctx),
+                                    &action,
+                                    &mut credit,
+                                    &stop,
+                                    step,
+                                    trace.as_mut(),
+                                )
+                                .await;
+                                burst.after_input(&self.platform);
+                                out
+                            }
+                            Err(reason) => ActionOutcome {
+                                dsl: action.to_dsl(),
+                                ok: false,
+                                exec_ms: 0,
+                                wait_saved_ms: 0,
+                                note: None,
+                                error: Some(reason),
+                                blocked: true,
+                                keyframe: None,
+                            },
+                        }
+                    } else {
+                        burst.arm_cursor_watch(&self.platform, active_mode);
+                        execute_action(
+                            &self.platform,
+                            moved_ctx.as_ref().unwrap_or(&ctx),
+                            &action,
+                            &mut credit,
+                            &stop,
+                            step,
+                            trace.as_mut(),
+                        )
+                        .await
+                    };
                     if action.is_input() {
                         clicks.sent(planned, &outcome, trace.as_mut());
                         taken.sent(&action);
@@ -540,6 +657,7 @@ impl AgentRunner {
                 keyframes.learned(watch.ambient().as_ref());
             }
             if let Some(claim) = claimed.filter(|_| !finished_run) {
+                burst.finish(&self.platform).await;
                 let (fresh, review) = self
                     .verify(&opts, &checks, &facts, &keyframes, &watch, &anomalies, &input_log, step, &mut trace, &mut token_usage)
                     .await;
@@ -587,11 +705,13 @@ impl AgentRunner {
             }
 
             if finished_run {
+                burst.finish(&self.platform).await;
                 break;
             }
 
             // Adaptive screen settling: wait only until motion stops, reusing the settled frame!
             if step_actions > 0
+                && !barged_in
                 && let Ok(settled) = wait_for_screen_stable(
                     &self.platform,
                     &ctx,
@@ -602,7 +722,11 @@ impl AgentRunner {
             {
                 cached_frame = Some(settled);
             }
+            // Hand focus back to the user while the model thinks on the next turn.
+            burst.finish(&self.platform).await;
         }
+
+        self.provider.end_session(&run_id).await;
 
         if summary.is_empty() {
             summary = format!(

@@ -2,7 +2,13 @@
 //!
 //! `codex exec` starts Codex anew for every request, with every tool server the user configured, and
 //! hands over the answer only when it is complete. The app server is started once, without tools,
-//! and streams its answers. Every request gets a thread of its own, so none sees another's.
+//! and streams its answers.
+//!
+//! - Independent requests (`session_id = None`, such as reviews) always get a fresh ephemeral thread
+//!   so nothing leaks from a tester into a reviewer.
+//! - Stateful runs (`session_id = Some(run_id)`) reuse one persistent ephemeral thread across all
+//!   turns of the run to hit OpenAI prompt-prefix caching, avoid repeated `thread/start` round-trips,
+//!   support mid-turn `turn/steer` image updates, and settle `turn/interrupt` cleanly on barge-in.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,8 +17,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
@@ -23,6 +29,10 @@ use crate::{ProviderError, Result, TextStream};
 /// Time for anything but the model's answer.
 const REPLY: Duration = Duration::from_secs(30);
 const ANSWER: Duration = Duration::from_secs(180);
+/// Wait cap for `turn/interrupt` to settle before evicting a reusable thread.
+const INTERRUPT_SETTLE: Duration = Duration::from_millis(1500);
+
+type BoxWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub(crate) fn failed(detail: impl Into<String>) -> ProviderError {
     ProviderError::CliFailed { program: "codex".into(), detail: detail.into() }
@@ -55,15 +65,30 @@ struct Waiting {
     threads: HashMap<String, mpsc::UnboundedSender<Note>>,
 }
 
+#[derive(Default)]
+struct SessionSlot {
+    /// Serializes turns on the same session so an interrupted turn finishes settling before the
+    /// next `turn/start` fires on the same thread.
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Cached Codex `threadId` for this session (`None` before turn 1 or after eviction).
+    thread_id: Mutex<Option<String>>,
+    /// Active `(threadId, turnId)` while a turn is running (for `turn/steer`).
+    active_turn: Mutex<Option<(String, String)>>,
+    /// Temporary JPEGs written by `turn/steer`, cleaned up when the turn ends.
+    steer_shots: Mutex<Vec<PathBuf>>,
+}
+
 pub(crate) struct CodexServer {
     /// Closing it ends Codex, so nobody else may keep it.
-    stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
+    stdin: Arc<tokio::sync::Mutex<BoxWriter>>,
     waiting: Arc<Mutex<Waiting>>,
+    sessions: Mutex<HashMap<String, Arc<SessionSlot>>>,
     next_id: AtomicU64,
+    shot_seq: AtomicU64,
     /// Switches the user's tool servers, apps and plugins off for our threads.
     no_tools: Value,
     dir: PathBuf,
-    _child: Child,
+    _child: Option<Child>,
 }
 
 impl Drop for CodexServer {
@@ -95,10 +120,25 @@ impl CodexServer {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(failed("no connection to it"));
         };
+        Self::start_with_io(Box::new(stdin), stdout, dir, Some(child), Some(complaint)).await
+    }
+
+    async fn start_with_io<R>(
+        stdin: BoxWriter,
+        stdout: R,
+        dir: PathBuf,
+        child: Option<Child>,
+        complaint: Option<Arc<Mutex<String>>>,
+    ) -> Result<Self>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
         let mut server = Self {
             stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
             waiting: Arc::default(),
+            sessions: Mutex::default(),
             next_id: AtomicU64::new(1),
+            shot_seq: AtomicU64::new(1),
             no_tools: Value::Null,
             dir,
             _child: child,
@@ -108,9 +148,14 @@ impl CodexServer {
         let me = json!({"name": "zeroframe", "title": "ZeroFrame", "version": env!("CARGO_PKG_VERSION")});
         if let Err(e) = server.request("initialize", json!({"clientInfo": me})).await {
             // What it said last tells more than that it quit.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let complaint = complaint.lock().unwrap().clone();
-            return Err(if complaint.is_empty() { e } else { failed(complaint) });
+            if let Some(complaint) = complaint {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let text = complaint.lock().unwrap().clone();
+                if !text.is_empty() {
+                    return Err(failed(text));
+                }
+            }
+            return Err(e);
         }
         send(&server.stdin, &json!({"method": "initialized"})).await?;
 
@@ -158,8 +203,7 @@ impl CodexServer {
         let _ = send(&self.stdin, &json!({"id": id, "method": method, "params": params})).await;
     }
 
-    /// The answer to one prompt, as it is written.
-    pub(crate) async fn ask(self: Arc<Self>, model: Option<&str>, prompt: String, images: &[Vec<u8>], effort: String) -> Result<TextStream> {
+    async fn start_thread(&self, model: Option<&str>) -> Result<String> {
         let mut params = json!({
             "ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never",
             "cwd": self.dir, "config": self.no_tools,
@@ -168,22 +212,58 @@ impl CodexServer {
             params["model"] = model.into();
         }
         let thread = self.request("thread/start", params).await?;
-        let thread = thread["thread"]["id"].as_str().ok_or_else(|| failed("it started no thread"))?.to_string();
+        thread["thread"]["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| failed("it started no thread"))
+    }
+
+    async fn write_shots(&self, prefix: &str, images: &[Vec<u8>]) -> Result<(Vec<Value>, Vec<PathBuf>)> {
+        let mut shots = Vec::with_capacity(images.len());
+        let mut input = Vec::with_capacity(images.len() + 1);
+        for jpeg in images {
+            let seq = self.shot_seq.fetch_add(1, Ordering::Relaxed);
+            let shot = self.dir.join(format!("{prefix}-{seq}.jpg"));
+            if let Err(e) = tokio::fs::write(&shot, jpeg).await {
+                for s in &shots {
+                    let _ = tokio::fs::remove_file(s).await;
+                }
+                return Err(failed(e.to_string()));
+            }
+            input.push(json!({"type": "localImage", "path": shot}));
+            shots.push(shot);
+        }
+        Ok((input, shots))
+    }
+
+    fn format_full_prompt(system: &str, user: &str) -> String {
+        format!(
+            "{system}\n\nDo not run commands or read files. Reply only in the format asked for.\n\n{user}"
+        )
+    }
+
+    fn format_followup_prompt(user: &str) -> String {
+        format!("{user}\n\nReply only in the format asked for.")
+    }
+
+    /// The answer to one isolated prompt (no session reuse; unsubscribes immediately).
+    #[cfg(all(test, unix))]
+    pub(crate) async fn ask(self: Arc<Self>, model: Option<&str>, prompt: String, images: &[Vec<u8>], effort: String) -> Result<TextStream> {
+        self.ask_isolated(model, prompt, images, effort).await
+    }
+
+    async fn ask_isolated(self: Arc<Self>, model: Option<&str>, prompt: String, images: &[Vec<u8>], effort: String) -> Result<TextStream> {
+        let thread = self.start_thread(model).await?;
         let (note_tx, mut notes) = mpsc::unbounded_channel();
         self.waiting.lock().unwrap().threads.insert(thread.clone(), note_tx);
 
-        let mut shots = Vec::with_capacity(images.len());
-        let mut input = Vec::new();
-        for (i, jpeg) in images.iter().enumerate() {
-            let shot = self.dir.join(format!("{thread}-{}.jpg", i + 1));
-            let written = tokio::fs::write(&shot, jpeg).await;
-            input.push(json!({"type": "localImage", "path": shot}));
-            shots.push(shot);
-            if let Err(e) = written {
-                self.finish(&thread, &shots).await;
-                return Err(failed(e.to_string()));
+        let (mut input, shots) = match self.write_shots(&thread, images).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.finish_ephemeral(&thread, &[]).await;
+                return Err(e);
             }
-        }
+        };
         input.push(json!({"type": "text", "text": prompt}));
         let started = self.request("turn/start", json!({"threadId": thread, "input": input, "effort": effort})).await;
 
@@ -191,7 +271,7 @@ impl CodexServer {
         let turn = match started {
             Ok(reply) => reply["turn"]["id"].clone(),
             Err(e) => {
-                self.finish(&thread, &shots).await;
+                self.finish_ephemeral(&thread, &shots).await;
                 return Err(e);
             }
         };
@@ -208,9 +288,202 @@ impl CodexServer {
                 self.tell("turn/interrupt", json!({"threadId": thread, "turnId": turn})).await;
                 let _ = tx.send(Err(failed(why))).await;
             }
-            self.finish(&thread, &shots).await;
+            self.finish_ephemeral(&thread, &shots).await;
         });
         Ok(Box::pin(tokio_stream_from_rx(rx)))
+    }
+
+    /// Answer a request, optionally reusing one persistent thread across turns of `session_id`.
+    pub(crate) async fn ask_session(
+        self: Arc<Self>,
+        session_id: Option<&str>,
+        model: Option<&str>,
+        system: &str,
+        user: &str,
+        images: &[Vec<u8>],
+        effort: String,
+    ) -> Result<TextStream> {
+        let Some(session_id) = session_id else {
+            return self
+                .ask_isolated(model, Self::format_full_prompt(system, user), images, effort)
+                .await;
+        };
+
+        let slot = {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(SessionSlot::default()))
+                .clone()
+        };
+
+        // Serialize turns on the same session so an earlier `turn/interrupt` settles before the
+        // next `turn/start` runs on the same thread.
+        let turn_guard = slot.turn_lock.clone().lock_owned().await;
+
+        let cached_thread = slot.thread_id.lock().unwrap().clone();
+        let mut reused = cached_thread.is_some();
+        let mut thread = match cached_thread {
+            Some(tid) => tid,
+            None => {
+                let tid = self.start_thread(model).await?;
+                *slot.thread_id.lock().unwrap() = Some(tid.clone());
+                tid
+            }
+        };
+
+        let (note_tx, mut notes) = mpsc::unbounded_channel();
+        self.waiting.lock().unwrap().threads.insert(thread.clone(), note_tx);
+
+        let prompt = if reused {
+            Self::format_followup_prompt(user)
+        } else {
+            Self::format_full_prompt(system, user)
+        };
+        let (mut input, mut shots) = match self.write_shots(&thread, images).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.waiting.lock().unwrap().threads.remove(&thread);
+                return Err(e);
+            }
+        };
+        input.push(json!({"type": "text", "text": prompt}));
+
+        let mut started = self
+            .request("turn/start", json!({"threadId": thread, "input": input, "effort": effort}))
+            .await;
+
+        // If a reused thread expired server-side, transparently open a fresh thread once.
+        if started.is_err() && reused {
+            self.finish_ephemeral(&thread, &shots).await;
+            *slot.thread_id.lock().unwrap() = None;
+            reused = false;
+            thread = self.start_thread(model).await?;
+            *slot.thread_id.lock().unwrap() = Some(thread.clone());
+            let (new_tx, new_notes) = mpsc::unbounded_channel();
+            notes = new_notes;
+            self.waiting.lock().unwrap().threads.insert(thread.clone(), new_tx);
+            let (mut retry_input, retry_shots) = match self.write_shots(&thread, images).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.waiting.lock().unwrap().threads.remove(&thread);
+                    return Err(e);
+                }
+            };
+            shots = retry_shots;
+            retry_input.push(json!({"type": "text", "text": Self::format_full_prompt(system, user)}));
+            started = self
+                .request("turn/start", json!({"threadId": thread, "input": retry_input, "effort": effort}))
+                .await;
+        }
+        let _ = reused;
+
+        let (tx, rx) = mpsc::channel::<Result<String>>(64);
+        let turn_id = match started {
+            Ok(reply) => reply["turn"]["id"].as_str().unwrap_or_default().to_string(),
+            Err(e) => {
+                self.finish_ephemeral(&thread, &shots).await;
+                *slot.thread_id.lock().unwrap() = None;
+                return Err(e);
+            }
+        };
+        *slot.active_turn.lock().unwrap() = Some((thread.clone(), turn_id.clone()));
+
+        tokio::spawn(async move {
+            let _turn_guard = turn_guard;
+            let end = tokio::select! {
+                end = tokio::time::timeout(ANSWER, relay(&mut notes, &tx)) => end.unwrap_or(Err("timed out".into())),
+                // Caller dropped stream early (e.g. scene-change barge-in or click guard hold).
+                _ = tx.closed() => Err("stopped".into()),
+            };
+            *slot.active_turn.lock().unwrap() = None;
+
+            let keep_thread = match end {
+                Ok(()) => true,
+                Err(mut why) => {
+                    self.tell("turn/interrupt", json!({"threadId": thread, "turnId": turn_id})).await;
+                    if why == "stopped" {
+                        // Wait briefly for the server to finish interrupting so the same thread
+                        // can be reused cleanly on the next turn without racing.
+                        drain_until_done(&mut notes, INTERRUPT_SETTLE).await
+                    } else {
+                        if why.contains("model") && why.contains("not supported") {
+                            why.push_str(&self.models().await);
+                        }
+                        let _ = tx.send(Err(failed(why))).await;
+                        false
+                    }
+                }
+            };
+
+            let extra_shots: Vec<PathBuf> = std::mem::take(&mut *slot.steer_shots.lock().unwrap());
+            self.waiting.lock().unwrap().threads.remove(&thread);
+            for shot in shots.into_iter().chain(extra_shots) {
+                let _ = tokio::fs::remove_file(shot).await;
+            }
+            if !keep_thread {
+                {
+                    let mut tid = slot.thread_id.lock().unwrap();
+                    if tid.as_deref() == Some(thread.as_str()) {
+                        *tid = None;
+                    }
+                }
+                self.tell("thread/unsubscribe", json!({"threadId": thread})).await;
+            }
+        });
+        Ok(Box::pin(tokio_stream_from_rx(rx)))
+    }
+
+    /// Push a fresh screenshot + steering instruction into an in-flight turn via `turn/steer`.
+    pub(crate) async fn steer(&self, session_id: &str, images: &[Vec<u8>], note: &str) -> Result<bool> {
+        let slot = match self.sessions.lock().unwrap().get(session_id).cloned() {
+            Some(s) => s,
+            None => return Ok(false),
+        };
+        let Some((thread_id, turn_id)) = slot.active_turn.lock().unwrap().clone() else {
+            return Ok(false);
+        };
+        if turn_id.is_empty() {
+            return Ok(false);
+        }
+        let (mut input, shots) = self.write_shots(&format!("steer-{thread_id}"), images).await?;
+        input.push(json!({"type": "text", "text": note}));
+        slot.steer_shots.lock().unwrap().extend(shots);
+
+        match self
+            .request(
+                "turn/steer",
+                json!({
+                    "threadId": thread_id,
+                    "expectedTurnId": turn_id,
+                    "input": input,
+                }),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                tracing::debug!(session_id, "codex turn/steer declined: {e}");
+                Ok(false)
+            }
+        }
+    }
+
+    /// Close and unsubscribe the persistent thread associated with `session_id`.
+    pub(crate) async fn end_session(&self, session_id: &str) {
+        let Some(slot) = self.sessions.lock().unwrap().remove(session_id) else {
+            return;
+        };
+        let _guard = slot.turn_lock.lock().await;
+        let thread = slot.thread_id.lock().unwrap().take();
+        let extra_shots: Vec<PathBuf> = std::mem::take(&mut *slot.steer_shots.lock().unwrap());
+        for shot in extra_shots {
+            let _ = tokio::fs::remove_file(shot).await;
+        }
+        if let Some(tid) = thread {
+            self.waiting.lock().unwrap().threads.remove(&tid);
+            self.tell("thread/unsubscribe", json!({"threadId": tid})).await;
+        }
     }
 
     /// What to do when the account may not use the model.
@@ -224,13 +497,26 @@ impl CodexServer {
         format!(" (this account can use: {}; choose one with --model codex-cli:{first}, or sign in with another account)", ids.join(", "))
     }
 
-    async fn finish(&self, thread: &str, shots: &[PathBuf]) {
+    async fn finish_ephemeral(&self, thread: &str, shots: &[PathBuf]) {
         self.waiting.lock().unwrap().threads.remove(thread);
         for shot in shots {
             let _ = tokio::fs::remove_file(shot).await;
         }
         self.tell("thread/unsubscribe", json!({"threadId": thread})).await;
     }
+}
+
+async fn drain_until_done(notes: &mut mpsc::UnboundedReceiver<Note>, cap: Duration) -> bool {
+    tokio::time::timeout(cap, async {
+        while let Some(note) = notes.recv().await {
+            if matches!(note, Note::Done(_)) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Pass on the text of the answer until the turn ends.
@@ -264,14 +550,17 @@ async fn relay(notes: &mut mpsc::UnboundedReceiver<Note>, tx: &mpsc::Sender<Resu
     Err("it has quit".into())
 }
 
-async fn send(stdin: &tokio::sync::Mutex<ChildStdin>, message: &Value) -> Result<()> {
+async fn send(stdin: &tokio::sync::Mutex<BoxWriter>, message: &Value) -> Result<()> {
     let mut stdin = stdin.lock().await;
     let line = format!("{message}\n");
     stdin.write_all(line.as_bytes()).await.map_err(|e| failed(e.to_string()))?;
     stdin.flush().await.map_err(|e| failed(e.to_string()))
 }
 
-async fn listen(stdout: ChildStdout, waiting: Arc<Mutex<Waiting>>, stdin: Weak<tokio::sync::Mutex<ChildStdin>>) {
+async fn listen<R>(stdout: R, waiting: Arc<Mutex<Waiting>>, stdin: Weak<tokio::sync::Mutex<BoxWriter>>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
@@ -456,5 +745,212 @@ done
         let signed_out = CodexServer::start(&fake(&dir, r#"{"account":null,"requiresOpenaiAuth":true}"#, "")).await;
         assert!(matches!(signed_out, Err(ProviderError::MissingCredentials { hint, .. }) if hint.contains("codex login")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn collect_stream(mut s: TextStream) -> std::result::Result<String, String> {
+        let mut out = String::new();
+        while let Some(item) = s.next().await {
+            out.push_str(&item.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Cross-platform in-memory fake `codex app-server` over `tokio::io::duplex`.
+    async fn start_mock_server(
+        hold_turn_until_interrupt: bool,
+    ) -> (Arc<CodexServer>, Arc<Mutex<Vec<Value>>>) {
+        let (client_in, server_read) = tokio::io::duplex(64 * 1024);
+        let (mut server_write, client_out) = tokio::io::duplex(64 * 1024);
+        let log: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let log_srv = log.clone();
+
+        async fn send_reply(w: &mut tokio::io::DuplexStream, v: Value) {
+            let s = format!("{v}\n");
+            let _ = w.write_all(s.as_bytes()).await;
+            let _ = w.flush().await;
+        }
+
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(server_read).lines();
+            let mut thread_n = 0u64;
+            let mut turn_n = 0u64;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                log_srv.lock().unwrap().push(msg.clone());
+                let id = msg.get("id").and_then(Value::as_u64);
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        if let Some(id) = id {
+                            send_reply(&mut server_write, json!({"id": id, "result": {}})).await;
+                        }
+                    }
+                    "account/read" => {
+                        if let Some(id) = id {
+                            send_reply(&mut server_write, json!({"id": id, "result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}})).await;
+                        }
+                    }
+                    "config/read" => {
+                        if let Some(id) = id {
+                            send_reply(&mut server_write, json!({"id": id, "result": {"config": {}}})).await;
+                        }
+                    }
+                    "thread/start" => {
+                        thread_n += 1;
+                        if let Some(id) = id {
+                            send_reply(&mut server_write, json!({"id": id, "result": {"thread": {"id": format!("t{thread_n}")}}})).await;
+                        }
+                    }
+                    "turn/start" => {
+                        turn_n += 1;
+                        let tid = msg["params"]["threadId"].as_str().unwrap_or("t1").to_string();
+                        let uid = format!("u{turn_n}");
+                        if let Some(id) = id {
+                            send_reply(&mut server_write, json!({"id": id, "result": {"turn": {"id": uid}}})).await;
+                        }
+                        send_reply(&mut server_write, json!({"method": "item/agentMessage/delta", "params": {"threadId": tid, "itemId": format!("m{turn_n}"), "delta": format!("click {turn_n}00 500\n")}})).await;
+                        if !(hold_turn_until_interrupt && turn_n == 1) {
+                            send_reply(&mut server_write, json!({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": uid, "status": "completed"}}})).await;
+                        }
+                    }
+                    "turn/steer" => {
+                        if let Some(id) = id {
+                            send_reply(&mut server_write, json!({"id": id, "result": {"ok": true}})).await;
+                        }
+                    }
+                    "turn/interrupt" => {
+                        let tid = msg["params"]["threadId"].as_str().unwrap_or("t1").to_string();
+                        let uid = msg["params"]["turnId"].as_str().unwrap_or("u1").to_string();
+                        send_reply(&mut server_write, json!({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": uid, "status": "interrupted"}}})).await;
+                    }
+                    _ => {
+                        if let Some(id) = id {
+                            send_reply(&mut server_write, json!({"id": id, "result": {}})).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("zf-codex-duplex-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = CodexServer::start_with_io(Box::new(client_in), client_out, dir, None, None)
+            .await
+            .unwrap();
+        (Arc::new(server), log)
+    }
+
+    #[tokio::test]
+    async fn reuses_one_thread_per_session_and_isolates_reviews() {
+        let (server, log) = start_mock_server(false).await;
+
+        let s1 = server
+            .clone()
+            .ask_session(Some("run-1"), Some("gpt-5.6-terra"), "SYS_PROMPT", "step 1", &[b"img1".to_vec()], "low".into())
+            .await
+            .unwrap();
+        assert_eq!(collect_stream(s1).await.unwrap(), "click 100 500\n");
+
+        let s2 = server
+            .clone()
+            .ask_session(Some("run-1"), Some("gpt-5.6-terra"), "SYS_PROMPT", "step 2", &[b"img2".to_vec()], "low".into())
+            .await
+            .unwrap();
+        assert_eq!(collect_stream(s2).await.unwrap(), "click 200 500\n");
+
+        // Independent reviewer call (`session_id = None`) gets its own isolated thread.
+        let rev = server
+            .clone()
+            .ask_session(None, Some("gpt-5.6-terra"), "REVIEW_SYS", "check", &[b"sheet".to_vec()], "medium".into())
+            .await
+            .unwrap();
+        assert_eq!(collect_stream(rev).await.unwrap(), "click 300 500\n");
+
+        server.end_session("run-1").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let msgs = log.lock().unwrap().clone();
+        let thread_starts: Vec<_> = msgs.iter().filter(|m| m["method"] == "thread/start").collect();
+        assert_eq!(thread_starts.len(), 2, "expected 1 reused thread for run-1 + 1 isolated thread for review: {msgs:#?}");
+
+        let turn_starts: Vec<_> = msgs.iter().filter(|m| m["method"] == "turn/start").collect();
+        assert_eq!(turn_starts.len(), 3);
+        assert_eq!(turn_starts[0]["params"]["threadId"], "t1");
+        assert_eq!(turn_starts[1]["params"]["threadId"], "t1");
+        assert_eq!(turn_starts[2]["params"]["threadId"], "t2");
+
+        // Turn 1 carries the full system prompt; Turn 2 omits it to hit prefix cache.
+        let t1_text = turn_starts[0]["params"]["input"][1]["text"].as_str().unwrap();
+        let t2_text = turn_starts[1]["params"]["input"][1]["text"].as_str().unwrap();
+        assert!(t1_text.contains("SYS_PROMPT") && t1_text.contains("step 1"), "{t1_text}");
+        assert!(!t2_text.contains("SYS_PROMPT") && t2_text.contains("step 2"), "{t2_text}");
+
+        let unsubs: Vec<_> = msgs
+            .iter()
+            .filter(|m| m["method"] == "thread/unsubscribe")
+            .map(|m| m["params"]["threadId"].as_str().unwrap().to_string())
+            .collect();
+        assert!(unsubs.contains(&"t1".to_string()) && unsubs.contains(&"t2".to_string()), "{unsubs:?}");
+    }
+
+    #[tokio::test]
+    async fn steers_active_turn_and_settles_interrupt_before_reusing_thread() {
+        let (server, log) = start_mock_server(true).await;
+
+        let mut s1 = server
+            .clone()
+            .ask_session(Some("run-2"), None, "SYS", "step 1", &[b"img1".to_vec()], "low".into())
+            .await
+            .unwrap();
+        // Read the first streamed delta while turn 1 remains open on the server.
+        let first = s1.next().await.unwrap().unwrap();
+        assert_eq!(first, "click 100 500\n");
+
+        // Steer the live in-flight turn with a fresh screenshot.
+        let steered = server
+            .steer("run-2", &[b"fresh-img".to_vec()], "scene changed")
+            .await
+            .unwrap();
+        assert!(steered, "expected live turn/steer to succeed");
+
+        // Dropping stream triggers turn/interrupt; server replies turn/completed(interrupted),
+        // keeping t1 warm for turn 2 without racing.
+        drop(s1);
+        let s2 = server
+            .clone()
+            .ask_session(Some("run-2"), None, "SYS", "step 2", &[b"img2".to_vec()], "low".into())
+            .await
+            .unwrap();
+        assert_eq!(collect_stream(s2).await.unwrap(), "click 200 500\n");
+
+        server.end_session("run-2").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let msgs = log.lock().unwrap().clone();
+        let steer_msg = msgs.iter().find(|m| m["method"] == "turn/steer").expect("turn/steer must be sent");
+        assert_eq!(steer_msg["params"]["threadId"], "t1");
+        assert_eq!(steer_msg["params"]["expectedTurnId"], "u1");
+        assert_eq!(steer_msg["params"]["input"][0]["type"], "localImage");
+
+        let interrupt_msg = msgs.iter().find(|m| m["method"] == "turn/interrupt").expect("turn/interrupt must be sent");
+        assert_eq!(interrupt_msg["params"]["threadId"], "t1");
+        assert_eq!(interrupt_msg["params"]["turnId"], "u1");
+
+        // Both turns reused the single thread `t1`.
+        let turn_tids: Vec<_> = msgs
+            .iter()
+            .filter(|m| m["method"] == "turn/start")
+            .map(|m| m["params"]["threadId"].as_str().unwrap())
+            .collect();
+        assert_eq!(turn_tids, vec!["t1", "t1"]);
     }
 }

@@ -192,6 +192,7 @@ async fn ask(
         max_tokens,
         temperature: 0.0,
         thorough: true,
+        session_id: None,
     };
     let mut reply = String::new();
     let error = match stream_with_retry(provider, req).await {

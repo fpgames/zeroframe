@@ -34,8 +34,8 @@ use zeroframe_engine::review::{ReviewMode, checklist, input_log_line, review_log
 use zeroframe_engine::screen::Reacted;
 use zeroframe_engine::taken::TakenInput;
 use zeroframe_engine::{
-    ExecutionContext, KeyframeLog, ScreenWatch, TypedText, bind_target, build_system_prompt,
-    build_user_prompt, ensure_target_focused, execute_action,
+    ActionOutcome, ExecutionContext, ForegroundBurst, KeyframeLog, ScreenWatch, TypedText,
+    bind_target, build_system_prompt, build_user_prompt, execute_action,
     executor::{background_input_ignored, wait_for_screen_stable},
 };
 use zeroframe_platform::DesktopPlatform;
@@ -460,10 +460,32 @@ impl RealtimeAgentRunner {
             });
         }
 
-        // Send initial session configuration over the persistent socket.
+        // Send initial session configuration over the persistent socket and await setup ack so
+        // frame pumps never race ahead of server-side session initialization.
         let system_prompt = build_system_prompt(opts.coord_space, opts.game_testing);
         let setup_msg = encode_session_setup(opts.provider, model, &system_prompt);
         io.send_text(setup_msg).await?;
+        let setup_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let rem = setup_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, io.recv_text()).await {
+                Ok(Ok(Some(raw))) => match decode_server_message(opts.provider, &raw) {
+                    RealtimeServerEvent::SessionReady => break,
+                    RealtimeServerEvent::Error(err) => return Err(RealtimeError::Protocol(err)),
+                    _ => {}
+                },
+                Ok(Ok(None)) => {
+                    return Err(RealtimeError::Transport(
+                        "realtime server closed connection during session setup".into(),
+                    ));
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => break,
+            }
+        }
 
         let mut history: Vec<String> = Vec::new();
         let mut checkpoints: Vec<String> = Vec::new();
@@ -519,6 +541,8 @@ impl RealtimeAgentRunner {
             None
         };
 
+        let mut active_mode = opts.mode.initial_effective();
+
         for step in 1..=opts.max_turns {
             last_step = step;
             if stop.load(Ordering::Relaxed) {
@@ -565,7 +589,6 @@ impl RealtimeAgentRunner {
                 watch.saw(&f.luma);
                 (f, false)
             };
-            ensure_target_focused(&self.platform, frame.window.as_ref(), opts.mode).await;
             let capture_ms = cap_t0.elapsed().as_millis() as u64;
 
             if bound_pid.is_none()
@@ -596,7 +619,35 @@ impl RealtimeAgentRunner {
             if let Some(shown) = shown.filter(|&s| s != Reacted::CannotTell) {
                 taken.looked(shown != Reacted::No);
             }
-            if opts.mode == ExecutionMode::Background
+            let fallback_threshold = if opts.freeze_threshold_steps > 0 {
+                opts.freeze_threshold_steps.saturating_sub(1).clamp(1, 2)
+            } else {
+                2
+            };
+            if opts.mode.allows_foreground_fallback()
+                && active_mode == ExecutionMode::Background
+                && taken.never_taken()
+                && unchanged_streak >= fallback_threshold
+            {
+                active_mode = ExecutionMode::Foreground;
+                unchanged_streak = 0;
+                let note = format!(
+                    "Background input had no visible effect after {fallback_threshold} step(s); automatically degraded to brief foreground burst mode (focus & cursor restored after each turn)"
+                );
+                tracing::info!("{note}");
+                history.push(format!("[mode] {note}"));
+                if let Some(ref mut rec) = trace {
+                    let _ = rec.record(&TraceEvent::Action {
+                        step,
+                        dsl: "mode foreground_fallback".into(),
+                        exec_ms: 0,
+                        wait_saved_ms: 0,
+                        ok: true,
+                        error: None,
+                        note: Some(note),
+                    });
+                }
+            } else if active_mode == ExecutionMode::Background
                 && taken.never_taken()
                 && opts.freeze_threshold_steps > 0
                 && unchanged_streak >= opts.freeze_threshold_steps
@@ -641,7 +692,7 @@ impl RealtimeAgentRunner {
             }
 
             let ctx = ExecutionContext {
-                mode: opts.mode,
+                mode: active_mode,
                 coord_space: opts.coord_space,
                 cursor_speed: opts.cursor_speed,
                 typing_interval_us: opts.typing_interval_us,
@@ -689,6 +740,7 @@ impl RealtimeAgentRunner {
 
             let turn_epoch = hub.scene_change_epoch();
             hub.in_flight_reply.store(true, Ordering::Release);
+            let mut burst = ForegroundBurst::from_env();
 
             loop {
                 if stop.load(Ordering::Relaxed) {
@@ -853,16 +905,49 @@ impl RealtimeAgentRunner {
                             trace.as_mut(),
                         )
                         .await;
-                    let mut outcome = execute_action(
-                        &self.platform,
-                        &ctx,
-                        &action,
-                        &mut credit,
-                        &stop,
-                        step,
-                        trace.as_mut(),
-                    )
-                    .await;
+                    let mut outcome = if action.is_input() {
+                        match burst
+                            .before_input(&self.platform, &ctx.target, active_mode)
+                            .await
+                        {
+                            Ok(()) => {
+                                let out = execute_action(
+                                    &self.platform,
+                                    &ctx,
+                                    &action,
+                                    &mut credit,
+                                    &stop,
+                                    step,
+                                    trace.as_mut(),
+                                )
+                                .await;
+                                burst.after_input(&self.platform);
+                                out
+                            }
+                            Err(reason) => ActionOutcome {
+                                dsl: action.to_dsl(),
+                                ok: false,
+                                exec_ms: 0,
+                                wait_saved_ms: 0,
+                                note: None,
+                                error: Some(reason),
+                                blocked: true,
+                                keyframe: None,
+                            },
+                        }
+                    } else {
+                        burst.arm_cursor_watch(&self.platform, active_mode);
+                        execute_action(
+                            &self.platform,
+                            &ctx,
+                            &action,
+                            &mut credit,
+                            &stop,
+                            step,
+                            trace.as_mut(),
+                        )
+                        .await
+                    };
                     token_usage.wait_saved_ms += outcome.wait_saved_ms;
                     typed_text.after_action(&action, &outcome);
                     if action.is_input() {
@@ -953,6 +1038,7 @@ impl RealtimeAgentRunner {
             }
 
             if let Some(claim) = claimed.filter(|_| !finished_run) {
+                burst.finish(&self.platform).await;
                 // Pause the continuous frame pump across verification so no stray frame interleaves
                 // with the reviewer's turn on the shared WebSocket.
                 hub.paused.store(true, Ordering::Release);
@@ -1065,6 +1151,7 @@ impl RealtimeAgentRunner {
             }
 
             if finished_run {
+                burst.finish(&self.platform).await;
                 break;
             }
 
@@ -1083,6 +1170,8 @@ impl RealtimeAgentRunner {
             {
                 cached_frame = Some(settled);
             }
+            // Hand focus back to the user while the realtime model observes and thinks next.
+            burst.finish(&self.platform).await;
         }
 
         // Stop and join background frame pump cleanly before returning.
