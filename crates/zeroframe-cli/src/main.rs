@@ -324,7 +324,7 @@ enum Command {
         window: WindowArgs,
         #[arg(long, default_value_t = 20)]
         max_turns: u32,
-        /// Continuous background frame streaming rate in Hz (0.5..=10.0; defaults to `[duplex].stream_fps` = 3.0)
+        /// Most pictures per second sent while the window changes (0.5..=10.0, within what the provider takes; defaults to `[duplex].stream_fps` = 3.0)
         #[arg(long)]
         stream_fps: Option<f32>,
         /// Disable full-duplex background frame pumping (revert to strict turn-by-turn frames)
@@ -349,7 +349,7 @@ enum Command {
         /// Listen on loopback HTTP (e.g. 127.0.0.1:8766) instead of stdio
         #[arg(long)]
         http: Option<SocketAddr>,
-        /// Optional Bearer token (also read from ZEROFRAME_MCP_TOKEN)
+        /// Bearer token callers must send (also read from ZEROFRAME_MCP_TOKEN); required unless --http listens on this computer only
         #[arg(long, env = "ZEROFRAME_MCP_TOKEN")]
         token: Option<String>,
     },
@@ -1131,7 +1131,7 @@ async fn async_main() -> Result<()> {
                 .or_else(|| cfg.duplex.model.clone().filter(|s| !s.trim().is_empty()));
             let effective_url = url
                 .or_else(|| cfg.duplex.ws_url.clone().filter(|s| !s.trim().is_empty()));
-            let effective_fps = stream_fps.unwrap_or(cfg.duplex.stream_fps).clamp(0.5, 10.0);
+            let effective_fps = spec.kind.stream_fps(stream_fps.unwrap_or(cfg.duplex.stream_fps));
             let effective_barge_in = !no_barge_in && cfg.duplex.barge_in;
             let review_mode = match cfg.resolve_review_mode_str(review.as_deref()) {
                 Some(raw) => parse_review_mode(&raw)?,
@@ -1179,6 +1179,7 @@ async fn async_main() -> Result<()> {
                 click_guard: click_guard_choice(click_guard, no_click_guard).unwrap_or(true),
                 full_duplex: !no_full_duplex,
                 stream_fps: effective_fps,
+                stream_keepalive_ms: cfg.duplex.stream_keepalive_ms,
                 barge_in_on_scene_change: effective_barge_in,
                 ..Default::default()
             };

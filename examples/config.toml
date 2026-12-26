@@ -30,7 +30,8 @@ enabled = "auto"          # "auto" (default) | true | false
 # provider = "gemini-live"  # gemini-live | qwen-realtime | doubao-realtime | openai-realtime | custom-realtime
 # model = "models/gemini-robotics-er-2-streaming-preview"
 # ws_url = "wss://..."      # optional custom WebSocket gateway URL
-stream_fps = 3.0          # dirty-frame push rate (0.5..=10.0)
+stream_fps = 3.0          # most pictures per second while the window changes (Gemini and Qwen take 1)
+stream_keepalive_ms = 1000  # a picture at least this often while it stands still; 0 = only changes (cheaper)
 barge_in = true           # cancel stale queued follow-up actions on mid-reply scene jumps
 
 # --- Examples: uncomment only the provider you want to configure ---
