@@ -13,7 +13,7 @@ use zeroframe_platform::{DesktopPlatform, PlatformError, pin_target, resolve_tar
 use serde::Serialize;
 
 use crate::review::is_another_screen;
-use crate::screen::{FURTHER_CHANGE_MS, ScreenWatch};
+use crate::screen::{FURTHER_CHANGE_MS, Reacted, ScreenWatch};
 
 #[derive(Debug, Clone)]
 pub struct ExecutionContext {
@@ -103,6 +103,24 @@ If that is unexpected, this game may only read hardware-level input: rerun in fo
 pub const SCREEN_CHANGES_BY_ITSELF_HINT: &str = "Cannot tell whether the window reacted: its picture keeps \
 changing by itself. Look at it before sending more; if nothing came of the input, this app may only take \
 input in foreground mode.";
+
+/// Shown when nothing came of background input in a window that has taken such input before.
+pub const TOOK_IT_BEFORE_HINT: &str = "Nothing visible happened, although this window took such input \
+before. It was sent once and not repeated: look at the window before sending it again.";
+
+/// Shown when only a few characters' worth of the picture changed after background input.
+pub const SMALL_CHANGE_HINT: &str = "Only a small part of the picture changed. That may be what the input \
+did, so it was not repeated: look at the window before sending it again. If nothing came of it, this app \
+may only take input in foreground mode.";
+
+/// Shown when neither background nor foreground input changed anything.
+pub const NO_EFFECT_EITHER_WAY_HINT: &str = "The window did not visibly react, neither in the background \
+nor in the foreground. Look at it before sending more: the target may be wrong, or the app may be busy.";
+
+/// How long a window may take to show anything at all before its silence counts as ignoring
+/// background input. Input is sent a second time then, so being hasty here means that a button
+/// is pressed twice in an app that only took a moment to answer.
+const SILENT_FOR: Duration = Duration::from_millis(2000);
 
 /// Longest untouched time compared with the time after an input.
 const CONTROL_MS: u64 = 1000;
@@ -413,12 +431,43 @@ pub async fn execute_batch_with_focus(
         )
         .await;
         bg.effective_mode = Some(ExecutionMode::Background);
-        let should_degrade = bg.screen_changed == Some(false)
+        if bg.screen_changed == Some(true) {
+            ctx.watch.background_showed(actions, true);
+        }
+        let silent_so_far = bg.screen_changed == Some(false)
             && !bg.stopped
             && bg.terminal.is_none()
             && bg.outcomes.iter().all(|o| o.ok);
-        if !should_degrade {
+        if !silent_so_far {
             return bg;
+        }
+        if !ctx.watch.silence_would_tell(actions) {
+            bg.hint = Some(TOOK_IT_BEFORE_HINT.into()).filter(|_| ctx.watch.has_proof());
+            return bg;
+        }
+        // The batch is sent again below, so be sure that the window did not take it.
+        match watch_for_reaction(platform, &bg_ctx, stop).await.map(|(reacted, _)| reacted) {
+            Some(Reacted::No) => ctx.watch.background_showed(actions, false),
+            Some(Reacted::Yes) => {
+                ctx.watch.background_showed(actions, true);
+                bg.screen_changed = Some(true);
+                bg.hint = None;
+                return bg;
+            }
+            Some(Reacted::Barely) => {
+                bg.screen_changed = None;
+                bg.hint = Some(SMALL_CHANGE_HINT.into());
+                return bg;
+            }
+            Some(Reacted::CannotTell) => {
+                bg.screen_changed = None;
+                bg.hint = Some(SCREEN_CHANGES_BY_ITSELF_HINT.into());
+                return bg;
+            }
+            None => {
+                bg.stopped = stop.load(Ordering::Relaxed);
+                return bg;
+            }
         }
 
         // Background input demonstrably had no visible effect: degrade to a brief foreground burst
@@ -446,8 +495,10 @@ pub async fn execute_batch_with_focus(
         burst.finish(platform).await;
         fg.degraded_to_foreground = true;
         fg.effective_mode = Some(ExecutionMode::Foreground);
-        if fg.screen_changed == Some(true) {
-            fg.hint = None;
+        match fg.screen_changed {
+            Some(true) => fg.hint = None,
+            Some(false) => fg.hint = Some(NO_EFFECT_EITHER_WAY_HINT.into()),
+            None => {}
         }
         return fg;
     }
@@ -491,6 +542,7 @@ async fn execute_single_batch(
     // The screen before the input, if nothing is known yet of how it moves by itself.
     let mut untouched = None;
     if sends_input {
+        ctx.watch.new_batch();
         // Know what the screen looked like right before the input, and how it animates by itself,
         // so waits and the reaction check below are not fooled by background animation.
         let waits = actions
@@ -600,11 +652,17 @@ async fn execute_single_batch(
         if stop_here {
             break;
         }
+        // A wait ends early when it is stopped, also when nothing comes after it.
+        if stop.load(Ordering::Relaxed) {
+            stopped = true;
+            break;
+        }
     }
 
     let mut hint = None;
     let screen_changed = if (ctx.mode == ExecutionMode::Background || check_reaction_in_foreground)
         && sends_input
+        && !stopped
         && outcomes.iter().all(|o| o.ok)
     {
         let mut changed = None;
@@ -649,6 +707,40 @@ async fn execute_single_batch(
         hint: hint.or(no_effect_hint),
         degraded_to_foreground: false,
         effective_mode: None,
+    }
+}
+
+/// Watch the window until it shows any reaction to the input just sent, however small, or has shown
+/// none for [`SILENT_FOR`]. Returns what was seen and the last picture; `None` if the run was stopped
+/// or the window could not be seen.
+pub(crate) async fn watch_for_reaction(
+    platform: &Arc<dyn DesktopPlatform>,
+    ctx: &ExecutionContext,
+    stop: &AtomicBool,
+) -> Option<(Reacted, CapturedFrame)> {
+    let mut end = Instant::now() + SILENT_FOR;
+    let mut a_little = false;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let frame = platform
+            .capture(&ctx.target, ctx.max_image_width, ctx.jpeg_quality)
+            .await
+            .ok()?;
+        ctx.watch.saw(&frame.luma);
+        let shown = ctx.watch.shown(&frame.luma)?;
+        if shown == Reacted::Barely && !a_little {
+            // Often the first picture of a bigger change, which takes a few more to be sure of. If
+            // it goes away again, as a button lighting up does, it was a reaction all the same.
+            a_little = true;
+            end = Instant::now() + Duration::from_millis(300);
+        }
+        if matches!(shown, Reacted::Yes | Reacted::CannotTell) || Instant::now() >= end {
+            let shown = if a_little && shown == Reacted::No { Reacted::Barely } else { shown };
+            return Some((shown, frame));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

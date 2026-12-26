@@ -1875,3 +1875,76 @@ async fn live_session_reuses_session_id_steers_on_scene_jump_and_barges_in_mid_r
     );
     assert_eq!(*prov2.ended.lock().unwrap(), vec![report2.run_id.clone()]);
 }
+
+/// `DemoGame` in the background while the user works in another window, and one batch in `auto` mode.
+async fn auto_batches(mock: &Arc<MockPlatform>, scripts: &[&str]) -> Vec<zeroframe_engine::BatchOutcome> {
+    let mut game = MockPlatform::window(1001, 4242, "DemoGame");
+    game.is_focused = false;
+    mock.set_windows(vec![game, MockPlatform::window(2002, 8888, "UserChat")]);
+    mock.set_front_pid(Some(8888));
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Auto).await;
+    let mut results = Vec::new();
+    for s in scripts {
+        let stop = AtomicBool::new(false);
+        results.push(execute_batch(&platform, &ctx, &script(s), &mut WaitBudget::zero(), &stop, 1, None).await);
+    }
+    results
+}
+
+fn clicks(mock: &MockPlatform) -> usize {
+    mock.recorded_events().iter().filter(|e| e.contains("Click {") || e.starts_with("click ")).count()
+}
+
+fn stole_focus(mock: &MockPlatform) -> bool {
+    mock.recorded_events().iter().any(|e| e.starts_with("focus "))
+}
+
+#[tokio::test]
+async fn auto_mode_never_repeats_input_that_a_window_is_slow_to_answer() {
+    for delay in [400, 1400] {
+        let mock = Arc::new(MockPlatform::new());
+        mock.set_effect_delay_ms(delay);
+        let batch = &auto_batches(&mock, &["click 500 500"]).await[0];
+        assert_eq!(clicks(&mock), 1, "a shop would have sold it twice: {:?}", mock.recorded_events());
+        assert!(!stole_focus(&mock) && !batch.degraded_to_foreground, "{batch:#?}");
+        assert_eq!(batch.screen_changed, Some(true), "{batch:#?}");
+    }
+}
+
+#[tokio::test]
+async fn auto_mode_never_repeats_input_that_changed_only_a_little() {
+    let mock = Arc::new(MockPlatform::new());
+    mock.set_effect_area(Some(Rect::new(600.0, 300.0, 20.0, 20.0)));
+    let batch = &auto_batches(&mock, &["click 500 500"]).await[0];
+    assert_eq!(clicks(&mock), 1, "{:?}", mock.recorded_events());
+    assert!(!stole_focus(&mock), "{batch:#?}");
+    assert_eq!(batch.screen_changed, None, "{batch:#?}");
+    assert!(batch.hint.as_deref().unwrap().contains("small part"), "{batch:#?}");
+}
+
+#[tokio::test]
+async fn auto_mode_takes_silence_for_deafness_only_where_it_can_be() {
+    // Moving the pointer often changes nothing.
+    let mock = Arc::new(MockPlatform::new());
+    auto_batches(&mock, &["move 500 500"]).await;
+    assert!(!stole_focus(&mock), "{:?}", mock.recorded_events());
+
+    // A window that took a click before did take this one too, whatever it shows.
+    let mock = Arc::new(MockPlatform::new());
+    auto_batches(&mock, &["click 500 500"]).await;
+    mock.set_frozen(true);
+    let platform: Arc<dyn DesktopPlatform> = mock.clone();
+    let ctx = context(&platform, ExecutionMode::Auto).await;
+    let mut seen = Vec::new();
+    for frozen in [false, true] {
+        mock.set_frozen(frozen);
+        let stop = AtomicBool::new(false);
+        seen.push(execute_batch(&platform, &ctx, &script("click 500 500"), &mut WaitBudget::zero(), &stop, 1, None).await);
+    }
+    assert_eq!(clicks(&mock), 3, "{:?}", mock.recorded_events());
+    assert!(!stole_focus(&mock), "{:?}", mock.recorded_events());
+    // The first batch's effect is not taken for the second one's.
+    assert_eq!((seen[0].screen_changed, seen[1].screen_changed), (Some(true), Some(false)), "{seen:#?}");
+    assert!(seen[1].hint.as_deref().unwrap().contains("not repeated"), "{seen:#?}");
+}

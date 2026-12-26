@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use zeroframe_core::motion::change_score;
 use zeroframe_core::{AmbientModel, ChangeDetector, LumaGrid, MotionMask, changed_beyond_animation};
+use zeroframe_dsl::Action;
+
+use crate::taken::TakenInput;
 
 #[derive(Clone, Default)]
 pub struct ScreenWatch(Arc<Mutex<WatchState>>);
@@ -39,6 +42,8 @@ struct WatchState {
     observed: Option<LumaGrid>,
     /// The inputs before the last observation had changed the screen by then.
     had_shown: bool,
+    /// Which kinds of background input the window is known to take.
+    taken: TakenInput,
 }
 
 struct Reaction {
@@ -188,6 +193,30 @@ impl ScreenWatch {
             s.seen_since_input = false;
             s.learning = false;
         });
+    }
+
+    /// A new batch of input starts: whether it changes the screen is judged anew, not by what an
+    /// earlier batch did that nobody looked at.
+    pub fn new_batch(&self) {
+        self.with(|s| s.reaction = None);
+    }
+
+    /// These actions were sent in background mode; did anything show?
+    pub fn background_showed(&self, actions: &[Action], showed: bool) {
+        self.with(|s| {
+            actions.iter().for_each(|a| s.taken.sent(a));
+            s.taken.looked(showed);
+        });
+    }
+
+    /// Whether the window ever showed a reaction to background input.
+    pub fn has_proof(&self) -> bool {
+        self.with(|s| s.taken.has_proof())
+    }
+
+    /// Whether silence after these actions could mean that the window ignores background input.
+    pub fn silence_would_tell(&self, actions: &[Action]) -> bool {
+        self.with(|s| s.taken.silence_would_tell(actions))
     }
 
     /// The screen before the latest input, if input was sent since the last observation.

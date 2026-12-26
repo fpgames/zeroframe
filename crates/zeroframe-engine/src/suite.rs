@@ -31,11 +31,11 @@ use zeroframe_providers::{ResolvedProvider, VisionProvider, ZeroFrameConfig, bui
 use crate::executor::{
     ActionOutcome, BACKGROUND_NO_EFFECT_HINT, ExecutionContext, ForegroundBurst,
     background_input_ignored, bind_target, capture_user_focus, ensure_target_focused,
-    execute_action, execute_batch, learn_animation, restore_user_focus,
+    execute_action, execute_batch, learn_animation, restore_user_focus, watch_for_reaction,
 };
 use crate::review::ReviewMode;
 use crate::runner::{AgentRunner, RunOptions};
-use crate::screen::ScreenWatch;
+use crate::screen::{Reacted, ScreenWatch};
 use crate::taken::TakenInput;
 
 fn is_live_mode(mode: ExecutionMode) -> bool {
@@ -683,6 +683,7 @@ impl SuiteRunner {
         let mut taken = TakenInput::default();
         let mut explicit_fail: Option<String> = None;
         let mut explicit_done: Option<String> = None;
+        let mut stopped = false;
 
         // Baseline observation & target PID binding.
         let cap_t0 = Instant::now();
@@ -738,6 +739,7 @@ impl SuiteRunner {
         // Run before_each hook first (does not count toward case `min_actions`).
         for action in before_actions {
             if stop.load(Ordering::Relaxed) {
+                stopped = true;
                 break;
             }
             if let Some(pid) = bound_pid
@@ -810,6 +812,7 @@ impl SuiteRunner {
         if !crashed && explicit_fail.is_none() {
             for action in &case_actions {
                 if stop.load(Ordering::Relaxed) {
+                    stopped = true;
                     break;
                 }
                 step += 1;
@@ -910,17 +913,33 @@ impl SuiteRunner {
                 // Observe post-action visual delta for freeze & change tracking on input actions.
                 if is_interactive_action(action) {
                     let obs_t0 = Instant::now();
-                    if let Ok(frame) = self
+                    if let Ok(mut frame) = self
                         .platform
                         .capture(target, spec.max_image_width, spec.jpeg_quality)
                         .await
                     {
-                        let delta = last_luma.diff(&frame.luma, frame.width, frame.height, 6, 3);
-                        last_luma = frame.luma.clone();
                         // Compared with the screen right before this input, ignoring the screen's own
                         // animation and the cursor footprint (~10-28 cells over a frozen canvas).
                         ctx.watch.saw(&frame.luma);
-                        let meaningful_change = match ctx.watch.reacted(&frame.luma) {
+                        let mut reacted = ctx.watch.reacted(&frame.luma);
+                        // Before the action is sent again in the foreground, be sure that the window
+                        // did not take it: it may only need a moment to answer.
+                        let (mut silent, mut a_little) = (false, false);
+                        if reacted == Some(false)
+                            && mode.allows_foreground_fallback()
+                            && active_mode == ExecutionMode::Background
+                            && taken.silence_would_tell([action])
+                            && let Some((shown, later)) =
+                                watch_for_reaction(&self.platform, &ctx, stop).await
+                        {
+                            frame = later;
+                            silent = shown == Reacted::No;
+                            a_little = shown == Reacted::Barely;
+                            reacted = Some(shown == Reacted::Yes);
+                        }
+                        let delta = last_luma.diff(&frame.luma, frame.width, frame.height, 6, 3);
+                        last_luma = frame.luma.clone();
+                        let meaningful_change = match reacted {
                             Some(reacted) => reacted,
                             None => delta.is_some_and(|d| d.changed_cells > 32),
                         };
@@ -935,14 +954,11 @@ impl SuiteRunner {
                         } else {
                             unchanged_streak += 1;
                             taken.sent(action);
-                            taken.looked(false);
+                            taken.looked(a_little);
 
                             // Auto mode: background input had no visible effect on a deterministic
                             // DSL step — immediately degrade and retry this action in foreground burst.
-                            if mode.allows_foreground_fallback()
-                                && active_mode == ExecutionMode::Background
-                                && taken.never_taken()
-                            {
+                            if silent && taken.never_taken() {
                                 active_mode = ExecutionMode::Foreground;
                                 ctx.mode = ExecutionMode::Foreground;
                                 unchanged_streak = 0;
@@ -1117,6 +1133,8 @@ impl SuiteRunner {
         burst.finish(&self.platform).await;
 
         let total_ms = started.elapsed().as_millis() as u64;
+        // The last action may have been cut short as well.
+        stopped |= stop.load(Ordering::Relaxed) && explicit_done.is_none();
         let mut passed = explicit_fail.is_none() && ignored.is_none();
         if crashed && case.expect.no_crash {
             passed = false;
@@ -1137,8 +1155,15 @@ impl SuiteRunner {
             trace.as_mut(),
         );
 
-        let inconclusive = ignored.is_some() && !crashed;
-        let summary = if let Some(why) = ignored.filter(|_| inconclusive) {
+        // A case that was stopped halfway shows neither that the app works nor that it does not.
+        stopped &= !crashed && explicit_fail.is_none();
+        if stopped {
+            passed = false;
+        }
+        let inconclusive = stopped || (ignored.is_some() && !crashed);
+        let summary = if stopped {
+            format!("Stopped by user/agent after {step} of {} steps", case_actions.len())
+        } else if let Some(why) = ignored.filter(|_| inconclusive) {
             why
         } else if let Some(fail) = explicit_fail {
             format!("FAIL: {fail}")
