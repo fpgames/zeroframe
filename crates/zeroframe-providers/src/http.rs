@@ -93,13 +93,9 @@ impl VisionProvider for OpenAiCompatProvider {
             && let Some(obj) = payload.as_object_mut()
         {
             if self.resolved.id == "gemini" {
-                let model_lc = self.resolved.model.to_ascii_lowercase();
-                if model_lc.contains("2.5") && !model_lc.contains("pro") {
-                    obj.insert("reasoning_effort".into(), Value::String("none".into()));
-                } else {
-                    let level = if req.thorough { "medium" } else { "low" };
-                    obj.insert("reasoning_effort".into(), Value::String(level.into()));
-                }
+                let (effort, room) = gemini_thinking(&self.resolved.model, req.thorough);
+                obj.insert("reasoning_effort".into(), Value::String(effort.into()));
+                obj.insert("max_tokens".into(), json!(req.max_tokens + room));
             } else if self.resolved.id == "doubao" {
                 obj.insert("thinking".into(), json!({"type": "disabled"}));
             } else {
@@ -168,6 +164,20 @@ impl VisionProvider for OpenAiCompatProvider {
         });
 
         Ok(Box::pin(tokio_stream_from_rx(rx)))
+    }
+}
+
+/// How much a Gemini model is asked to think, and the tokens to allow for it. Thinking counts
+/// towards `max_tokens`: without room of its own it uses them up, and the reply breaks off before
+/// it gets to the point.
+fn gemini_thinking(model: &str, thorough: bool) -> (&'static str, u32) {
+    let model = model.to_ascii_lowercase();
+    if model.contains("2.5") && !model.contains("pro") {
+        ("none", 0)
+    } else if thorough {
+        ("medium", 8192)
+    } else {
+        ("low", 2048)
     }
 }
 
@@ -305,4 +315,18 @@ pub(crate) fn tokio_stream_from_rx(
     futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gemini_thinking;
+
+    #[test]
+    fn gemini_gets_room_for_the_thinking_it_cannot_leave_out() {
+        assert_eq!(gemini_thinking("gemini-2.5-flash", true), ("none", 0));
+        for thorough in [true, false] {
+            let (effort, room) = gemini_thinking("gemini-3.8-flash", thorough);
+            assert!(effort != "none" && room >= 2048, "{effort} {room}");
+        }
+    }
 }

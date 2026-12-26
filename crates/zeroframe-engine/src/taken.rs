@@ -23,6 +23,12 @@ fn kind_of(action: &Action) -> Option<Kind> {
     }
 }
 
+/// Input that a window which takes it nearly always answers with something to see. Moving the pointer
+/// or letting go of a key often changes nothing, so silence after it says nothing.
+fn shows_itself(action: &Action) -> bool {
+    action.is_input() && !matches!(action, Action::Move { .. } | Action::KeyUp { .. })
+}
+
 #[derive(Debug, Default)]
 pub struct TakenInput {
     /// Kinds that had an effect.
@@ -52,6 +58,18 @@ impl TakenInput {
         }
     }
 
+    /// Something sent in background mode had an effect.
+    pub fn has_proof(&self) -> bool {
+        !self.proven.is_empty()
+    }
+
+    /// Whether silence after these actions could mean that the window ignores background input:
+    /// they should have shown, and nothing of their kinds ever did before.
+    pub fn silence_would_tell<'a>(&self, actions: impl IntoIterator<Item = &'a Action>) -> bool {
+        let mut kinds = actions.into_iter().filter(|a| shows_itself(a)).filter_map(kind_of).peekable();
+        kinds.peek().is_some() && kinds.all(|k| !self.proven.contains(&k))
+    }
+
     /// Nothing of the kinds that had no effect lately ever had one.
     pub fn never_taken(&self) -> bool {
         !self.without_effect.is_empty() && self.without_effect.is_disjoint(&self.proven)
@@ -77,6 +95,18 @@ mod tests {
         // Keys were never seen to work either.
         step(&mut taken, "press enter", false);
         assert!(taken.never_taken());
+    }
+
+    #[test]
+    fn silence_tells_nothing_after_a_move_or_input_that_worked_before() {
+        let mut taken = TakenInput::default();
+        let tells = |t: &TakenInput, script: &str| t.silence_would_tell(&parse_script(script).unwrap());
+        assert!(tells(&taken, "click 500 300"));
+        assert!(!tells(&taken, "move 500 300"));
+        assert!(!tells(&taken, "key_up w\nwait 100"));
+        step(&mut taken, "click 500 300", true);
+        assert!(!tells(&taken, "click 500 600"));
+        assert!(tells(&taken, "press esc"));
     }
 
     #[test]

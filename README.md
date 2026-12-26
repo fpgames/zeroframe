@@ -27,7 +27,7 @@
 2. **自然语言黑盒测试用例直接跑（`zeroframe suite`）**：用普通中文/英文 `.md` / `.txt` 写测试步骤（[examples/game-qa-cases.md](examples/game-qa-cases.md)），无需手写坐标，AI 自动驱动窗口并输出 **HTML 关键帧时间线**、**Token 报表** 与 **JUnit XML**。
 3. **0-Token 确定性回归脚本（`zeroframe exec` / YAML）**：用极简 DSL（支持 `hold w+shift 1500`、`aim` 3D 转视角、`wait_change` / `wait_stable` 判稳）跑高频 CI 冒烟，自动监测**进程崩溃**与**画面冻帧**。
 
-**默认后台运行，不打扰你干活**：点击、按键、输入只发给绑定的那一个游戏窗口——你的鼠标不会被拖走、键盘焦点和当前窗口不变；游戏窗口被挡住或最小化也照样能测；同名窗口不会串。有些游戏不认后台输入，需要改用前台模式（详见 [5.2](#52-后台运行不抢焦点与重名窗口)）。
+**默认后台运行，不打扰你干活**：点击、按键、输入只发给绑定的那一个游戏窗口——你的鼠标不会被拖走、键盘焦点和当前窗口不变；游戏窗口被挡住或最小化也照样能测；同名窗口不会串。有些游戏不认后台输入：确认它毫无反应后，会短暂借用前台点一下，马上还给你；完全不想被碰，就加 `--background`（详见 [5.2](#52-后台运行不抢焦点与重名窗口)）。
 
 ---
 
@@ -44,7 +44,7 @@
 | **3 条用例总耗时 & Token** | **`11.58 s` / `13.4k tokens`**（`qwen3.6-flash`）；DSL 回放 **`0 token`** | `49.6–77.2 s` / `64k–83k tokens`（含完整会话 Schema 达 **8×–13×**） | **快 1.7×–4.6× · 省 4.8×–13×** |
 | **游戏专项输入与 QA 能力** | `hold w+shift 1500`、`aim` 3D 相对视角、Win 硬件 `ScanCode`、macOS 零 250ms 静默期、`wait_change`/`wait_stable`、崩溃/冻帧监测、HTML/JUnit 报表 | 仅通用点按/热键；无持续组合键、无 3D 相对视角、无 ScanCode、无视觉判稳与 QA 报表 | **游戏黑盒原生支持** |
 
-> **怎么选**：测游戏 / GPU 画布 / 跑 `.md` 或 CI 回归 / 追求极速和低 Token → **用 ZeroFrame**（默认后台运行，不占用你的鼠标键盘）；需要读取网页 DOM 或办公软件控件树做表单自动化 → **用浏览器自动化或 AX/CDP 类 Computer Use**。
+> **怎么选**：测游戏 / GPU 画布 / 跑 `.md` 或 CI 回归 / 追求极速和低 Token → **用 ZeroFrame**（默认先在后台运行，尽量不占用你的鼠标键盘）；需要读取网页 DOM 或办公软件控件树做表单自动化 → **用浏览器自动化或 AX/CDP 类 Computer Use**。
 
 ---
 
@@ -99,6 +99,7 @@ export ZEROFRAME_MCP_TOKEN="replace-with-random-secret"
 zeroframe mcp --http 127.0.0.1:8766
 # 接入端点：POST http://127.0.0.1:8766/mcp  Header: Authorization: Bearer <token>
 ```
+能调用它的人就能操作这台电脑，所以监听别的电脑能连到的地址（如 `0.0.0.0`）时必须设 token，否则拒绝启动。只监听本机、又没设 token 时，只接受本机程序的请求，浏览器里的网页调不动。
 
 ---
 
@@ -110,7 +111,7 @@ zeroframe mcp --http 127.0.0.1:8766
 
 - **探索试玩**：「用 zeroframe 查一下窗口列表，绑定 `MyGame`，点开始游戏进大厅，按住 W+Shift 跑 1.5 秒并右转视角，截图确认画面正常」
 - **多开精确绑定**：「先用 `desktop_windows` 看所有同名游戏窗口，用 `window_id` 绑定第 2 个窗口后截一帧」
-- **边干活边测**：「在后台跑 `examples/game-qa-cases.md`，别动我的鼠标，跑完告诉我结果」（默认就是后台模式，无需额外设置）
+- **边干活边测**：「只用后台模式跑 `examples/game-qa-cases.md`，跑完告诉我结果」（说了“只用后台模式”就绝不碰你的鼠标；不说的话，遇到不认后台输入的游戏会短暂借用一下前台）
 - **一键跑黑盒测试集**：「调用 `desktop_suite` 对 `MyGame` 运行 `examples/game-qa-cases.md`，告诉我哪些用例失败和 HTML 报告路径」
 
 #### 给 Agent：标准 4 步 MCP 调用流程（最小 Token 闭环）
@@ -122,7 +123,8 @@ Agent 接入 ZeroFrame 后，按以下 4 步即可零失误驱动任何游戏或
 desktop_windows({})
 
 // 2. 绑定目标窗口：整个会话锁定这一个窗口，后续坐标都是它的 0..1000 归一化坐标
-//    默认后台模式：不移动用户鼠标、不抢焦点、不切换前台窗口
+//    默认 auto：先在后台操作，不碰用户的鼠标和焦点；窗口确实不认后台输入时才短暂借用前台
+//    绝不能碰用户的鼠标时，再加 "mode": "background"
 desktop_set_mode({ "window_id": 15349 })
 
 // 3. 看一帧（< 5 ms 热流取帧，返回 JPEG + 脏区 + 坐标映射）
@@ -149,9 +151,9 @@ desktop_suite({
 | 工具名 | 常用参数 | 作用 |
 |---|---|---|
 | `desktop_windows` | `{}` | 列出窗口的 `window_id`、`pid`、`app_name`、`title`、`bounds`、`is_minimized` |
-| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | 锁定窗口、设置追踪目录或切换模式（`background` 默认 / `foreground` / `dry_run` / `guide`） |
+| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | 锁定窗口、设置追踪目录或切换模式（`auto` 默认，后台优先 / `background` 只用后台 / `foreground` / `dry_run` / `guide`） |
 | `desktop_observe` | `window_id` / `window_title` / `inspect_ui` | 毫秒级抓一帧 JPEG（游戏默认 `inspect_ui: false` 保持 0 AX 开销） |
-| `desktop_act` | `actions` / `coord_space` / `observe_after` | **核心工具**：单次批量执行多行 DSL，支持 `observe_after: true` 自动判稳返图；后台模式下返回 `screen_changed` |
+| `desktop_act` | `actions` / `coord_space` / `observe_after` | **核心工具**：单次批量执行多行 DSL，支持 `observe_after: true` 自动判稳返图；返回 `screen_changed`（`null` 表示说不准，要看图），改用前台时返回 `degraded_to_foreground` |
 | `desktop_wait_change` | `mode` (`change` \| `stable`), `timeout_ms` | 用 256×160 亮度网格等加载结束或动画稳定，返回最新画面 |
 | `desktop_checkpoint` | `label` | 保存带标签的 QA 关键帧截图到 `trace_dir` |
 | `desktop_inspect` | `x`, `y`（可选） | 按需查询 macOS AX / Windows UIA 控件树（仅测普通桌面 App 时使用） |
@@ -159,7 +161,7 @@ desktop_suite({
 | `desktop_run_task` | `task`, `window_title`, `model`, `review_model`, `review_mode`, `duplex`, `max_steps` | 一次委托完整多步/游戏试玩给本地闭环（自动走 `[duplex]` 双工视频流 + ClickGuard + 独立复核，无双工时无缝兜底），立即返回 `task_id` |
 | `desktop_task_status` | `task_id`, `wait_seconds` | 查询或阻塞等待自主任务结果、异常与报告 |
 | `desktop_status` | `{}` | 查看权限、绑定目标、就绪模型（不抓屏） |
-| `desktop_stop` | `{}` | 紧急停止开关，立即中止当前动作批或后台任务 |
+| `desktop_stop` | `{}` | 紧急停止开关：正在执行的、排队等着的、后台任务都停下，不用等前面的做完（正在 `hold` 的键要按够时间才松开） |
 
 #### 推荐：直接粘进 `CLAUDE.md` / `AGENTS.md` / Cursor Rules 的 Agent 提示片段
 
@@ -173,7 +175,7 @@ desktop_suite({
 3. 游戏或纯画布窗口不要开 `inspect_ui`，直接用 `desktop_observe` 看图。
 4. 尽量把连续动作合并在一次 `desktop_act` 的 `actions` 里（换行分隔），加 `wait_change` / `wait_stable` 替代写死等待，并传 `"observe_after": true` 省掉额外的抓屏轮次。
 5. 游戏疾跑/蓄力用 `hold w+shift 1500`，3D 镜头转动用 `aim <dx> <dy> <steps>`，不要用 `drag` 模拟 FPS 视角。
-6. 保持默认后台模式（不打扰用户）。只有 `desktop_act` 返回 `screen_changed: false` 且带 `hint` 时，才先征得用户同意再切 `desktop_set_mode({ "mode": "foreground" })`。
+6. 用户说别碰鼠标时，先 `desktop_set_mode({ "mode": "background" })`；否则保持默认 `auto`。`screen_changed` 不是 `true` 时先看图，不要直接重发同一个动作（可能会点两次）；要全程用 `foreground` 先征得用户同意。
 ```
 
 </details>
@@ -285,7 +287,7 @@ zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/c
 
 #### C. 单句自主试玩 & `[duplex]` 全双工视频流统一入口
 
-`zeroframe run`、`zeroframe suite` 和 MCP `desktop_run_task` / `desktop_suite` 共享同一套 `[duplex]` 配置：只要配了支持视频流的 Key（Gemini / 豆包 / 通义千问 / OpenAI）或自定义 `[duplex].ws_url`，默认 `enabled = "auto"` 会**自动走全双工视频流（3 FPS 脏区推帧 + Barge-in 刹停 + ClickGuard 防误点）**，并自动用静态视觉 `model` / `review_model` 做独立复核；未配置或网关不支持 WebSocket 时无缝回退到普通流式模型 / 免 Key 订阅 CLI。
+`zeroframe run`、`zeroframe suite` 和 MCP `desktop_run_task` / `desktop_suite` 共享同一套 `[duplex]` 配置：只要配了支持视频流的 Key（Gemini / 豆包 / 通义千问 / OpenAI）或自定义 `[duplex].ws_url`，默认 `enabled = "auto"` 会**把你绑定的那个窗口一直直播给 AI**（画面有变化马上发，没变化也至少每秒一张；AI 思考或操作时照样直播，画面大变就让它重新看；每秒张数不超过服务商上限，Gemini 和通义千问是 1 张；`stream_keepalive_ms = 0` 可改成只在变化时发，更省），并带 ClickGuard 防误点，并自动用静态视觉 `model` / `review_model` 做独立复核；未配置或网关不支持 WebSocket 时无缝回退到普通流式模型 / 免 Key 订阅 CLI。
 
 ```bash
 # 统一入口：自动按 config.toml 选用全双工视频流或普通/免 Key 订阅模型
@@ -341,7 +343,7 @@ zeroframe realtime "完成新手战斗并返回主界面" --provider gemini-live
 
 ### 5.2 后台运行、不抢焦点与重名窗口
 
-- **会抢我的鼠标键盘吗？** 默认不会。ZeroFrame 默认是 **`auto` 模式（后台优先，按需降级）**：所有点击、按键、输入先走纯后台直达绑定窗口，鼠标光标不动、键盘焦点和当前窗口不变；只有当视觉测量明确确认目标窗口忽略后台输入时，才自动降级为短突发前台模式——仅在注入动作的 ~200 ms 内短暂借用焦点，立刻归还你原来的窗口与鼠标位置，并在你移动鼠标超过 64 px 或切走窗口时立即让权。如需绝对禁止降级，可加 `--background`。
+- **会抢我的鼠标键盘吗？** 默认不会。ZeroFrame 默认是 **`auto` 模式（后台优先，按需降级）**：所有点击、按键、输入先走纯后台直达绑定窗口，鼠标光标不动、键盘焦点和当前窗口不变；只有当窗口在 2 秒内毫无反应、之前也从没对这类后台输入有过反应时，才自动降级为短突发前台模式——仅在注入动作的 ~200 ms 内短暂借用焦点，立刻归还你原来的窗口与鼠标位置，并在你移动鼠标超过 64 px 或切走窗口时立即让权。如需绝对禁止降级，可加 `--background`。
 - **游戏窗口在后台能测吗？**
   - **被其他窗口挡住**：能，照常截图和操作。
   - **已最小化**：能。绑定时会在后台把它恢复出来，并放在你正在用的窗口后面，不会盖住你。
@@ -365,4 +367,4 @@ zeroframe realtime "完成新手战斗并返回主界面" --provider gemini-live
 
 ## 开源许可
 
-双许可：**MIT**（[LICENSE-MIT](LICENSE-MIT)）或 **Apache-2.0**（[LICENSE-APACHE](LICENSE-APACHE)），100% 洁净室 Rust 实现。
+双许可：**MIT**（[LICENSE-MIT](LICENSE-MIT)）或 **Apache-2.0**（[LICENSE-APACHE](LICENSE-APACHE)）。

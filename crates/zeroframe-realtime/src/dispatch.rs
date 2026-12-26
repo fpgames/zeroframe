@@ -37,7 +37,10 @@ pub struct ResolvedDuplex {
     pub model: String,
     pub ws_url: String,
     pub api_key: Option<String>,
+    /// Pictures per second while the window changes, within what the provider takes.
     pub stream_fps: f32,
+    /// Longest time (ms) between two pictures of a window that stands still (`0`: only changes).
+    pub stream_keepalive_ms: u64,
     pub barge_in: bool,
     /// When true (`enabled = "auto"`), a pre-turn WebSocket connect/setup error falls back to the
     /// classic streaming `AgentRunner` instead of aborting the run.
@@ -150,7 +153,8 @@ fn build_resolved_duplex(
         model,
         ws_url,
         api_key,
-        stream_fps: cfg.duplex.stream_fps.clamp(0.5, 10.0),
+        stream_fps: spec.kind.stream_fps(cfg.duplex.stream_fps),
+        stream_keepalive_ms: cfg.duplex.stream_keepalive_ms,
         barge_in: cfg.duplex.barge_in,
         allow_fallback,
     }
@@ -342,6 +346,7 @@ pub fn to_realtime_options(run_opts: &RunOptions, duplex: &ResolvedDuplex) -> Re
         click_guard: run_opts.click_guard,
         full_duplex: true,
         stream_fps: duplex.stream_fps,
+        stream_keepalive_ms: duplex.stream_keepalive_ms,
         barge_in_on_scene_change: duplex.barge_in,
         ..Default::default()
     }
@@ -527,7 +532,9 @@ mod tests {
         assert_eq!(plan.spec_id, "gemini-live");
         assert_eq!(plan.provider, RealtimeProviderKind::GeminiLive);
         assert_eq!(plan.api_key.as_deref(), Some("gem-shared-key"));
-        assert!((plan.stream_fps - 4.5).abs() < f32::EPSILON);
+        // Gemini Live takes one picture per second, whatever is asked for.
+        assert!((plan.stream_fps - 1.0).abs() < f32::EPSILON);
+        assert_eq!(plan.stream_keepalive_ms, 1000);
         assert!(plan.allow_fallback);
 
         // Reviewer automatically falls back to the standard model (`ollama:qwen3-vl:8b`).

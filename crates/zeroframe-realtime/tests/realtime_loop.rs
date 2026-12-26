@@ -232,7 +232,7 @@ async fn full_duplex_pump_streams_dirty_frames_concurrently_without_spamming_sta
                 // mutation right after the first pushed frame arrives so slow CI VMs never race)
                 // and drain incoming background realtimeInput frames arriving concurrently!
                 scene_driver.bump_scene(200);
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(6000);
                 while let Ok(Some(Ok(bg))) =
                     tokio::time::timeout_at(deadline, ws.next()).await
                 {
@@ -336,6 +336,7 @@ async fn full_duplex_pump_streams_dirty_frames_concurrently_without_spamming_sta
                 settle_timeout_ms: 120,
                 full_duplex: true,
                 stream_fps: 10.0,
+                stream_keepalive_ms: 0,
                 barge_in_on_scene_change: false,
                 ..Default::default()
             },
@@ -1012,4 +1013,291 @@ cases:
         .await
         .expect("auto mode must return Ok(None) on connect failure");
     assert!(fallback.is_none(), "expected graceful fallback to AgentRunner");
+}
+
+/// Reads Gemini Live messages until the next turn is asked for; counts the pictures before it.
+async fn next_gemini_turn<S>(ws: &mut S) -> Option<usize>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let mut pictures = 0;
+    while let Some(Ok(msg)) = ws.next().await {
+        let Ok(text) = msg.into_text() else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+        if v.get("realtimeInput").is_some() {
+            pictures += 1;
+        } else if v.get("clientContent").is_some() {
+            return Some(pictures);
+        }
+    }
+    None
+}
+
+fn gemini_says(text: &str) -> Message {
+    let body = json!({ "serverContent": { "modelTurn": { "parts": [{ "text": text }] } } });
+    Message::Text(body.to_string().into())
+}
+
+fn gemini_flag(flag: &str) -> Message {
+    let content: Value = [(flag.to_string(), Value::Bool(true))].into_iter().collect::<serde_json::Map<_, _>>().into();
+    Message::Text(json!({ "serverContent": content }).to_string().into())
+}
+
+fn live_options(addr: std::net::SocketAddr, task: &str) -> RealtimeRunOptions {
+    RealtimeRunOptions {
+        provider: RealtimeProviderKind::GeminiLive,
+        ws_url: Some(format!("ws://{addr}/v1/realtime")),
+        api_key: Some("test-key".into()),
+        task: task.into(),
+        target: CaptureTarget::WindowTitle("DemoGame".into()),
+        max_image_width: 320,
+        max_turns: 6,
+        settle_timeout_ms: 100,
+        stream_fps: 10.0,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_window_is_broadcast_all_the_time_but_never_faster_than_the_provider_takes() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let platform = Arc::new(MockPlatform::new());
+    let scene = platform.clone();
+    // Pictures received during 3.5 s: of a window that stands still, then of one that never does.
+    let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
+    let seen_srv = seen.clone();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into())).await.unwrap();
+
+        for moving in [false, true] {
+            next_gemini_turn(&mut ws).await.unwrap();
+            let mut pictures = 0;
+            let end = tokio::time::Instant::now() + Duration::from_millis(3500);
+            let mut luma = 40u8;
+            let mut redraw = tokio::time::interval(Duration::from_millis(60));
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(end) => break,
+                    _ = redraw.tick(), if moving => {
+                        luma = luma.wrapping_add(50);
+                        scene.bump_scene(luma);
+                    }
+                    msg = ws.next() => {
+                        let text = msg.unwrap().unwrap().into_text().unwrap();
+                        pictures += usize::from(text.contains("realtimeInput"));
+                    }
+                }
+            }
+            seen_srv.lock().unwrap().push(pictures);
+            ws.send(gemini_says(if moving { "done \"watched\"\n" } else { "wait 10\n" })).await.unwrap();
+            ws.send(gemini_flag("turnComplete")).await.unwrap();
+        }
+        while ws.next().await.is_some() {}
+    });
+
+    let reviewer = MockReviewer::new(vec!["#1: window\npass 1 #1 \"seen\"\n"]);
+    let report = RealtimeAgentRunner::new(platform)
+        .with_reviewer(reviewer)
+        .run_ws(
+            RealtimeRunOptions {
+                barge_in_on_scene_change: false,
+                ..live_options(addr, "Watch the window")
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("broadcast run");
+
+    assert_eq!(report.total_steps, 2, "{report:#?}");
+    let seen = seen.lock().unwrap().clone();
+    assert!((2..=4).contains(&seen[0]), "a still window must stay on air, once a second: {seen:?}");
+    assert!((2..=4).contains(&seen[1]), "Gemini Live takes one picture a second at most: {seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_while_the_model_thinks_makes_it_look_again_and_drops_its_old_reply() {
+    look_again_when_the_window_changes(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_that_drops_the_old_reply_without_a_word_does_not_cost_the_new_one() {
+    look_again_when_the_window_changes(false).await;
+}
+
+/// `old_reply`: whether the reply that was cut short still arrives, and its end after it.
+async fn look_again_when_the_window_changes(old_reply: bool) {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let platform = Arc::new(MockPlatform::new());
+    let scene = platform.clone();
+    let asked_again: Arc<Mutex<Option<Duration>>> = Arc::default();
+    let asked_again_srv = asked_again.clone();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into())).await.unwrap();
+
+        // The window changes while the model is still thinking: it is asked again by itself.
+        next_gemini_turn(&mut ws).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let changed = Instant::now();
+        scene.bump_scene(235);
+        next_gemini_turn(&mut ws).await.unwrap();
+        *asked_again_srv.lock().unwrap() = Some(changed.elapsed());
+
+        // Only now the old reply arrives, then its end, then the answer to the new picture.
+        if old_reply {
+            ws.send(gemini_says("click 100 100\n")).await.unwrap();
+            ws.send(gemini_flag("interrupted")).await.unwrap();
+            ws.send(gemini_flag("turnComplete")).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        ws.send(gemini_says("click 500 500\n")).await.unwrap();
+        ws.send(gemini_flag("turnComplete")).await.unwrap();
+
+        while next_gemini_turn(&mut ws).await.is_some() {
+            ws.send(gemini_says("done \"clicked\"\n")).await.unwrap();
+            ws.send(gemini_flag("turnComplete")).await.unwrap();
+        }
+    });
+
+    let reviewer = MockReviewer::new(vec!["#1: old\n#2: new\n#3: clicked\npass 1 #3 \"clicked\"\n"]);
+    let report = RealtimeAgentRunner::new(platform.clone())
+        .with_reviewer(reviewer)
+        .run_ws(live_options(addr, "Click the button"), Arc::new(AtomicBool::new(false)))
+        .await
+        .expect("live run");
+
+    let took = asked_again.lock().unwrap().expect("must be asked again");
+    assert!(took < Duration::from_millis(1500), "took {took:?} to notice the change");
+    let clicks: Vec<_> = platform.recorded_events().into_iter().filter(|e| e.contains("Click {")).collect();
+    assert_eq!(clicks.len(), 1, "the old reply must not be acted on: {clicks:?}");
+    assert!(clicks[0].contains("x: 0.5, y: 0.5"), "{clicks:?}");
+    assert_eq!(report.summary, "clicked", "{report:#?}");
+    assert!(report.total_ms < 15_000, "a reply was lost and waited for: {report:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_without_a_rolling_context_is_asked_again_without_it() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let setup = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            if setup.contains("contextWindowCompression") {
+                let refusal = CloseFrame { code: CloseCode::Invalid, reason: "unknown field".into() };
+                let _ = ws.close(Some(refusal)).await;
+                continue;
+            }
+            ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into())).await.unwrap();
+            while next_gemini_turn(&mut ws).await.is_some() {
+                ws.send(gemini_says("done \"looked\"\n")).await.unwrap();
+                ws.send(gemini_flag("turnComplete")).await.unwrap();
+            }
+        }
+    });
+
+    let reviewer = MockReviewer::new(vec!["#1: window\npass 1 #1 \"seen\"\n"]);
+    let report = RealtimeAgentRunner::new(Arc::new(MockPlatform::new()))
+        .with_reviewer(reviewer)
+        .run_ws(live_options(addr, "Look at the window"), Arc::new(AtomicBool::new(false)))
+        .await
+        .expect("must go on without a rolling context");
+    assert!(report.passed, "{report:#?}");
+}
+
+/// A Gemini Live server that accepts one connection after the other and sets the session up.
+async fn next_session(listener: &TcpListener) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+    let setup = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(setup.contains("setup"), "a new session must be set up first: {setup}");
+    ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into())).await.unwrap();
+    ws
+}
+
+fn background_clicks(platform: &MockPlatform) -> Vec<String> {
+    platform.recorded_events().into_iter().filter(|e| e.contains("Click {")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_broadcast_goes_on_over_a_new_connection_when_the_old_one_ends() {
+    // Announced by the provider, or without warning in the middle of a reply.
+    for announced in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let platform = Arc::new(MockPlatform::new());
+        let clicked = platform.clone();
+        tokio::spawn(async move {
+            let mut ws = next_session(&listener).await;
+            next_gemini_turn(&mut ws).await.unwrap();
+            if announced {
+                ws.send(Message::Text(json!({ "goAway": { "timeLeft": "5s" } }).to_string().into())).await.unwrap();
+            }
+            ws.send(gemini_says("click 500 500\n")).await.unwrap();
+            if announced {
+                ws.send(gemini_flag("turnComplete")).await.unwrap();
+            } else {
+                while background_clicks(&clicked).is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                drop(ws);
+            }
+
+            let mut ws = next_session(&listener).await;
+            // The first question comes with a picture: this session has seen none yet.
+            assert_eq!(next_gemini_turn(&mut ws).await, Some(1));
+            ws.send(gemini_says("done \"clicked\"\n")).await.unwrap();
+            ws.send(gemini_flag("turnComplete")).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+
+        let reviewer = MockReviewer::new(vec!["#1: before\n#2: after\npass 1 #2 \"clicked\"\n"]);
+        let options = RealtimeRunOptions {
+            barge_in_on_scene_change: false,
+            ..live_options(addr, "Click the button")
+        };
+        let report = RealtimeAgentRunner::new(platform.clone())
+            .with_reviewer(reviewer)
+            .run_ws(options, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("must go on");
+        assert!(report.passed, "announced: {announced}: {report:#?}");
+        assert_eq!(background_clicks(&platform).len(), 1, "announced: {announced}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_cannot_be_made_again_is_no_fault_of_the_app() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut ws = next_session(&listener).await;
+        next_gemini_turn(&mut ws).await.unwrap();
+        // Nobody listens any more.
+    });
+    let platform = Arc::new(MockPlatform::new());
+    let report = RealtimeAgentRunner::new(platform)
+        .run_ws(live_options(addr, "Click the button"), Arc::new(AtomicBool::new(false)))
+        .await
+        .expect("a report");
+    assert!(!report.passed && report.inconclusive, "{report:#?}");
+    assert!(report.summary.contains("could not be made again"), "{}", report.summary);
 }

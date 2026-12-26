@@ -62,6 +62,10 @@ fn default_duplex_fps() -> f32 {
     3.0
 }
 
+fn default_duplex_keepalive_ms() -> u64 {
+    1000
+}
+
 fn default_true() -> bool {
     true
 }
@@ -82,9 +86,14 @@ pub struct DuplexConfig {
     pub api_key: Option<String>,
     /// Optional custom WebSocket URL (e.g. self-hosted gateway or local proxy).
     pub ws_url: Option<String>,
-    /// Background frame pump sampling rate in Hz (clamped to `0.5..=10.0`, default: `3.0`).
+    /// Most pictures per second sent while the window changes (`0.5..=10.0`, default: `3.0`; never
+    /// more than the provider takes, e.g. 1 for Gemini Live).
     #[serde(default = "default_duplex_fps")]
     pub stream_fps: f32,
+    /// The window is broadcast to the model even while it stands still: longest time in ms between
+    /// two pictures (default: `1000`; `0` = only send changes, which costs less).
+    #[serde(default = "default_duplex_keepalive_ms")]
+    pub stream_keepalive_ms: u64,
     /// Cancel stale queued follow-up actions when a major scene transition occurs mid-reply.
     #[serde(default = "default_true")]
     pub barge_in: bool,
@@ -99,6 +108,7 @@ impl Default for DuplexConfig {
             api_key: None,
             ws_url: None,
             stream_fps: default_duplex_fps(),
+            stream_keepalive_ms: default_duplex_keepalive_ms(),
             barge_in: true,
         }
     }
@@ -614,7 +624,8 @@ enabled = "auto"          # "auto" (default) | true | false
 # provider = "gemini-live"  # gemini-live | qwen-realtime | doubao-realtime | openai-realtime | custom-realtime
 # model = "models/gemini-robotics-er-2-streaming-preview"
 # ws_url = "wss://..."      # optional custom WebSocket gateway URL
-stream_fps = 3.0          # dirty-frame push rate (0.5..=10.0)
+stream_fps = 3.0          # most pictures per second while the window changes (Gemini and Qwen take 1)
+stream_keepalive_ms = 1000  # a picture at least this often while it stands still; 0 = only changes (cheaper)
 barge_in = true           # cancel stale queued follow-up actions on mid-reply scene jumps
 
 # Optional: uncomment only the providers you want to configure in this file
@@ -661,6 +672,7 @@ mod tests {
         assert_eq!(old.review_mode, None);
         assert_eq!(old.duplex.enabled, DuplexMode::Auto);
         assert!((old.duplex.stream_fps - 3.0).abs() < f32::EPSILON);
+        assert_eq!(old.duplex.stream_keepalive_ms, 1000);
         assert!(old.duplex.barge_in);
     }
 

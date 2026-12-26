@@ -5,11 +5,13 @@
 //! deduction, PID crash/freeze anomaly detection, and `TestTraceRecorder` (trace.jsonl +
 //! report.json + report.html + junit.xml).
 //!
-//! In full-duplex mode (`run_ws` / `run_with_split` with `full_duplex: true`), an independent
-//! background frame pump samples the hot GPU capture stream at `stream_fps`, pushes dirty frames
-//! concurrently over the open WebSocket while the model is thinking or actions are executing,
-//! feeds the freshest frame straight into the next turn without duplicate uploads, and triggers
-//! mid-reply barge-in cancellation when a major scene transition invalidates queued actions.
+//! In full-duplex mode (`run_ws` / `run_with_split` with `full_duplex: true`) the bound window is
+//! broadcast to the model for the whole run: an independent pump looks at the window several times
+//! a second and sends a picture as soon as something changed (at most `stream_fps`, and never more
+//! than the provider takes), and at least every `stream_keepalive_ms` when nothing did. It goes on
+//! while the model is thinking and while actions are executing, feeds the freshest frame straight
+//! into the next turn without uploading it twice, and cuts a reply short when the scene it was
+//! based on is gone.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +53,9 @@ use crate::protocol::{
 use crate::transport::{RealtimeReceiver, RealtimeSender, RealtimeTransport, WebSocketTransport};
 use crate::{RealtimeError, Result};
 
+/// How often the model gets a picture of a window that stands still.
+pub const DEFAULT_KEEPALIVE_MS: u64 = 1000;
+
 #[derive(Debug, Clone)]
 pub struct RealtimeRunOptions {
     pub provider: RealtimeProviderKind,
@@ -85,18 +90,24 @@ pub struct RealtimeRunOptions {
     pub click_guard: bool,
     /// Enable full-duplex continuous frame streaming over split WebSockets (default: true).
     pub full_duplex: bool,
-    /// Background frame pump polling rate in Hz (clamped to `0.5..=10.0`, default: `3.0`).
+    /// Most pictures per second sent while the window is changing (clamped to `0.5..=10.0` and to
+    /// what the provider takes, default: `3.0`).
     pub stream_fps: f32,
-    /// Minimum animation-filtered changed screen share (`0.0..=1.0`) required to push a
-    /// background stream frame, avoiding wasted visual tokens on static screens (default: `0.015`).
+    /// Animation-filtered changed screen share (`0.0..=1.0`) that counts as a change worth sending
+    /// at once; anything smaller goes out with the next keepalive picture (default: `0.015`).
     pub stream_change_threshold: f32,
-    /// Optional keepalive interval (ms) to push a frame even when static (`0` = dirty frames only).
+    /// Longest time (ms) the model goes without a new picture while the window stands still
+    /// (default: `1000`; `0` = only send when something changed).
     pub stream_keepalive_ms: u64,
     /// Cancel and drop stale queued follow-up actions when a major scene change occurs mid-reply
     /// after an earlier action already took effect (default: `true`).
     pub barge_in_on_scene_change: bool,
     /// Animation-filtered changed share considered a major scene change for barge-in (default: `0.35`).
     pub barge_in_threshold: f32,
+    /// Ask the provider to drop the oldest pictures instead of ending the session once it has seen
+    /// a couple of minutes of video (default: `true`; [`RealtimeAgentRunner::run_ws`] goes on
+    /// without it if the model does not take the setting).
+    pub rolling_context: bool,
 }
 
 impl Default for RealtimeRunOptions {
@@ -129,16 +140,82 @@ impl Default for RealtimeRunOptions {
             full_duplex: true,
             stream_fps: 3.0,
             stream_change_threshold: 0.015,
-            stream_keepalive_ms: 0,
+            stream_keepalive_ms: DEFAULT_KEEPALIVE_MS,
             barge_in_on_scene_change: true,
             barge_in_threshold: 0.35,
+            rolling_context: true,
+        }
+    }
+}
+
+/// Longest time between two looks at the window, however few pictures the provider takes: a scene
+/// that is gone must cut the reply short right away, not when the next picture is due.
+const LOOK_EVERY: Duration = Duration::from_millis(200);
+
+/// Times in a row a reply may be cut short before it did anything, so that a window that never
+/// stands still cannot keep the model from ever acting.
+const MAX_EARLY_CUTS: u32 = 2;
+
+/// What is left of a reply that was cut short. Its last words can still arrive after the next turn
+/// was asked for, and must not be taken for the answer to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutReply {
+    /// Nothing: what arrives belongs to the current turn.
+    Settled,
+    /// Cut before its first word. A provider may stop it without a word about it, so only what
+    /// arrives right after the next question is taken for it.
+    Silent,
+    /// Cut while it was being written: it goes on until its end is seen.
+    Talking,
+    /// The provider said that it stopped the old reply; some also close its turn after that.
+    Closing,
+}
+
+/// How long after the next question the first words of a reply cut before them can still arrive.
+/// The answer to the new question takes longer: it has to be thought up first.
+const OLD_WORDS_ARRIVE_WITHIN: Duration = Duration::from_millis(500);
+
+impl CutReply {
+    /// The state right after cutting a reply whose end was not seen.
+    fn cut(had_words: bool) -> Self {
+        if had_words { Self::Talking } else { Self::Silent }
+    }
+
+    /// The event, unless it belongs to the reply that was cut short; `asked` is how long ago the
+    /// current question went out.
+    fn pass(&mut self, event: RealtimeServerEvent, asked: Duration) -> Option<RealtimeServerEvent> {
+        use RealtimeServerEvent::{Interrupted, TextDelta, TurnComplete};
+        match (*self, &event) {
+            (Self::Silent, TextDelta(_)) if asked < OLD_WORDS_ARRIVE_WITHIN => {
+                *self = Self::Talking;
+                None
+            }
+            (Self::Talking, TextDelta(_)) => None,
+            (Self::Silent | Self::Closing, TextDelta(_)) => {
+                *self = Self::Settled;
+                Some(event)
+            }
+            (Self::Silent | Self::Talking | Self::Closing, Interrupted) => {
+                *self = Self::Closing;
+                None
+            }
+            (Self::Silent | Self::Talking | Self::Closing, TurnComplete) => {
+                *self = Self::Settled;
+                None
+            }
+            _ => Some(event),
         }
     }
 }
 
 #[derive(Default)]
 struct StreamState {
+    /// The picture the model was sent last, and when.
     last_pushed_luma: Option<LumaGrid>,
+    last_push: Option<Instant>,
+    /// The scene the current reply is based on.
+    scene_luma: Option<LumaGrid>,
+    /// A change the model was already sent and has not been asked about yet.
     pending_frame: Option<CapturedFrame>,
     unaccounted_bytes: u64,
     unaccounted_frames: u64,
@@ -170,9 +247,25 @@ impl Default for StreamHub {
 }
 
 impl StreamHub {
-    fn record_turn_frame(&self, luma: &LumaGrid) {
-        if let Ok(mut st) = self.state.lock() {
+    /// A turn is asked for on this picture; `sent_now` if it goes out together with the question.
+    /// Returns the scene epoch the reply starts from.
+    fn turn_starts(&self, luma: &LumaGrid, sent_now: bool) -> u64 {
+        self.in_flight_reply.store(true, Ordering::Release);
+        let Ok(mut st) = self.state.lock() else { return 0 };
+        st.scene_luma = Some(luma.clone());
+        if sent_now {
             st.last_pushed_luma = Some(luma.clone());
+            st.last_push = Some(Instant::now());
+            st.pending_frame = None;
+        }
+        st.scene_change_epoch
+    }
+
+    /// A new session has seen nothing yet.
+    fn session_renewed(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.last_pushed_luma = None;
+            st.last_push = None;
             st.pending_frame = None;
         }
     }
@@ -220,6 +313,76 @@ trait SessionIo: Send {
     async fn send_text(&mut self, text: String) -> Result<()>;
     async fn recv_text(&mut self) -> Result<Option<String>>;
     fn pump_sender(&self) -> Option<Arc<dyn RealtimeSender>>;
+    /// Whether a lost connection can be replaced by a new one.
+    fn can_reconnect(&self) -> bool {
+        false
+    }
+    async fn reconnect(&mut self) -> Result<()> {
+        Err(RealtimeError::Transport("this connection cannot be made again".into()))
+    }
+}
+
+/// The sending half of whatever connection is up, so that the frame pump outlives a reconnect.
+struct Link(AsyncMutex<Arc<dyn RealtimeSender>>);
+
+#[async_trait]
+impl RealtimeSender for Link {
+    async fn send_text(&self, text: String) -> Result<()> {
+        let sender = Arc::clone(&*self.0.lock().await);
+        sender.send_text(text).await
+    }
+
+    async fn close(&self) -> Result<()> {
+        let sender = Arc::clone(&*self.0.lock().await);
+        sender.close().await
+    }
+}
+
+/// A session over a WebSocket this client opened itself and can open again.
+struct WsSessionIo {
+    url: String,
+    headers: Vec<(String, String)>,
+    link: Arc<Link>,
+    receiver: Box<dyn RealtimeReceiver>,
+}
+
+impl WsSessionIo {
+    async fn connect(url: String, headers: Vec<(String, String)>) -> Result<Self> {
+        let (sender, receiver) = WebSocketTransport::connect(&url, &headers).await?.split();
+        Ok(Self {
+            url,
+            headers,
+            link: Arc::new(Link(AsyncMutex::new(sender))),
+            receiver,
+        })
+    }
+}
+
+#[async_trait]
+impl SessionIo for WsSessionIo {
+    async fn send_text(&mut self, text: String) -> Result<()> {
+        self.link.send_text(text).await
+    }
+
+    async fn recv_text(&mut self) -> Result<Option<String>> {
+        self.receiver.recv_text().await
+    }
+
+    fn pump_sender(&self) -> Option<Arc<dyn RealtimeSender>> {
+        Some(Arc::clone(&self.link) as Arc<dyn RealtimeSender>)
+    }
+
+    fn can_reconnect(&self) -> bool {
+        true
+    }
+
+    async fn reconnect(&mut self) -> Result<()> {
+        let _ = self.link.close().await;
+        let (sender, receiver) = WebSocketTransport::connect(&self.url, &self.headers).await?.split();
+        *self.link.0.lock().await = sender;
+        self.receiver = receiver;
+        Ok(())
+    }
 }
 
 struct SplitSessionIo<'a> {
@@ -277,16 +440,16 @@ fn spawn_frame_pump(
     barge_in_threshold: f32,
     stop: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
-    let fps = stream_fps.clamp(0.5, 10.0);
-    let period = Duration::from_millis((1000.0 / fps).round().max(50.0) as u64);
-    let keepalive = (keepalive_ms > 0).then(|| Duration::from_millis(keepalive_ms));
+    let period = Duration::from_secs_f32(1.0 / provider.stream_fps(stream_fps));
+    let keepalive = (keepalive_ms > 0).then(|| Duration::from_millis(keepalive_ms).max(period));
+    // Ticks are not exact to the millisecond.
+    let due = |since: Duration, every: Duration| since + Duration::from_millis(10) >= every;
 
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(period);
+        let mut ticker = tokio::time::interval(period.min(LOOK_EVERY));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // Consume the immediate tick 0 so step 1 sends the initial frame + task prompt first.
         ticker.tick().await;
-        let mut last_push = Instant::now();
 
         loop {
             ticker.tick().await;
@@ -312,55 +475,164 @@ fn spawn_frame_pump(
                 continue;
             };
 
-            let prev_luma = hub
-                .state
-                .lock()
-                .ok()
-                .and_then(|st| st.last_pushed_luma.clone());
-            let share = match prev_luma {
-                Some(ref prev) => changed_share(prev, &frame.luma, watch.ambient().as_ref()),
-                None => 1.0,
+            let ambient = watch.ambient();
+            let share = |from: &Option<LumaGrid>| {
+                from.as_ref()
+                    .map_or(1.0, |f| changed_share(f, &frame.luma, ambient.as_ref()))
             };
-            let due_keepalive = keepalive.is_some_and(|ka| last_push.elapsed() >= ka);
-            if share < change_threshold && !due_keepalive {
-                continue;
-            }
-            if share >= barge_in_threshold {
+            let mut jumped = false;
+            let (changed, since_push) = {
+                let Ok(mut st) = hub.state.lock() else { break };
+                let Some(since_push) = st.last_push.map(|t| t.elapsed()) else {
+                    // The first picture goes out with the first question.
+                    continue;
+                };
+                let changed = share(&st.last_pushed_luma) >= change_threshold;
+                if hub.in_flight_reply.load(Ordering::Acquire)
+                    && share(&st.scene_luma) >= barge_in_threshold
+                {
+                    st.scene_luma = Some(frame.luma.clone());
+                    st.scene_change_epoch += 1;
+                    jumped = true;
+                }
+                if changed {
+                    // The picture sent before no longer shows the window as it is.
+                    st.pending_frame = None;
+                }
+                (changed, since_push)
+            };
+            if jumped {
                 // A real page/scene transition occurred while watching; do not let it pollute
                 // ScreenWatch's ambient animation model.
                 watch.discard_learning(false);
+                hub.barge_notify.notify_waiters();
             }
 
+            let send = (changed && due(since_push, period))
+                || keepalive.is_some_and(|every| due(since_push, every));
+            if !send {
+                continue;
+            }
             let jpeg_bytes = frame.jpeg.len() as u64;
+            let nth = hub.state.lock().map(|st| st.total_pushed_frames).unwrap_or(0);
             let mut push_ok = true;
-            for outbound in encode_frame_only(provider, &frame.jpeg) {
+            for outbound in encode_frame_only(provider, &frame.jpeg, nth) {
                 if sender.send_text(outbound).await.is_err() {
                     push_ok = false;
                     break;
                 }
             }
             if !push_ok {
-                break;
+                // The run notices as well, and either connects again or ends.
+                continue;
             }
-            last_push = Instant::now();
 
-            let mut should_barge = false;
             if let Ok(mut st) = hub.state.lock() {
                 st.last_pushed_luma = Some(frame.luma.clone());
-                st.pending_frame = Some(frame);
+                st.last_push = Some(Instant::now());
+                // A keepalive picture is no sign that the window reacted to anything.
+                if changed || st.pending_frame.is_some() {
+                    st.pending_frame = Some(frame);
+                }
                 st.unaccounted_frames += 1;
                 st.unaccounted_bytes += jpeg_bytes;
                 st.total_pushed_frames += 1;
-                if hub.in_flight_reply.load(Ordering::Acquire) && share >= barge_in_threshold {
-                    st.scene_change_epoch += 1;
-                    should_barge = true;
-                }
-            }
-            if should_barge {
-                hub.barge_notify.notify_waiters();
             }
         }
     })
+}
+
+/// Send the session configuration over a fresh connection and await its acknowledgement, so that no
+/// picture races ahead of it.
+async fn open_session<IO: SessionIo + ?Sized>(
+    io: &mut IO,
+    opts: &RealtimeRunOptions,
+    model: &str,
+    system_prompt: &str,
+) -> Result<()> {
+    let setup_msg =
+        encode_session_setup(opts.provider, model, system_prompt, opts.rolling_context);
+    io.send_text(setup_msg)
+        .await
+        .map_err(|e| RealtimeError::Connect(format!("session setup send failed: {e}")))?;
+    let setup_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = setup_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, io.recv_text()).await {
+            Ok(Ok(Some(raw))) => match decode_server_message(opts.provider, &raw) {
+                RealtimeServerEvent::SessionReady => break,
+                RealtimeServerEvent::Error(err) => {
+                    return Err(RealtimeError::Connect(format!(
+                        "realtime server rejected session setup: {err}"
+                    )));
+                }
+                _ => {}
+            },
+            Ok(Ok(None)) => {
+                return Err(RealtimeError::Connect(
+                    "realtime server closed connection during session setup".into(),
+                ));
+            }
+            Ok(Err(e)) => {
+                return Err(RealtimeError::Connect(format!(
+                    "realtime setup failed: {e}"
+                )));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Tries to replace a lost connection, a little further apart each time.
+const RECONNECT_AFTER: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+    Duration::from_millis(4000),
+];
+
+/// Connections lost in a row, without a single answer in between, before the run gives up.
+const MAX_LOST_IN_A_ROW: u32 = 3;
+
+/// Go on over a new connection.
+async fn renew_session<IO: SessionIo + ?Sized>(
+    io: &mut IO,
+    opts: &RealtimeRunOptions,
+    model: &str,
+    system_prompt: &str,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mut last = RealtimeError::Transport("stopped while connecting again".into());
+    for wait in RECONNECT_AFTER {
+        tokio::time::sleep(wait).await;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        last = match io.reconnect().await {
+            Ok(()) => match open_session(io, opts, model, system_prompt).await {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            },
+            Err(e) => e,
+        };
+    }
+    Err(last)
+}
+
+/// Tell the provider to stop the current reply, and return how long to wait for it to say that it
+/// did. A provider without such a message stops when the next turn is asked for.
+async fn cut_short<IO: SessionIo + ?Sized>(io: &mut IO, provider: RealtimeProviderKind) -> Duration {
+    match encode_response_cancel(provider) {
+        Some(cancel) => {
+            let _ = io.send_text(cancel).await;
+            Duration::from_millis(250)
+        }
+        None => Duration::ZERO,
+    }
 }
 
 pub struct RealtimeAgentRunner {
@@ -417,13 +689,24 @@ impl RealtimeAgentRunner {
         }
 
         let (url, headers) = build_ws_endpoint(opts.provider, &base_url, &model, api_key.as_deref());
-        let transport = WebSocketTransport::connect(&url, &headers).await?;
-        let (sender, mut receiver) = transport.split();
-        let res = self
-            .run_with_split(Arc::clone(&sender), receiver.as_mut(), opts, &model, stop)
-            .await;
-        let _ = sender.close().await;
-        res
+        let mut opts = opts;
+        loop {
+            let mut io = WsSessionIo::connect(url.clone(), headers.clone()).await?;
+            let res = self
+                .run_engine(&mut io, opts.clone(), &model, Arc::clone(&stop))
+                .await;
+            let _ = io.link.close().await;
+            match res {
+                // Nothing was sent to the window yet: the session itself was turned down.
+                Err(RealtimeError::Connect(why))
+                    if opts.rolling_context && opts.provider.has_rolling_context() =>
+                {
+                    tracing::warn!("session setup refused ({why}); trying again without a rolling context");
+                    opts.rolling_context = false;
+                }
+                res => return res,
+            }
+        }
     }
 
     /// Execute a full-duplex realtime closed-loop session over independent sender/receiver halves.
@@ -458,6 +741,7 @@ impl RealtimeAgentRunner {
         model: &str,
         stop: Arc<AtomicBool>,
     ) -> Result<TestReport> {
+        opts.jpeg_quality = opts.provider.jpeg_quality(opts.jpeg_quality);
         opts.target = bind_target(&self.platform, &opts.target, opts.mode)
             .await
             .map_err(|e| RealtimeError::Platform(e.to_string()))?;
@@ -478,42 +762,8 @@ impl RealtimeAgentRunner {
             });
         }
 
-        // Send initial session configuration over the persistent socket and await setup ack so
-        // frame pumps never race ahead of server-side session initialization.
         let system_prompt = build_system_prompt(opts.coord_space, opts.game_testing);
-        let setup_msg = encode_session_setup(opts.provider, model, &system_prompt);
-        io.send_text(setup_msg)
-            .await
-            .map_err(|e| RealtimeError::Connect(format!("session setup send failed: {e}")))?;
-        let setup_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let rem = setup_deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(rem, io.recv_text()).await {
-                Ok(Ok(Some(raw))) => match decode_server_message(opts.provider, &raw) {
-                    RealtimeServerEvent::SessionReady => break,
-                    RealtimeServerEvent::Error(err) => {
-                        return Err(RealtimeError::Connect(format!(
-                            "realtime server rejected session setup: {err}"
-                        )));
-                    }
-                    _ => {}
-                },
-                Ok(Ok(None)) => {
-                    return Err(RealtimeError::Connect(
-                        "realtime server closed connection during session setup".into(),
-                    ));
-                }
-                Ok(Err(e)) => {
-                    return Err(RealtimeError::Connect(format!(
-                        "realtime setup failed: {e}"
-                    )));
-                }
-                Err(_) => break,
-            }
-        }
+        open_session(io, &opts, model, &system_prompt).await?;
 
         // Warm up the independent reviewer in the background while the realtime session runs.
         let ready = self.reviewer.as_ref().map(|r| {
@@ -580,11 +830,17 @@ impl RealtimeAgentRunner {
         };
 
         let mut active_mode = opts.mode.initial_effective();
+        let mut cut_reply = CutReply::Settled;
+        let mut early_cuts = 0u32;
+        // The connection was lost or is about to be closed: go on over a new one with the next step.
+        let mut renew = false;
+        let mut lost_in_a_row = 0u32;
 
         for step in 1..=opts.max_turns {
             last_step = step;
             if stop.load(Ordering::Relaxed) {
                 summary = "Stopped by user/agent".into();
+                inconclusive = true;
                 break;
             }
 
@@ -606,6 +862,22 @@ impl RealtimeAgentRunner {
                 summary = msg;
                 passed = false;
                 break;
+            }
+
+            if std::mem::take(&mut renew) {
+                // No picture goes out before the new session is set up.
+                let _gate = hub.pause_gate.lock().await;
+                if let Err(e) = renew_session(io, &opts, model, &system_prompt, &stop).await {
+                    summary = if stop.load(Ordering::Relaxed) {
+                        "Stopped by user/agent".into()
+                    } else {
+                        format!("NOT CONFIRMED: the connection to the model was lost and could not be made again: {e}")
+                    };
+                    inconclusive = true;
+                    break;
+                }
+                hub.session_renewed();
+                cut_reply = CutReply::Settled;
             }
 
             // Acquire freshest frame: prefer a frame already captured & pushed by the background
@@ -747,18 +1019,35 @@ impl RealtimeAgentRunner {
             // Serialize turn outbound messages against the background pump, then immediately
             // release so the pump can keep streaming dirty frames while the model replies.
             let req_started = Instant::now();
-            {
+            let asked: Result<u64> = async {
                 let _send_gate = hub.pause_gate.lock().await;
+                let epoch = hub.turn_starts(&frame.luma, !already_pushed);
                 let outbound_msgs = if already_pushed {
-                    encode_turn_trigger(opts.provider, &user_prompt)
+                    encode_turn_trigger(opts.provider, &system_prompt, &user_prompt)
                 } else {
-                    hub.record_turn_frame(&frame.luma);
-                    encode_frame_and_turn(opts.provider, &frame.jpeg, &user_prompt, true)
+                    encode_frame_and_turn(opts.provider, &system_prompt, &frame.jpeg, &user_prompt)
                 };
                 for outbound in outbound_msgs {
                     io.send_text(outbound).await?;
                 }
+                Ok(epoch)
             }
+            .await;
+            let turn_epoch = match asked {
+                Ok(epoch) => epoch,
+                Err(e) if io.can_reconnect() && lost_in_a_row < MAX_LOST_IN_A_ROW => {
+                    tracing::warn!("connection lost before step {step}: {e}");
+                    hub.in_flight_reply.store(false, Ordering::Release);
+                    lost_in_a_row += 1;
+                    renew = true;
+                    continue;
+                }
+                Err(e) => {
+                    summary = format!("NOT CONFIRMED: the connection to the model was lost: {e}");
+                    inconclusive = true;
+                    break;
+                }
+            };
 
             // Stream action lines incrementally the moment deltas arrive over the WebSocket,
             // with full-duplex barge-in if a major scene change invalidates stale follow-up actions.
@@ -776,8 +1065,6 @@ impl RealtimeAgentRunner {
             let mut claimed: Option<Claim> = None;
             let turn_deadline = Instant::now() + Duration::from_millis(opts.turn_timeout_ms);
 
-            let turn_epoch = hub.scene_change_epoch();
-            hub.in_flight_reply.store(true, Ordering::Release);
             let mut burst = ForegroundBurst::from_env();
             clicks.observed();
 
@@ -793,6 +1080,7 @@ impl RealtimeAgentRunner {
                 if rem.is_zero() {
                     if barge_in_sent {
                         // Drain cap reached after cancel; proceed directly to the fresh frame.
+                        cut_reply = CutReply::cut(first_delta_seen);
                         break;
                     }
                     let msg = format!(
@@ -810,68 +1098,66 @@ impl RealtimeAgentRunner {
                     break;
                 }
 
+                // A reply is cut short when the scene jumps after its first input, or before it did
+                // anything at all: it was thought up for a screen that is gone.
+                let early = step_actions == 0;
                 let can_barge = opts.full_duplex
                     && opts.barge_in_on_scene_change
-                    && step_inputs > 0
+                    && (step_inputs > 0 || (early && early_cuts < MAX_EARLY_CUTS))
                     && !ignore_rest
                     && !barge_in_sent;
 
                 let incoming = if can_barge && hub.scene_change_epoch() != turn_epoch {
-                    // Scene already jumped while executing the previous action; trigger barge-in now.
                     ignore_rest = true;
                     barge_in_sent = true;
-                    barge_drain_deadline = Some(Instant::now() + Duration::from_millis(250));
-                    if let Some(cancel_msg) = encode_response_cancel(opts.provider) {
-                        let _ = io.send_text(cancel_msg).await;
-                    }
-                    history.push(
-                        "[barge-in] scene changed mid-reply; dropped stale follow-up actions"
-                            .into(),
-                    );
+                    barge_drain_deadline =
+                        Some(Instant::now() + cut_short(io, opts.provider).await);
+                    history.push(if early {
+                        early_cuts += 1;
+                        "[live] the window changed while you were thinking; look at it as it is now"
+                            .into()
+                    } else {
+                        "[barge-in] scene changed mid-reply; dropped stale follow-up actions".into()
+                    });
                     continue;
                 } else {
                     tokio::select! {
                         biased;
-                        () = hub.barge_notify.notified(), if can_barge => {
-                            if hub.scene_change_epoch() != turn_epoch {
-                                ignore_rest = true;
-                                barge_in_sent = true;
-                                barge_drain_deadline = Some(Instant::now() + Duration::from_millis(250));
-                                if let Some(cancel_msg) = encode_response_cancel(opts.provider) {
-                                    let _ = io.send_text(cancel_msg).await;
-                                }
-                                history.push(
-                                    "[barge-in] scene changed mid-reply; dropped stale follow-up actions"
-                                        .into(),
-                                );
-                            }
-                            continue;
-                        }
+                        // The epoch is looked at again above.
+                        () = hub.barge_notify.notified(), if can_barge => continue,
                         recv = tokio::time::timeout(rem, io.recv_text()) => match recv {
                             Ok(Ok(Some(raw))) => raw,
-                            Ok(Ok(None)) => {
-                                summary = "Realtime WebSocket closed by server".into();
-                                inconclusive = true;
-                                finished_run = true;
-                                break;
-                            }
-                            Ok(Err(e)) => {
-                                let msg = format!("Realtime transport error: {e}");
-                                anomalies.push(msg.clone());
+                            lost @ (Ok(Ok(None)) | Ok(Err(_))) => {
+                                let why = match lost {
+                                    Ok(Err(e)) => format!("Realtime transport error: {e}"),
+                                    _ => "Realtime WebSocket closed by server".to_string(),
+                                };
                                 if let Some(ref mut rec) = trace {
                                     let _ = rec.record(&TraceEvent::Anomaly {
                                         step,
                                         kind: AnomalyKind::ModelError,
-                                        detail: msg.clone(),
+                                        detail: why.clone(),
                                     });
                                 }
-                                summary = msg;
+                                if io.can_reconnect() && lost_in_a_row < MAX_LOST_IN_A_ROW {
+                                    tracing::warn!("{why}; connecting again");
+                                    lost_in_a_row += 1;
+                                    renew = true;
+                                    history.push(
+                                        "[live] the connection was lost in the middle of your reply; what is listed above was done, nothing after it"
+                                            .into(),
+                                    );
+                                    break;
+                                }
+                                anomalies.push(why.clone());
+                                summary = why;
                                 inconclusive = true;
                                 finished_run = true;
                                 break;
                             }
                             Err(_) => {
                                 if barge_in_sent {
+                                    cut_reply = CutReply::cut(first_delta_seen);
                                     break;
                                 }
                                 let msg = format!("Realtime recv timed out at step {step}");
@@ -882,9 +1168,21 @@ impl RealtimeAgentRunner {
                     }
                 };
 
-                let (actions, turn_complete) = match decode_server_message(opts.provider, &incoming) {
+                let event = decode_server_message(opts.provider, &incoming);
+                let Some(event) = cut_reply.pass(event, req_started.elapsed()) else {
+                    continue;
+                };
+                let (actions, turn_complete) = match event {
                     RealtimeServerEvent::SessionReady | RealtimeServerEvent::Ignored => continue,
-                    RealtimeServerEvent::Interrupted => (Vec::new(), true),
+                    RealtimeServerEvent::GoAway => {
+                        // This reply can still end; the next question goes over a new connection.
+                        renew = io.can_reconnect();
+                        continue;
+                    }
+                    RealtimeServerEvent::Interrupted => {
+                        cut_reply = CutReply::Closing;
+                        (Vec::new(), true)
+                    }
                     RealtimeServerEvent::Error(err) => {
                         let msg = format!("Realtime server error: {err}");
                         anomalies.push(msg.clone());
@@ -960,10 +1258,7 @@ impl RealtimeAgentRunner {
                                 if opts.full_duplex && !barge_in_sent {
                                     barge_in_sent = true;
                                     barge_drain_deadline =
-                                        Some(Instant::now() + Duration::from_millis(250));
-                                    if let Some(cancel_msg) = encode_response_cancel(opts.provider) {
-                                        let _ = io.send_text(cancel_msg).await;
-                                    }
+                                        Some(Instant::now() + cut_short(io, opts.provider).await);
                                 }
                                 break;
                             }
@@ -971,6 +1266,7 @@ impl RealtimeAgentRunner {
                     }
                     step_actions += 1;
                     total_actions += 1;
+                    early_cuts = 0;
                     typed_text
                         .before_action(
                             &self.platform,
@@ -1087,6 +1383,9 @@ impl RealtimeAgentRunner {
                         Action::Assert { expectation } => unverified_claims.push(expectation),
                         _ => {}
                     }
+                }
+                if turn_complete {
+                    lost_in_a_row = 0;
                 }
                 if turn_complete || (finished_run && ignore_rest) {
                     break;
@@ -1420,7 +1719,7 @@ impl RealtimeAgentRunner {
         prompt: &str,
         timeout_ms: u64,
     ) -> std::result::Result<String, String> {
-        for outbound in encode_frame_and_turn(provider, jpeg, prompt, true) {
+        for outbound in encode_frame_and_turn(provider, "", jpeg, prompt) {
             io.send_text(outbound).await.map_err(|e| e.to_string())?;
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -1442,7 +1741,9 @@ impl RealtimeAgentRunner {
                     return Ok(text);
                 }
                 RealtimeServerEvent::Error(e) => return Err(e),
-                RealtimeServerEvent::SessionReady | RealtimeServerEvent::Ignored => {}
+                RealtimeServerEvent::SessionReady
+                | RealtimeServerEvent::GoAway
+                | RealtimeServerEvent::Ignored => {}
             }
         }
     }

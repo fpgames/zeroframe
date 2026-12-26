@@ -344,3 +344,50 @@ async fn plain_text_markdown_blackbox_cases_drive_ai_and_report_token_usage() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Runs one DSL case in the default mode; with `stop_after_click`, the stop switch is pressed a
+/// moment after the first click arrived.
+async fn run_script(
+    platform: &Arc<MockPlatform>,
+    script: &str,
+    stop_after_click: bool,
+) -> zeroframe_core::SuiteReport {
+    let mut spec = TestSuiteSpec::from_yaml_str("name: s\nwindow: DemoGame\ncases:\n  - name: c\n    script: x\n").unwrap();
+    spec.cases[0].script = Some(script.into());
+    let stop = Arc::new(AtomicBool::new(false));
+    if stop_after_click {
+        let (stop, platform) = (stop.clone(), platform.clone());
+        tokio::spawn(async move {
+            while platform.recorded_events().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stop.store(true, Ordering::SeqCst);
+        });
+    }
+    SuiteRunner::new(platform.clone())
+        .run(&spec, Path::new("."), SuiteRunOptions::default(), stop)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_script_step_is_not_repeated_when_the_app_only_needs_a_moment() {
+    let platform = Arc::new(MockPlatform::new());
+    platform.set_effect_delay_ms(700);
+    let report = run_script(&platform, "click 500 500\ndone \"bought\"", false).await;
+    assert!(report.passed, "{report:#?}");
+    let events = platform.recorded_events();
+    assert_eq!(events.iter().filter(|e| e.contains("Click {") || e.starts_with("click ")).count(), 1, "{events:?}");
+    assert!(!events.iter().any(|e| e.starts_with("focus ")), "{events:?}");
+}
+
+#[tokio::test]
+async fn a_case_stopped_halfway_is_no_pass() {
+    let platform = Arc::new(MockPlatform::new());
+    let report = run_script(&platform, "click 500 500\nwait 8000\nclick 100 100", true).await;
+    assert!(!report.passed && report.total_ms < 7000, "{report:#?}");
+    let case = &report.cases[0].report;
+    assert!(case.inconclusive && case.summary.contains("Stopped"), "{case:#?}");
+    assert_eq!(platform.recorded_events().iter().filter(|e| e.contains("Click {")).count(), 1);
+}
