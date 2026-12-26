@@ -19,7 +19,7 @@
 
 ## 1. What Is ZeroFrame? What Does It Do?
 
-**ZeroFrame** is a ~5 MB clean-room Rust binary for **macOS** and **Windows**, built for **pure GPU canvases** (Unity, Unreal, Godot, Cocos, native games, H5 Canvas) where traditional DOM / Accessibility (AX/UIA) automation tools are blind.
+**ZeroFrame** is a ~5 MB Rust binary for **macOS** and **Windows**, built for **pure GPU canvases** (Unity, Unreal, Godot, Cocos, native games, H5 Canvas) where traditional DOM / Accessibility (AX/UIA) automation tools are blind.
 
 Three core workflows out of the box:
 
@@ -27,7 +27,7 @@ Three core workflows out of the box:
 2. **Natural-Language Black-Box QA Suites (`zeroframe suite`)**: Write test cases in plain Markdown / text ([examples/game-qa-cases.md](examples/game-qa-cases.md)) with zero coordinates. ZeroFrame drives the game window and generates a standalone **HTML visual timeline**, **TokenUsage breakdown**, and **JUnit XML**.
 3. **Zero-Token Deterministic CI Regression (`zeroframe exec` / YAML)**: Run repeatable plain-text DSL scripts (`hold w+shift 1500`, 3D relative `aim`, adaptive `wait_change` / `wait_stable`) with built-in **process crash** and **frame freeze** detection.
 
-**Runs in the background by default**: clicks, keys and text go only to the one bound game window — your cursor stays put, and keyboard focus and the active app don't change. Covered or minimized game windows still work, and windows that share a title never get mixed up. Some games ignore background input and need foreground mode (see [5.2](#52-background-operation-focus--duplicate-window-names)).
+**Runs in the background by default**: clicks, keys and text go only to the one bound game window — your cursor stays put, and keyboard focus and the active app don't change. Covered or minimized game windows still work, and windows that share a title never get mixed up. Some games ignore background input: once such a window has shown no reaction at all, ZeroFrame borrows the foreground for a moment and hands it straight back; add `--background` if it must never do that (see [5.2](#52-background-operation-focus--duplicate-window-names)).
 
 ---
 
@@ -44,7 +44,7 @@ Measured live on the **same Apple Silicon machine**, **same pure-Canvas 0-AX gam
 | **3-Case Wall Time & Tokens** | **`11.58 s` / `13.4k tokens`** (`qwen3.6-flash`); DSL replay **`0 tokens`** | `49.6–77.2 s` / `64k–83k tokens` (**8×–13×** with full session schema) | **1.7×–4.6× faster · 4.8×–13× cheaper** |
 | **Game-Native Primitives & QA** | `hold w+shift 1500`, 3D relative `aim`, Windows `KEYEVENTF_SCANCODE`, macOS 0 ms warp suppression, `wait_change`/`wait_stable`, crash/freeze detection, HTML/JUnit reports | Generic click/tap/hotkey only; no timed chords, 3D aiming, ScanCodes, visual settling, or QA reports | **Purpose-built for games** |
 
-> **When to pick which**: Black-box game QA, GPU canvases, `.md`/CI regression, or speed/token-sensitive visual control → **ZeroFrame** (runs in the background by default, without taking your mouse or keyboard). Form automation that needs the web DOM or an office app's control tree → **Playwright or AX/CDP Computer Use**.
+> **When to pick which**: Black-box game QA, GPU canvases, `.md`/CI regression, or speed/token-sensitive visual control → **ZeroFrame** (works in the background first, taking your mouse and keyboard only if a game ignores that). Form automation that needs the web DOM or an office app's control tree → **Playwright or AX/CDP Computer Use**.
 
 ---
 
@@ -99,6 +99,7 @@ export ZEROFRAME_MCP_TOKEN="replace-with-random-secret"
 zeroframe mcp --http 127.0.0.1:8766
 # Endpoint: POST http://127.0.0.1:8766/mcp  Header: Authorization: Bearer <token>
 ```
+Whoever can call it controls this computer, so an address that others can reach (such as `0.0.0.0`) needs a token, or the server does not start. On this computer only and without a token, it serves local programs but no web page open in the browser.
 
 ---
 
@@ -110,7 +111,7 @@ Once connected, prompt Claude Code / Codex / Cursor directly:
 
 - **Interactive QA**: *"Use zeroframe to bind `MyGame`, click PLAY into the lobby, hold W+Shift for 1.5s, pan the 3D camera right, jump, and verify nothing broke."*
 - **Disambiguate duplicate windows**: *"Call `desktop_windows`, bind the second game client by its exact `window_id`, and grab a frame."*
-- **Test while you work**: *"Run `examples/game-qa-cases.md` in the background, don't touch my mouse, and tell me the results."* (Background mode is the default; nothing to configure.)
+- **Test while you work**: *"Run `examples/game-qa-cases.md` in background mode only and tell me the results."* ("Background mode only" means your mouse is never touched; without it, a game that ignores background input gets the foreground for a moment.)
 - **Batch black-box suite**: *"Run `desktop_suite` with `examples/game-qa-cases.md` against `MyGame`, then report any failures and the HTML report path."*
 
 #### For AI Agents: 4-Step Minimal MCP Loop
@@ -120,7 +121,9 @@ Once connected, prompt Claude Code / Codex / Cursor directly:
 desktop_windows({})
 
 // 2. Bind it: the whole session is locked to this window and its 0..1000 coordinate space.
-//    Background mode by default: the user's cursor, focus and active app are left alone.
+//    `auto` by default: works in the background and leaves the user's cursor and focus alone,
+//    borrowing the foreground for a moment only if the window ignores that.
+//    Add "mode": "background" if the user's mouse must never be touched.
 desktop_set_mode({ "window_id": 15349 })
 
 // 3. Grab a warm JPEG frame (< 5 ms)
@@ -147,9 +150,9 @@ desktop_suite({
 | Tool | Key Arguments | Purpose |
 |---|---|---|
 | `desktop_windows` | `{}` | List windows (`window_id`, `pid`, `app_name`, `title`, `bounds`, `is_minimized`) |
-| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | Lock onto a window, set trace folder, or switch mode (`background` default / `foreground` / `dry_run` / `guide`) |
+| `desktop_set_mode` | `window_id` / `window_title` / `mode` / `trace_dir` | Lock onto a window, set trace folder, or switch mode (`auto` default, background first / `background` only / `foreground` / `dry_run` / `guide`) |
 | `desktop_observe` | `window_id` / `window_title` / `inspect_ui` | Grab warm JPEG frame + dirty rect (keep `inspect_ui: false` for GPU games) |
-| `desktop_act` | `actions`, `coord_space`, `observe_after` | **Core tool**: run batched DSL lines with optional `observe_after: true` settled frame; reports `screen_changed` in background mode |
+| `desktop_act` | `actions`, `coord_space`, `observe_after` | **Core tool**: run batched DSL lines with optional `observe_after: true` settled frame; reports `screen_changed` (`null`: cannot be told, look at the picture) and `degraded_to_foreground` |
 | `desktop_wait_change` | `mode` (`change` \| `stable`), `timeout_ms` | Block on 256×160 luma diff until loading finishes or animations settle, returning the fresh frame |
 | `desktop_checkpoint` | `label` | Save a labeled QA screenshot into `trace_dir` |
 | `desktop_inspect` | `x`, `y` (optional) | On-demand macOS AX / Windows UIA tree query (for standard desktop apps only) |
@@ -157,7 +160,7 @@ desktop_suite({
 | `desktop_run_task` | `task`, `window_title`, `model`, `review_model`, `review_mode`, `duplex`, `max_steps` | Delegate an autonomous multi-step/game test to ZeroFrame's local loop (auto-using `[duplex]` video streaming + ClickGuard + independent review); returns `task_id` |
 | `desktop_task_status` | `task_id`, `wait_seconds` | Poll or wait for an autonomous task's status, anomalies, and `TestReport` |
 | `desktop_status` | `{}` | Inspect OS permissions, active binding, and ready models (no capture) |
-| `desktop_stop` | `{}` | Emergency kill-switch to halt active batches or autonomous tasks |
+| `desktop_stop` | `{}` | Emergency stop for what is running, what waits its turn and background tasks, without waiting for any of them (a `hold` in progress runs to its end first) |
 
 #### Copy-Paste Agent Rules Snippet (`CLAUDE.md` / `AGENTS.md` / Cursor Rules)
 
@@ -171,7 +174,7 @@ desktop_suite({
 3. For GPU games / canvases, keep `inspect_ui: false` and rely on `desktop_observe`.
 4. Batch consecutive actions in a single `desktop_act` (`\n`-separated), use `wait_change` / `wait_stable` instead of fixed sleeps, and pass `"observe_after": true` to save round-trips.
 5. Use `hold w+shift 1500` for movement/sprinting and `aim <dx> <dy> <steps>` for 3D camera rotation (never `drag` for FPS look).
-6. Stay in the default background mode so the user is not disturbed. Only if `desktop_act` returns `screen_changed: false` with a `hint`, ask the user before switching with `desktop_set_mode({ "mode": "foreground" })`.
+6. If the user's mouse must not be touched, call `desktop_set_mode({ "mode": "background" })` first; otherwise stay in the default `auto`. When `screen_changed` is not `true`, look at the picture before sending the same action again (it may click twice). Ask the user before using `foreground` throughout.
 ```
 
 </details>
@@ -263,7 +266,7 @@ zeroframe suite examples/game-qa-suite.yaml --window "MyGame" --trace-dir runs/c
 
 #### C. Single-Goal Autonomous Run & Unified `[duplex]` Video Streaming
 
-`zeroframe run`, `zeroframe suite`, and MCP `desktop_run_task` / `desktop_suite` share the same `[duplex]` configuration in `config.toml`: when a native realtime key (Gemini, Qwen, Doubao, OpenAI) or custom `[duplex].ws_url` is configured, `enabled = "auto"` automatically runs over the **full-duplex video stream (3 FPS dirty-frame pump + barge-in cancellation + ClickGuard)** and verifies keyframes with an independent static vision reviewer (`review_model` or `model`), falling back seamlessly to classic streaming SSE / zero-key CLI bridges otherwise.
+`zeroframe run`, `zeroframe suite`, and MCP `desktop_run_task` / `desktop_suite` share the same `[duplex]` configuration in `config.toml`: when a native realtime key (Gemini, Qwen, Doubao, OpenAI) or custom `[duplex].ws_url` is configured, `enabled = "auto"` **broadcasts the bound window to the model for the whole run** (a picture as soon as something changes and at least one a second when nothing does, also while the model thinks or acts; a big change makes it look again; never more pictures than the provider takes, which is 1 a second for Gemini and Qwen; `stream_keepalive_ms = 0` sends changes only, which costs less), with ClickGuard, and verifies keyframes with an independent static vision reviewer (`review_model` or `model`), falling back seamlessly to classic streaming SSE / zero-key CLI bridges otherwise.
 
 ```bash
 # Unified entry: automatically uses [duplex] video streaming or falls back to model / subscription CLI
@@ -319,7 +322,7 @@ Run `zeroframe providers` to inspect all 21+ providers, or `zeroframe init` to s
 
 ### 5.2 Background Operation, Focus & Duplicate Window Names
 
-- **Does ZeroFrame take over my mouse and keyboard?** Not by default. In **background mode** (the default) clicks, keys and text are delivered straight to the bound window: the cursor does not move, and keyboard focus and the active app stay yours, so you can keep working while tests run.
+- **Does ZeroFrame take over my mouse and keyboard?** Hardly. In the default **`auto` mode** clicks, keys and text first go straight to the bound window in the background: the cursor does not move, and keyboard focus and the active app stay yours, so you can keep working while tests run. Only a window that shows no reaction at all within 2 seconds, and never reacted to such background input before, gets the foreground for the moment of the input; your window and cursor are put back right after, and it lets go at once if you move the mouse or switch windows. Add `--background` to rule that out.
 - **Can a window in the background be tested?**
   - **Covered by other windows**: yes, capture and input work as usual.
   - **Minimized**: yes. Binding restores it in the background and places it behind the window you are using.
@@ -343,4 +346,4 @@ Run `zeroframe providers` to inspect all 21+ providers, or `zeroframe init` to s
 
 ## License
 
-Dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)), at your option. 100% clean-room Rust implementation.
+Dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)), at your option.

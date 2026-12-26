@@ -20,4 +20,4 @@ cargo run --release -p zeroframe-cli -- bench --mock
 
 ## Licensing
 
-All contributions are dual-licensed under `MIT OR Apache-2.0`. Please keep all code 100% clean-room (do not copy code from non-commercial or copyleft repositories).
+All contributions are dual-licensed under `MIT OR Apache-2.0`. Please do not copy code from non-commercial or copyleft repositories.

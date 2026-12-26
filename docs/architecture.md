@@ -13,6 +13,7 @@ flowchart LR
 
     subgraph Core["ZeroFrame Single Binary (Rust)"]
         MCP["zeroframe-mcp<br/>stdio + Streamable HTTP"]
+        DISPATCH["Dispatcher (zeroframe-realtime)<br/>live broadcast if a realtime model is set up,<br/>else picture by picture"]
         ENGINE["zeroframe-engine<br/>Streaming Loop · YAML QA Suite Runner<br/>Adaptive Settling · WaitBudget · Crash & Freeze Detector"]
         REALTIME["zeroframe-realtime<br/>OpenAI Realtime · Gemini Live<br/>Doubao Seed-Realtime · Qwen-Omni-Realtime"]
         DSL["zeroframe-dsl<br/>Incremental Plain-Text Action Parser"]
@@ -23,13 +24,17 @@ flowchart LR
     subgraph OS["zeroframe-platform (Native OS Layer)"]
         MAC["macOS<br/>Persistent ScreenCaptureKit (120Hz)<br/>ImageIO JPEG · Zero-Suppression CGEvent · On-Demand AX"]
         WIN["Windows<br/>Persistent WGC + D3D11 Staging (+ GDI Fallback)<br/>WDA_EXCLUDEFROMCAPTURE · ScanCode SendInput · On-Demand UIA"]
+        SERVICE["Elevated service (Windows, optional)<br/>named pipe, for games run as administrator"]
         MOCK["MockPlatform<br/>Deterministic In-Memory Test Harness"]
     end
 
     MCP_AGENT -->|JSON-RPC 2.0| MCP
-    CLI_USER --> ENGINE
-    CLI_USER --> REALTIME
-    MCP --> ENGINE
+    CLI_USER -->|"act / exec: step by step"| ENGINE
+    CLI_USER -->|"run / suite: whole task"| DISPATCH
+    MCP -->|"desktop_act: step by step"| ENGINE
+    MCP -->|"desktop_run_task / desktop_suite: whole task"| DISPATCH
+    DISPATCH --> ENGINE
+    DISPATCH --> REALTIME
     ENGINE --> PROV
     PROV -->|SSE / stream-json deltas| DSL
     REALTIME -->|Persistent WebSocket / WebRTC| DSL
@@ -38,7 +43,13 @@ flowchart LR
     REALTIME --> ZCORE
     ENGINE --> OS
     REALTIME --> OS
+    WIN -.-> SERVICE
 ```
+
+Two ways to work with it:
+
+- **Step by step**: the calling agent (or person) is the brain. It looks (`desktop_observe`), decides and sends a batch of actions (`desktop_act`).
+- **The whole task**: `run`, `suite`, `desktop_run_task` and `desktop_suite` go through one dispatcher (`zeroframe-realtime/src/dispatch.rs`). It picks a realtime model that watches the window live, or else a model that is shown one picture per step, and a reviewer judges the result from the screenshots.
 
 ## Key Latency & Game-Testing Design Choices
 
@@ -60,6 +71,17 @@ flowchart LR
    - `WaitBudget` deducts elapsed model inference/network RTT from explicit `wait <ms>` steps to avoid double-waiting.
    - `wait_stable` polls the 256×160 luma grid and reuses the settled frame directly for the next model turn, eliminating fixed blind sleeps after loading screens or menu transitions.
 
-5. **Black-Box Game QA Evidence & Anomaly Detection**
+5. **Background First, the Foreground Only for a Moment (`auto`, the default)**
+   - Input goes to the bound window without touching the real cursor, focus or active app. A window that shows nothing at all for 2 seconds, and never reacted to that kind of background input before, gets the input once more in a short foreground burst, after which the user's window and cursor are put back.
+   - Any change, however small, counts as an answer: input is never repeated in an app that is only slow. `background` mode never takes the foreground.
+
+6. **Live Broadcast of the Bound Window**
+   - The window (never the whole desktop) is on air for the whole run, also while the model thinks or acts: a change goes out at once, within what the provider takes, and a still window about once a second. Locally it is looked at every 200 ms, so a scene that is gone cuts the reply short and the model is asked again.
+   - Each question carries the history of what was done. When a connection ends, a new one takes over without repeating anything.
+
+7. **Always Stoppable**
+   - Each MCP request has its own stop switch. `desktop_stop` reaches the running one, those waiting and background tasks right away; what was stopped ends as "not confirmed".
+
+8. **Black-Box Game QA Evidence & Anomaly Detection**
    - Every autonomous or scripted run can emit `trace.jsonl`, labeled keyframe `.jpg` checkpoints, and a structured `report.json`.
    - When bound to a game window, the runner monitors OS process liveness (`kill(pid, 0)` on macOS, `GetExitCodeProcess` on Windows) to detect unexpected crashes (`ProcessExited`) and detects consecutive unchanged frames (`GameFreeze`).

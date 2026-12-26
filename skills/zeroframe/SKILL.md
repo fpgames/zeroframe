@@ -42,7 +42,8 @@ wait 500                 wait_change 5000    wait_stable 3000
 
 - **Look before you act, and judge by the new picture.** "sent" only means that the input went out.
 - Send together only what is certain on the screen you see. After something that opens a menu, a page or a loading screen, look again.
-- `screen_changed: false` means nothing visible happened; `null` means it cannot be told because the picture moves by itself. Do not repeat blindly: look.
+- `screen_changed: false` means nothing visible happened; `null` means it cannot be told, because only a little changed or the picture moves by itself. Do not repeat blindly, or a button is pressed twice: look.
+- `desktop_stop` stops what is running, what waits its turn and background tasks at once. What was stopped is reported as stopped, never as passed or failed.
 - Some software, many RawInput/DirectInput games among it, ignores background input. Default `auto` mode tries background first and degrades to brief focus-restoring foreground bursts only when needed (reporting `degraded_to_foreground: true`). Use `--background` (`desktop_set_mode {mode: "background"}`) to forbid fallback completely; use `--foreground` (`desktop_set_mode {mode: "foreground"}`) to skip the background probe from step 1 (**ask the user first**). A game the user builds can take an input connector instead (`docs/input-connector.md`) to stay 100% in the background.
 - Do not minimize the window. If several windows match a title, ask or use `window_id`; never guess.
 - In real-time scenes let one action finish before the next, and take a picture while its effect is on screen.

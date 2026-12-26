@@ -1,13 +1,13 @@
 # ZeroFrame vs Computer Use vs OpenAI Skydive
 
-This document provides an objective, clean-room engineering comparison focused on the three dimensions that matter most for production **black-box game QA** and **desktop automation** — **Efficiency (效率)**, **Stability (稳定性)**, and **Token Consumption (Token 消耗)** — plus the **Plain-Text / Markdown Black-Box QA Workflow** versus voice-first copilots.
+This document provides an engineering comparison focused on the three dimensions that matter most for production **black-box game QA** and **desktop automation** — **Efficiency (效率)**, **Stability (稳定性)**, and **Token Consumption (Token 消耗)** — plus the **Plain-Text / Markdown Black-Box QA Workflow** versus voice-first copilots.
 
 Systems compared:
 1. **ZeroFrame (`v0.1.2`)** (`fpgames/zeroframe`, dual-licensed `MIT OR Apache-2.0`, ~5.9 MB single Rust binary) — an open-source, millisecond-latency engine built for **black-box game QA** (plain-text/Markdown + YAML suites) and **ultra-fast desktop control**.
 2. **Computer Use** — covering both the **classic discrete HTTP Computer Use loop** (Anthropic Computer Use / OpenAI HTTP CUA 1-action-per-turn JSON tool calling) and modern **AX/CDP-first local drivers** (benchmarked live on the same machine using `cua-driver 0.73.7`).
 3. **OpenAI Skydive** (launched publicly on macOS 2026-12-14 and Windows 2026-12-18 inside the ChatGPT desktop app) — OpenAI's closed-source real-time voice + video desktop copilot.
 
-> **Clean-Room Note**: All statements about OpenAI Skydive strictly reflect publicly announced product capabilities and observable product characteristics as of December 2026. Proprietary internal parameters of Skydive (internal frame rate, input timing, and internal continuous-video token billing) are explicitly marked as *closed / undisclosed*.
+> **Note**: What this document says about OpenAI Skydive is based on its public announcements as of December 2026. Internal parameters of Skydive (internal frame rate, input timing, and internal continuous-video token billing) are explicitly marked as *closed / undisclosed*.
 
 ---
 
