@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use zeroframe_mcp::{McpState, handle_rpc, serve_http};
+use zeroframe_mcp::{McpState, handle_rpc, serve_http, serve_lines};
 use zeroframe_platform::DesktopPlatform;
 use zeroframe_platform::mock::MockPlatform;
 use zeroframe_providers::ZeroFrameConfig;
@@ -421,4 +421,136 @@ async fn mcp_run_task_exposes_duplex_and_review_mode_and_validates_config() {
         serde_json::from_str(started["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["status"], "running");
     assert_eq!(body["channel"], "duplex");
+}
+
+/// A client talking to the server line by line, as an assistant does over stdio.
+struct Client {
+    to: tokio::io::DuplexStream,
+    from: tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>,
+}
+
+impl Client {
+    fn connect(platform: &Arc<MockPlatform>) -> Self {
+        use tokio::io::AsyncBufReadExt;
+        let state = McpState::new(platform.clone(), ZeroFrameConfig::default());
+        let (to, reads) = tokio::io::duplex(1 << 20);
+        let (writes, from) = tokio::io::duplex(1 << 20);
+        tokio::spawn(serve_lines(state, tokio::io::BufReader::new(reads), writes));
+        Self { to, from: tokio::io::BufReader::new(from).lines() }
+    }
+
+    async fn say(&mut self, message: Value) {
+        use tokio::io::AsyncWriteExt;
+        self.to.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+    }
+
+    async fn ask(&mut self, id: u32, tool: &str, args: Value) {
+        self.say(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": args}}))
+            .await;
+    }
+
+    async fn answer(&mut self) -> (u64, Value) {
+        let line = self.from.next_line().await.unwrap().expect("an answer");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let text = v["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+        (v["id"].as_u64().unwrap(), serde_json::from_str(text).unwrap_or(Value::Null))
+    }
+}
+
+fn background_clicks(platform: &MockPlatform) -> usize {
+    platform.recorded_events().iter().filter(|e| e.contains("Click {")).count()
+}
+
+#[tokio::test]
+async fn stop_reaches_what_is_running_and_what_waits_but_nothing_that_comes_later() {
+    let platform = Arc::new(MockPlatform::new());
+    let mut client = Client::connect(&platform);
+    let act = |actions: &str| json!({ "window_title": "DemoGame", "actions": actions });
+    let started = std::time::Instant::now();
+
+    client.ask(1, "desktop_act", act("wait 20000\nclick 100 100")).await;
+    client.ask(2, "desktop_act", act("click 200 200")).await;
+    // Neither a ping nor a stop waits for its turn.
+    client.say(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})).await;
+    assert_eq!(client.answer().await.0, 3);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    client.ask(4, "desktop_stop", json!({})).await;
+    client.ask(5, "desktop_act", act("click 500 500")).await;
+
+    let (id, stopped) = client.answer().await;
+    assert_eq!((id, &stopped["stopped"]), (4, &json!(true)));
+    for id in [1, 2] {
+        let (got, batch) = client.answer().await;
+        assert_eq!((got, &batch["stopped"]), (id, &json!(true)), "{batch}");
+    }
+    let (id, batch) = client.answer().await;
+    assert_eq!((id, &batch["stopped"]), (5, &json!(false)), "{batch}");
+    let events = platform.recorded_events();
+    assert_eq!(background_clicks(&platform), 1, "{events:?}");
+    assert!(events.iter().any(|e| e.contains("x: 0.5, y: 0.5")), "{events:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(8), "took {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_cancelled_call_stops_alone() {
+    let platform = Arc::new(MockPlatform::new());
+    let mut client = Client::connect(&platform);
+    client.ask(1, "desktop_act", json!({ "window_title": "DemoGame", "actions": "wait 20000\nclick 100 100" })).await;
+    client.ask(2, "desktop_act", json!({ "window_title": "DemoGame", "actions": "click 500 500" })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    client.say(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).await;
+    assert_eq!(client.answer().await.1["stopped"], true);
+    assert_eq!(client.answer().await.1["stopped"], false);
+    assert_eq!(background_clicks(&platform), 1, "{:?}", platform.recorded_events());
+}
+
+#[tokio::test]
+async fn requests_piped_in_at_once_are_all_answered_in_order_before_it_ends() {
+    let state = McpState::new(Arc::new(MockPlatform::new()), ZeroFrameConfig::default());
+    let call = |id: u32, tool: &str, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": args}}).to_string()
+    };
+    let input = [
+        call(1, "desktop_set_mode", json!({ "window_title": "DemoGame" })),
+        call(2, "desktop_act", json!({ "actions": "wait 200" })),
+        call(3, "desktop_status", json!({})),
+    ]
+    .join("\n");
+    let (writes, mut reads) = tokio::io::duplex(1 << 20);
+    serve_lines(state, tokio::io::BufReader::new(input.as_bytes()), writes).await.unwrap();
+    let mut out = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut reads, &mut out).await.unwrap();
+    let ids: Vec<u64> = out.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn http_without_a_token_serves_this_computer_only() {
+    let state = McpState::new(Arc::new(MockPlatform::new()), ZeroFrameConfig::default());
+    for token in [None, Some("  ".to_string())] {
+        let everyone: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        let refused = serve_http(state.clone(), everyone, token).await.unwrap_err().to_string();
+        assert!(refused.contains("ZEROFRAME_MCP_TOKEN"), "{refused}");
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let server = tokio::spawn(serve_http(state, addr, None));
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let status = async |header: Option<(&str, &str)>| {
+        let mut req = reqwest::Client::new()
+            .post(format!("http://{addr}/mcp"))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        if let Some((name, value)) = header {
+            req = req.header(name, value);
+        }
+        req.send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(status(None).await, 200);
+    assert_eq!(status(Some(("origin", "http://localhost:3000"))).await, 200);
+    // A web page, and a web page under a name of its own that points to this computer.
+    assert_eq!(status(Some(("origin", "https://example.com"))).await, 403);
+    assert_eq!(status(Some(("host", "rebound.example.com:8766"))).await, 403);
+    server.abort();
 }

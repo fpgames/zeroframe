@@ -1,6 +1,6 @@
 //! MCP Server exposing ZeroFrame as a pluggable high-speed desktop & game black-box testing tool.
 //! Supports both `stdio` (zero-config for Claude Code / Codex / Cursor / Windsurf / OpenClaw) and
-//! Bearer-authenticated `Streamable HTTP` on loopback.
+//! `Streamable HTTP` (Bearer token; optional only on loopback).
 //!
 //! Zero-API-key by default: atomic/batch tools (`desktop_observe`, `desktop_act`, `desktop_windows`,
 //! `desktop_wait_change`, `desktop_checkpoint`) require NO model API key — the host agent uses its
@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -32,8 +32,9 @@ use zeroframe_platform::{DesktopPlatform, pin_target, resolve_target_window};
 use zeroframe_providers::{ZeroFrameConfig, detect_available_providers};
 use zeroframe_realtime::{DuplexAiExecutor, run_with_config};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 /// Versions of the protocol spoken here, the newest first.
@@ -55,7 +56,10 @@ pub struct McpState {
     pub platform: Arc<dyn DesktopPlatform>,
     pub config: ZeroFrameConfig,
     pub inner: Arc<Mutex<SessionState>>,
-    pub stop_flag: Arc<AtomicBool>,
+    /// The stop switch of every request that is waiting or being worked on, and of every task
+    /// still running. Each has its own, so a stop can neither be missed by one that is about to
+    /// start nor be taken back by the next one.
+    switches: Arc<std::sync::Mutex<Vec<Weak<AtomicBool>>>>,
 }
 
 pub struct SessionState {
@@ -115,7 +119,24 @@ impl McpState {
                 watch: None,
                 fallback_targets: Vec::new(),
             })),
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            switches: Arc::default(),
+        }
+    }
+
+    /// The stop switch for a request that has just arrived.
+    fn new_switch(&self) -> Arc<AtomicBool> {
+        let switch = Arc::new(AtomicBool::new(false));
+        let mut all = self.switches.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|s| s.strong_count() > 0);
+        all.push(Arc::downgrade(&switch));
+        switch
+    }
+
+    /// Stop everything that arrived before now.
+    pub fn stop_all(&self) {
+        let all = std::mem::take(&mut *self.switches.lock().unwrap_or_else(|e| e.into_inner()));
+        for switch in all.iter().filter_map(Weak::upgrade) {
+            switch.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -261,7 +282,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_stop",
-            "description": "Emergency kill-switch: immediately stop any active action batch or autonomous test task.",
+            "description": "Emergency kill-switch: immediately stop the running action batch, suite or autonomous test task and everything still waiting its turn. Does not wait for them.",
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
@@ -269,6 +290,10 @@ pub fn tool_definitions() -> Value {
 
 /// Handle a single JSON-RPC 2.0 MCP message. Returns `None` for notifications without `id`.
 pub async fn handle_rpc(state: &McpState, req: Value) -> Option<Value> {
+    handle_with_switch(state, req, state.new_switch()).await
+}
+
+async fn handle_with_switch(state: &McpState, req: Value, stop: Arc<AtomicBool>) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -300,7 +325,7 @@ pub async fn handle_rpc(state: &McpState, req: Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Ok(call_tool(state, name, args).await)
+            Ok(call_tool(state, name, args, &stop).await)
         }
         other => Err((-32601, format!("method not found: {other}"))),
     };
@@ -316,8 +341,8 @@ pub async fn handle_rpc(state: &McpState, req: Value) -> Option<Value> {
     })
 }
 
-async fn call_tool(state: &McpState, name: &str, args: Value) -> Value {
-    match dispatch_tool(state, name, args).await {
+async fn call_tool(state: &McpState, name: &str, args: Value, stop: &Arc<AtomicBool>) -> Value {
+    match dispatch_tool(state, name, args, stop).await {
         Ok(val) => val,
         Err(err) => json!({
             "isError": true,
@@ -326,7 +351,12 @@ async fn call_tool(state: &McpState, name: &str, args: Value) -> Value {
     }
 }
 
-async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Value, String> {
+async fn dispatch_tool(
+    state: &McpState,
+    name: &str,
+    args: Value,
+    stop: &Arc<AtomicBool>,
+) -> Result<Value, String> {
     match name {
         "desktop_status" => {
             let caps = state.platform.capabilities();
@@ -405,7 +435,6 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             }))
         }
         "desktop_act" => {
-            state.stop_flag.store(false, Ordering::Relaxed);
             let script = args
                 .get("actions")
                 .and_then(Value::as_str)
@@ -477,7 +506,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 &ctx,
                 &actions,
                 &mut credit,
-                &state.stop_flag,
+                stop,
                 1,
                 None,
             )
@@ -485,7 +514,11 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             if known_fallback {
                 batch.degraded_to_foreground = true;
                 batch.effective_mode = Some(ExecutionMode::Foreground);
-            } else if session_mode == ExecutionMode::Auto && batch.degraded_to_foreground {
+            } else if session_mode == ExecutionMode::Auto
+                && batch.degraded_to_foreground
+                && batch.screen_changed == Some(true)
+            {
+                // It took in the foreground what it had ignored in the background.
                 let mut st = state.inner.lock().await;
                 if !st.fallback_targets.contains(&target) {
                     st.fallback_targets.push(target.clone());
@@ -497,7 +530,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let settled_frame = if observe_after {
-                wait_for_screen_stable(&state.platform, &ctx, Duration::from_millis(900), &state.stop_flag)
+                wait_for_screen_stable(&state.platform, &ctx, Duration::from_millis(900), stop)
                     .await
                     .ok()
             } else {
@@ -552,7 +585,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                     &state.platform,
                     &ctx,
                     Duration::from_millis(timeout_ms),
-                    &state.stop_flag,
+                    stop,
                 )
                 .await?;
                 (true, f)
@@ -561,7 +594,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                     &state.platform,
                     &ctx,
                     Duration::from_millis(timeout_ms),
-                    &state.stop_flag,
+                    stop,
                 )
                 .await?;
                 let f = state
@@ -738,7 +771,6 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
 
             let task_id = format!("task-{}", &Uuid::new_v4().to_string()[..8]);
             let mode = state.inner.lock().await.mode;
-            state.stop_flag.store(false, Ordering::Relaxed);
             state.inner.lock().await.tasks.insert(
                 task_id.clone(),
                 TaskRecord {
@@ -767,7 +799,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
             let platform_clone = state.platform.clone();
             let cfg_clone = state.config.clone();
             let st_clone = state.inner.clone();
-            let stop_clone = state.stop_flag.clone();
+            let stop_clone = Arc::clone(stop);
             let tid_clone = task_id.clone();
             tokio::spawn(async move {
                 let res = run_with_config(
@@ -777,7 +809,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                     model_override.as_deref(),
                     review_model.as_deref(),
                     duplex_override,
-                    stop_clone,
+                    Arc::clone(&stop_clone),
                 )
                 .await;
                 let mut guard = st_clone.lock().await;
@@ -787,6 +819,7 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                             let rep = dispatched.report;
                             rec.status = match (rep.passed, rep.inconclusive) {
                                 (true, _) => "done",
+                                (_, true) if stop_clone.load(Ordering::Relaxed) => "stopped",
                                 (_, true) => "not_confirmed",
                                 _ => "failed",
                             }
@@ -895,7 +928,6 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                 None => None,
             };
             let duplex_override = args.get("duplex").and_then(Value::as_bool);
-            state.stop_flag.store(false, Ordering::Relaxed);
             let runner = SuiteRunner::new(state.platform.clone());
             let report = runner
                 .run(
@@ -917,14 +949,14 @@ async fn dispatch_tool(state: &McpState, name: &str, args: Value) -> Result<Valu
                         click_guard_override: None,
                         ai_executor: Some(Arc::new(DuplexAiExecutor::new(duplex_override))),
                     },
-                    state.stop_flag.clone(),
+                    Arc::clone(stop),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(text_result(serde_json::to_string_pretty(&report).unwrap()))
         }
         "desktop_stop" => {
-            state.stop_flag.store(true, Ordering::Relaxed);
+            state.stop_all();
             Ok(text_result(json!({ "stopped": true }).to_string()))
         }
         other => Err(format!("unknown tool `{other}`")),
@@ -964,10 +996,42 @@ fn text_result(text: String) -> Value {
 
 /// Serve MCP over stdio (JSON-RPC 2.0, newline-delimited).
 pub async fn serve_stdio(state: McpState) -> anyhow::Result<()> {
-    let stdin = BufReader::new(tokio::io::stdin());
-    let mut stdout = tokio::io::stdout();
-    let mut lines = stdin.lines();
+    serve_lines(state, BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await
+}
 
+/// Serve newline-delimited JSON-RPC 2.0. Requests are worked on one after the other in the order
+/// they came, as two of them must not use the mouse at once. A stop, a cancellation, a ping and a
+/// question about a running task do not wait for their turn.
+pub async fn serve_lines<R, W>(state: McpState, reader: R, mut writer: W) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (answers, mut to_write) = mpsc::unbounded_channel::<Value>();
+    let writing = tokio::spawn(async move {
+        while let Some(answer) = to_write.recv().await {
+            writer.write_all((answer.to_string() + "\n").as_bytes()).await?;
+            writer.flush().await?;
+        }
+        std::io::Result::Ok(())
+    });
+
+    let (queue, mut waiting) = mpsc::unbounded_channel::<(Value, Arc<AtomicBool>)>();
+    let working = tokio::spawn({
+        let (state, answers) = (state.clone(), answers.clone());
+        async move {
+            while let Some((req, stop)) = waiting.recv().await {
+                if let Some(answer) = handle_with_switch(&state, req, stop).await {
+                    let _ = answers.send(answer);
+                }
+            }
+        }
+    });
+
+    // The stop switches of requests by id, for `notifications/cancelled`.
+    let mut open: HashMap<String, Weak<AtomicBool>> = HashMap::new();
+    let mut asides = JoinSet::new();
+    let mut lines = reader.lines();
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -976,25 +1040,59 @@ pub async fn serve_stdio(state: McpState) -> anyhow::Result<()> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let err = json!({
+                let _ = answers.send(json!({
                     "jsonrpc": "2.0",
                     "id": null,
                     "error": { "code": -32700, "message": format!("parse error: {e}") }
-                });
-                stdout
-                    .write_all((err.to_string() + "\n").as_bytes())
-                    .await?;
-                stdout.flush().await?;
+                }));
                 continue;
             }
         };
-        if let Some(resp) = handle_rpc(&state, req).await {
-            stdout
-                .write_all((resp.to_string() + "\n").as_bytes())
-                .await?;
-            stdout.flush().await?;
+        let method = req["method"].as_str().unwrap_or("");
+        if method == "notifications/cancelled" {
+            let id = req["params"]["requestId"].to_string();
+            if let Some(stop) = open.remove(&id).and_then(|s| s.upgrade()) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            continue;
+        }
+        let tool = req["params"]["name"].as_str().unwrap_or("");
+        let at_once = method == "ping"
+            || (method == "tools/call" && matches!(tool, "desktop_stop" | "desktop_task_status"));
+        let stop = state.new_switch();
+        if tool == "desktop_stop" && at_once {
+            // Before the next line is read, so that it stops what came before it and nothing else.
+            if let Some(answer) = handle_with_switch(&state, req, stop).await {
+                let _ = answers.send(answer);
+            }
+        } else if at_once {
+            let (state, answers) = (state.clone(), answers.clone());
+            asides.spawn(async move {
+                if let Some(answer) = handle_with_switch(&state, req, stop).await {
+                    let _ = answers.send(answer);
+                }
+            });
+        } else {
+            open.retain(|_, s| s.strong_count() > 0);
+            if let Some(id) = req.get("id") {
+                open.insert(id.to_string(), Arc::downgrade(&stop));
+            }
+            let _ = queue.send((req, stop));
+        }
+        while asides.try_join_next().is_some() {}
+        if writing.is_finished() {
+            // Nobody reads the answers any more.
+            state.stop_all();
+            break;
         }
     }
+
+    // No more requests: finish what was asked for and answer it.
+    drop(queue);
+    working.await?;
+    while asides.join_next().await.is_some() {}
+    drop(answers);
+    writing.await??;
     Ok(())
 }
 
@@ -1004,9 +1102,16 @@ struct HttpCtx {
     token: Option<String>,
 }
 
-/// Serve MCP over loopback Streamable HTTP (`POST /mcp`).
-/// Optional Bearer token via `ZEROFRAME_MCP_TOKEN`.
+/// Serve MCP over Streamable HTTP (`POST /mcp`). Whoever can call it controls this computer, so an
+/// address that others can reach needs a Bearer token (`ZEROFRAME_MCP_TOKEN`). Without one, only
+/// programs on this computer are served, and no web page open in its browser.
 pub async fn serve_http(state: McpState, addr: SocketAddr, token: Option<String>) -> anyhow::Result<()> {
+    let token = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if token.is_none() && !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "{addr} can be reached from other computers, and whoever can call it controls the mouse and keyboard of this one. Set a secret first: `--token <secret>` or ZEROFRAME_MCP_TOKEN (or listen on 127.0.0.1)"
+        );
+    }
     let ctx = HttpCtx { mcp: state, token };
     let app = Router::new()
         .route("/mcp", post(http_mcp_handler))
@@ -1031,11 +1136,29 @@ async fn http_mcp_handler(
         if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             return Err(StatusCode::UNAUTHORIZED);
         }
+    } else if !is_from_this_computer(&headers) {
+        return Err(StatusCode::FORBIDDEN);
     }
     match handle_rpc(&ctx.mcp, payload).await {
         Some(resp) => Ok(Json(resp)),
         None => Ok(Json(json!({}))),
     }
+}
+
+/// A web page can make the browser call a local address, also under a name of its own that it
+/// points here. Such a call names the page in `Origin` or that name in `Host`.
+fn is_from_this_computer(headers: &HeaderMap) -> bool {
+    let is_local = |authority: &str| {
+        let host = match authority.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or(""),
+            None => authority.split(':').next().unwrap_or(""),
+        };
+        host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    };
+    let text = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or(""));
+    text("host").is_none_or(is_local)
+        && text("origin").is_none_or(|o| o.split_once("://").is_some_and(|(_, host)| is_local(host)))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
